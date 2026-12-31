@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeProbe } from '../server/media.mjs';
+import { createInitialPlan } from '../server/agent.mjs';
 
 test('normalizes every audio and video stream independently', () => {
   const media = normalizeProbe({ id: 'm1', name: 'sample.mkv', sizeBytes: 10 }, { format: { duration: '12.5', format_name: 'matroska' }, streams: [
@@ -41,4 +42,56 @@ test('handles missing and malformed optional metadata safely', () => {
   assert.equal(media.streams[0].durationSeconds, null);
   assert.equal(media.streams[0].bitRate, null);
   assert.equal(media.streams[0].role, 'unassigned');
+});
+
+test('deterministic planner reports live inventory state and honest roadmap gates', () => {
+  const plan = createInitialPlan({
+    id: 'p1',
+    name: 'Demo',
+    media: [
+      {
+        id: 'm1',
+        name: 'cam.mp4',
+        streams: [
+          { id: 's0', streamIndex: 0, type: 'video', role: 'presenter-camera', enabled: true, width: 1920, height: 1080 },
+          { id: 's1', streamIndex: 1, type: 'audio', role: 'unassigned-audio', enabled: true, sampleRate: 48000, channels: 2 },
+          { id: 's2', streamIndex: 2, type: 'audio', role: 'unassigned-audio', enabled: false, sampleRate: 48000, channels: 2 }
+        ]
+      }
+    ]
+  }, { instruction: 'Cut a clean tutorial from cam.mp4' });
+
+  assert.equal(plan.mode, 'deterministic-local');
+  assert.equal(plan.instruction, 'Cut a clean tutorial from cam.mp4');
+  assert.equal(plan.stats.enabledStreams, 2);
+  assert.equal(plan.stats.excludedStreams, 1);
+  assert.equal(plan.stats.unassignedEnabled, 1);
+  assert.equal(plan.tasks.find(t => t.id === 'inspect').status, 'complete');
+  assert.equal(plan.tasks.find(t => t.id === 'roles').status, 'needs_input');
+  assert.equal(plan.tasks.find(t => t.id === 'render').status, 'unavailable');
+  assert.ok(plan.questions.some(q => q.id === 'q-unassigned-roles'));
+  assert.ok(plan.toolLog.length >= 3);
+});
+
+test('deterministic planner unlocks inventory approval once all enabled streams have roles', () => {
+  const plan = createInitialPlan({
+    id: 'p2',
+    name: 'Ready',
+    media: [
+      {
+        id: 'm1',
+        name: 'cam.mp4',
+        streams: [
+          { id: 's0', streamIndex: 0, type: 'video', role: 'presenter-camera', enabled: true, width: 1920, height: 1080 },
+          { id: 's1', streamIndex: 1, type: 'audio', role: 'primary-audio', enabled: true, sampleRate: 48000, channels: 2 }
+        ]
+      }
+    ],
+    agentState: { instruction: 'Assemble cut', answers: {}, approvals: { 'approve-inventory': 'approved' } }
+  });
+
+  assert.equal(plan.stats.unassignedEnabled, 0);
+  assert.equal(plan.tasks.find(t => t.id === 'roles').status, 'complete');
+  assert.equal(plan.tasks.find(t => t.id === 'confirm-inventory').status, 'complete');
+  assert.equal(plan.approvals.find(a => a.id === 'approve-inventory').status, 'approved');
 });

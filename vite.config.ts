@@ -1,3 +1,16 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-export default defineConfig({ plugins: [react()], server: { proxy: { '/api': 'http://127.0.0.1:4317' } } });
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    proxy: {
+      '/api': {
+        target: 'http://127.0.0.1:4317',
+        // Disable proxy timeouts so 10 GB+ streaming uploads and FFprobe inspection never abort mid-flight.
+        timeout: 0,
+        proxyTimeout: 0
+      }
+    }
+  }
+});

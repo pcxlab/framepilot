@@ -1,114 +1,457 @@
-import { useEffect, useMemo, useState } from 'react';
-
-type Stream = {
-  id: string; streamIndex: number; type: string; codec: string | null; codecLongName: string | null;
-  profile: string | null; role: string | null; enabled: boolean; width: number | null; height: number | null;
-  frameRate: string | null; nominalFrameRate: string | null; pixelFormat: string | null; bitRate: number | null;
-  sampleRate: number | null; channels: number | null; channelLayout: string | null; timeBase: string | null;
-  language: string | null; title: string | null; durationSeconds: number | null; startTimeSeconds: number | null;
-  disposition?: { default: boolean; forced: boolean; attachedPicture: boolean };
-};
-type Media = { id: string; name: string; sizeBytes: number; durationSeconds: number | null; formatName: string | null; formatLongName: string | null; totalBitRate: number | null; streams: Stream[] };
-type Project = { id: string; name: string; media: Media[] };
-type Plan = { summary: string; nextAction: string; tasks: { id: string; title: string; status: string; detail: string }[] };
-const api = async <T,>(url: string, init?: RequestInit): Promise<T> => {
-  const response = await fetch(url, init);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || 'Request failed');
-  return data as T;
-};
-const fmtDuration = (n: number | null) => n == null ? 'Unknown duration' : `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, '0')}`;
-const fmtRate = (n: number | null) => n == null ? '—' : `${(n / 1_000_000).toFixed(2)} Mbps`;
-const roles: Record<string, { value: string; label: string }[]> = {
-  video: [
-    { value: 'unassigned-video', label: 'Unassigned video' }, { value: 'presenter-camera', label: 'Presenter camera' },
-    { value: 'screen-recording', label: 'Screen recording' }, { value: 'b-roll', label: 'B-roll / secondary video' }, { value: 'other-video', label: 'Other video' }
-  ],
-  audio: [
-    { value: 'unassigned-audio', label: 'Unassigned audio' }, { value: 'primary-audio', label: 'Primary audio' },
-    { value: 'presenter-mic', label: 'Presenter microphone' }, { value: 'backup-audio', label: 'Backup audio' },
-    { value: 'sync-reference', label: 'Synchronization reference' }, { value: 'other-audio', label: 'Other audio' }
-  ]
-};
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api } from './api';
+import type { AgentPlan, HealthStatus, Project, ProjectSummary, UploadProgressState, WorkspaceView } from './types';
+import { computeInventoryStats } from './format';
+import { Sidebar } from './components/Sidebar';
+import { ProjectsView } from './components/ProjectsView';
+import { AgentCenter } from './components/AgentCenter';
+import { MediaInventoryPanel } from './components/MediaInventoryPanel';
+import { DeliverablesView } from './components/DeliverablesView';
+import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
 
 export default function App() {
+  const [view, setView] = useState<WorkspaceView>('workspace');
   const [project, setProject] = useState<Project | null>(null);
-  const [plan, setPlan] = useState<Plan | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [plan, setPlan] = useState<AgentPlan | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState('Connecting to local media engine…');
-  const [tab, setTab] = useState<'media' | 'agent'>('media');
-  const [expanded, setExpanded] = useState<string[]>([]);
-  useEffect(() => { api<Project>('/api/project').then(setProject).then(() => setMessage('Local project loaded')).catch(e => setMessage(e.message)); }, []);
+  const [uploadState, setUploadState] = useState<UploadProgressState | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const [toast, setToast] = useState<{ kind: 'info' | 'ok' | 'error'; text: string } | null>(null);
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState('');
 
-  const streamCounts = useMemo(() => {
-    const all = project?.media.flatMap(media => media.streams) ?? [];
-    return { video: all.filter(s => s.type === 'video').length, audio: all.filter(s => s.type === 'audio').length, other: all.filter(s => !['video', 'audio'].includes(s.type)).length, enabled: all.filter(s => s.enabled).length };
-  }, [project]);
+  const showToast = useCallback((text: string, kind: 'info' | 'ok' | 'error' = 'info') => {
+    setToast({ kind, text });
+  }, []);
 
-  async function importFiles(files: FileList | null) {
-    if (!files?.length) return;
-    setBusy(true); setMessage(`Importing ${files.length} file(s) and inspecting streams…`);
-    let succeeded = 0; const failures: string[] = [];
+  const refreshProjectsList = useCallback(async () => {
     try {
-      for (const file of Array.from(files)) {
-        try {
-          const media = await api<Media>('/api/media/upload', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'x-file-name': encodeURIComponent(file.name) }, body: await file.arrayBuffer() });
-          setProject(current => current ? { ...current, media: [...current.media, media] } : current); succeeded++;
-        } catch (error) { failures.push(`${file.name}: ${(error as Error).message}`); }
+      const data = await api.getProjects();
+      setProjects(data.projects);
+    } catch {
+      // Non-fatal; active project remains usable
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function boot() {
+      try {
+        const [proj, projList, healthData] = await Promise.all([
+          api.getProject(),
+          api.getProjects(),
+          api.getHealth()
+        ]);
+        if (cancelled) return;
+        setProject(proj);
+        setPlan(proj.agentState?.lastPlan ?? null);
+        setProjects(projList.projects);
+        setHealth(healthData);
+        setDraftName(proj.name);
+        if (!healthData.ffprobe) {
+          showToast('ffprobe was not detected on PATH. Media inspection requires FFmpeg/FFprobe.', 'error');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast((err as Error).message || 'Could not reach local FramePilot API.', 'error');
+        }
       }
-      setPlan(null);
-      setMessage(failures.length ? `${succeeded} imported; ${failures.length} failed. ${failures.join(' | ')}` : `${succeeded} file(s) imported. All streams inspected.`);
-    } finally { setBusy(false); }
-  }
+    }
+    void boot();
+    return () => { cancelled = true; };
+  }, [showToast]);
 
-  async function updateStream(mediaId: string, streamId: string, patch: { enabled?: boolean; role?: string }) {
+  const stats = useMemo(() => computeInventoryStats(project), [project]);
+  const needsAttention = Boolean(
+    stats.sources > 0 &&
+      (stats.unassignedEnabled > 0 || plan?.approvals?.some(a => a.status === 'pending' && a.canAct))
+  );
+
+  async function handleCreateProject(name: string, description: string) {
+    setBusy(true);
     try {
-      const stream = await api<Stream>(`/api/media/${encodeURIComponent(mediaId)}/streams/${encodeURIComponent(streamId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
-      setProject(current => current ? { ...current, media: current.media.map(media => media.id !== mediaId ? media : { ...media, streams: media.streams.map(item => item.id === streamId ? stream : item) }) } : current);
-      setMessage(`Updated stream ${stream.streamIndex} in project.`);
-    } catch (error) { setMessage((error as Error).message); }
+      const created = await api.createProject({ name, description });
+      setProject(created);
+      setPlan(null);
+      setDraftName(created.name);
+      await refreshProjectsList();
+      setView('workspace');
+      showToast(`Created project “${created.name}”.`, 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
   }
 
-  async function createPlan() {
-    setBusy(true); setTab('agent');
-    try { setPlan(await api<Plan>('/api/agent/plan', { method: 'POST' })); }
-    catch (error) { setMessage((error as Error).message); }
-    finally { setBusy(false); }
+  async function handleOpenProject(projectId: string) {
+    setBusy(true);
+    try {
+      const loaded = await api.openProject(projectId);
+      setProject(loaded);
+      setPlan(loaded.agentState?.lastPlan ?? null);
+      setDraftName(loaded.name);
+      await refreshProjectsList();
+      setView('workspace');
+      showToast(`Opened “${loaded.name}”.`, 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
   }
 
-  return <div className="shell">
-    <aside className="sidebar">
-      <div className="brand"><div className="brand-mark">F</div><div><b>FRAMEPILOT</b><small>INTELLIGENT VIDEO EDITOR</small></div></div>
-      <div className="side-label">WORKSPACE</div><button className="nav active">▣ &nbsp; Current project</button>
-      <div className="side-label">WORKFLOW</div>
-      <button className={`nav ${tab === 'media' ? 'selected' : ''}`} onClick={() => setTab('media')}>▤ &nbsp; Media sources</button>
-      <button className={`nav ${tab === 'agent' ? 'selected' : ''}`} onClick={() => setTab('agent')}>✳ &nbsp; Editing agent</button>
-      <div className="side-bottom"><span className="dot" /> LOCAL ENGINE<small>FramePilot · 0.2.0</small></div>
-    </aside>
-    <main className="main">
-      <header><div><div className="eyebrow">PROJECT WORKSPACE</div><h1>{project?.name ?? 'Loading project…'}</h1></div><div className="status"><span className="dot" /> LOCAL</div></header>
-      <section className="hero"><div><div className="eyebrow">MEDIA INTELLIGENCE · 0.2</div><h2>Understand every stream.</h2><p>Import media, inspect its streams independently and define what each stream contributes to your edit.</p><button className="primary" disabled={busy || !project?.media.length} onClick={createPlan}>✳ &nbsp; Analyse project & create plan</button></div><div className="hero-orbit"><div className="orbit-ring ring-one" /><div className="orbit-ring ring-two" /><div className="orbit-core">✳</div><span className="orbit-tag tag-a">DISCOVER</span><span className="orbit-tag tag-b">CLASSIFY</span><span className="orbit-tag tag-c">PREPARE</span></div></section>
-      <div className="metrics"><div><small>MEDIA SOURCES</small><strong>{project?.media.length ?? 0}</strong></div><div><small>VIDEO STREAMS</small><strong>{streamCounts.video}</strong></div><div><small>AUDIO STREAMS</small><strong>{streamCounts.audio}</strong></div><div><small>ENABLED STREAMS</small><strong>{streamCounts.enabled}</strong></div></div>
-      <div className="section-head"><div><div className="eyebrow">{tab === 'media' ? 'SOURCE MANAGEMENT' : 'AGENT ORCHESTRATION'}</div><h3>{tab === 'media' ? 'Media sources & streams' : 'Editing agent'}</h3></div>{tab === 'media' && <label className="upload">＋ Import media<input type="file" multiple accept="video/*,audio/*,.mkv,.mov,.mp4,.wav,.mp3,.m4a,.webm,.flac,.aac,.ogg" onChange={e => { void importFiles(e.target.files); e.currentTarget.value = ''; }} disabled={busy} /></label>}</div>
-      {tab === 'media' ? <div className="media-list">
-        {!project?.media.length ? <div className="empty"><div className="empty-icon">＋</div><h3>Bring in your source media</h3><p>Import recordings, camera footage and separate audio files. FramePilot will discover every audio, video and other stream independently.</p><label className="primary upload big">Choose media files<input type="file" multiple onChange={e => { void importFiles(e.target.files); e.currentTarget.value = ''; }} disabled={busy} /></label><small>Files are copied into this local project workspace.</small></div> : project.media.map(media => {
-          const isOpen = expanded.includes(media.id);
-          return <article className="media-card media-card-expanded" key={media.id}>
-            <button className="media-toggle" onClick={() => setExpanded(current => isOpen ? current.filter(id => id !== media.id) : [...current, media.id])} aria-expanded={isOpen}>
-              <span className="file-icon">▧</span><span className="media-info"><b>{media.name}</b><small>{media.formatLongName ?? media.formatName ?? 'Media'} · {fmtDuration(media.durationSeconds)} · {(media.sizeBytes / 1024 / 1024).toFixed(1)} MB · {media.streams.length} stream(s)</small></span><span className="good">INSPECTED</span><span className="chevron">{isOpen ? '−' : '+'}</span>
-            </button>
-            {isOpen && <div className="stream-table-wrap"><div className="stream-table-head"><span>STREAM</span><span>TECHNICAL DETAILS</span><span>ROLE</span><span>USE</span></div>
-              {media.streams.map(stream => <div className={`stream-row ${stream.enabled ? '' : 'stream-disabled'}`} key={stream.id}>
-                <div className="stream-kind"><b>{stream.type.toUpperCase()}</b><small>Index {stream.streamIndex}{stream.disposition?.default ? ' · Default' : ''}{stream.disposition?.attachedPicture ? ' · Cover art' : ''}</small></div>
-                <div className="stream-specs"><b>{stream.codecLongName ?? stream.codec ?? 'Unknown codec'}{stream.profile ? ` · ${stream.profile}` : ''}</b><small>{stream.type === 'video' ? `${stream.width ?? '?'} × ${stream.height ?? '?'} · ${stream.frameRate ?? 'Unknown'} fps · ${stream.pixelFormat ?? 'pixel format n/a'} · ${fmtRate(stream.bitRate)}` : stream.type === 'audio' ? `${stream.sampleRate ? `${stream.sampleRate.toLocaleString()} Hz` : 'Unknown rate'} · ${stream.channels ?? '?'} ch · ${stream.channelLayout ?? 'layout n/a'} · ${fmtRate(stream.bitRate)}` : `Duration ${fmtDuration(stream.durationSeconds)} · ${stream.language ?? 'Language unspecified'}`}</small><small className="muted-spec">Time base: {stream.timeBase ?? '—'} · Start: {stream.startTimeSeconds ?? '—'}s{stream.language ? ` · ${stream.language}` : ''}{stream.title ? ` · ${stream.title}` : ''}</small></div>
-                <div><select aria-label={`Role for stream ${stream.streamIndex}`} value={stream.role ?? (stream.type === 'video' ? 'unassigned-video' : 'unassigned-audio')} onChange={e => void updateStream(media.id, stream.id, { role: e.target.value })} disabled={!roles[stream.type]}>{(roles[stream.type] ?? [{ value: 'unassigned', label: 'Unassigned' }, { value: 'other', label: 'Other' }]).map(role => <option key={role.value} value={role.value}>{role.label}</option>)}</select></div>
-                <div className="stream-use"><input type="checkbox" checked={stream.enabled} onChange={e => void updateStream(media.id, stream.id, { enabled: e.target.checked })} aria-label={`Use stream ${stream.streamIndex}`} /><span>{stream.enabled ? 'Included' : 'Excluded'}</span></div>
-              </div>)}
-            </div>}
-          </article>;
-        })}
-      </div> : <div className="agent-panel">{plan ? <><div className="plan-summary"><span className="spark">✳</span><div><b>Agent analysis</b><p>{plan.summary}</p><small>Next action: {plan.nextAction}</small></div></div>{plan.tasks.map(task => <div className="task" key={task.id}><span className={`task-state ${task.status}`}>{task.status === 'complete' ? '✓' : task.status === 'needs_input' ? '!' : '·'}</span><div><b>{task.title}</b><p>{task.detail}</p></div><small>{task.status.replace('_', ' ').toUpperCase()}</small></div>)}</> : <div className="empty compact"><div className="empty-icon">✳</div><h3>Your editing agent is ready</h3><p>Import media, assign stream roles and ask the agent to prepare its first workflow plan.</p><button className="primary" disabled={!project?.media.length || busy} onClick={createPlan}>Analyse project</button></div>}</div>}
-      <footer><span>{busy ? 'Working…' : message}</span><span>Media remains on this computer</span></footer>
-    </main>
-  </div>;
+  async function handleRenameProject() {
+    if (!project) return;
+    const trimmed = draftName.trim();
+    setEditingName(false);
+    if (!trimmed || trimmed === project.name) {
+      setDraftName(project.name);
+      return;
+    }
+    try {
+      const updated = await api.updateProject({ name: trimmed });
+      setProject(updated);
+      setDraftName(updated.name);
+      await refreshProjectsList();
+      showToast(`Renamed project to “${updated.name}”.`, 'ok');
+    } catch (err) {
+      setDraftName(project.name);
+      showToast((err as Error).message, 'error');
+    }
+  }
+
+  function handleCancelUpload() {
+    uploadAbortRef.current?.abort();
+  }
+
+  async function handleImportFiles(files: FileList | null) {
+    if (!files?.length) return;
+    const list = Array.from(files);
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
+    setBusy(true);
+    let succeeded = 0;
+    let cancelled = false;
+    const failures: string[] = [];
+
+    try {
+      for (let i = 0; i < list.length; i++) {
+        if (abortController.signal.aborted) {
+          cancelled = true;
+          break;
+        }
+        const file = list[i];
+        const startedAt = performance.now();
+        setUploadState({
+          fileName: file.name,
+          fileIndex: i + 1,
+          fileCount: list.length,
+          loadedBytes: 0,
+          totalBytes: file.size,
+          bytesPerSecond: null,
+          phase: 'uploading'
+        });
+
+        try {
+          const media = await api.uploadMedia(file, {
+            signal: abortController.signal,
+            onProgress: (loadedBytes, totalBytes, phase) => {
+              const elapsedSec = (performance.now() - startedAt) / 1000;
+              const bytesPerSecond = elapsedSec > 0.15 ? loadedBytes / elapsedSec : null;
+              setUploadState({
+                fileName: file.name,
+                fileIndex: i + 1,
+                fileCount: list.length,
+                loadedBytes,
+                totalBytes,
+                bytesPerSecond,
+                phase
+              });
+            }
+          });
+          setProject(current =>
+            current
+              ? {
+                  ...current,
+                  media: [...current.media, media],
+                  agentState: current.agentState
+                    ? {
+                        ...current.agentState,
+                        approvals: Object.fromEntries(
+                          Object.entries(current.agentState.approvals).filter(([k]) => k !== 'approve-inventory')
+                        )
+                      }
+                    : current.agentState
+                }
+              : current
+          );
+          succeeded++;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            cancelled = true;
+            break;
+          }
+          failures.push(`${file.name}: ${(err as Error).message}`);
+        }
+      }
+
+      // Refresh active plan automatically if one existed
+      if (succeeded > 0 && plan) {
+        const updatedPlan = await api.createPlan(project?.agentState?.instruction);
+        setPlan(updatedPlan);
+        const refreshed = await api.getProject();
+        setProject(refreshed);
+      }
+
+      await refreshProjectsList();
+      if (cancelled) {
+        showToast(
+          succeeded > 0
+            ? `Upload cancelled after importing ${succeeded} file${succeeded === 1 ? '' : 's'}. Incomplete file cleaned up.`
+            : 'Upload cancelled. Incomplete file cleaned up.',
+          'info'
+        );
+      } else if (failures.length) {
+        showToast(`${succeeded} imported, ${failures.length} failed — ${failures.join(' | ')}`, 'error');
+      } else {
+        showToast(`Imported ${succeeded} source file${succeeded === 1 ? '' : 's'} and discovered all streams.`, 'ok');
+      }
+    } finally {
+      uploadAbortRef.current = null;
+      setUploadState(null);
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdateStream(mediaId: string, streamId: string, patch: { enabled?: boolean; role?: string }) {
+    try {
+      const updatedStream = await api.updateStream(mediaId, streamId, patch);
+      setProject(current => {
+        if (!current) return current;
+        return {
+          ...current,
+          media: current.media.map(m =>
+            m.id !== mediaId
+              ? m
+              : {
+                  ...m,
+                  streams: m.streams.map(s => (s.id === streamId ? updatedStream : s))
+                }
+          )
+        };
+      });
+      if (plan) {
+        const refreshedProject = await api.getProject();
+        setProject(refreshedProject);
+        setPlan(refreshedProject.agentState?.lastPlan ?? plan);
+      }
+      await refreshProjectsList();
+      showToast(
+        patch.enabled !== undefined
+          ? `Stream #${updatedStream.streamIndex} ${updatedStream.enabled ? 'included' : 'excluded'}.`
+          : `Updated role for stream #${updatedStream.streamIndex}.`,
+        'ok'
+      );
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    }
+  }
+
+  async function handleRunPlan(instruction: string) {
+    setBusy(true);
+    try {
+      const nextPlan = await api.createPlan(instruction);
+      setPlan(nextPlan);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      await refreshProjectsList();
+      showToast('Local editing plan updated from current media inventory.', 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAnswerQuestion(questionId: string, answer: string) {
+    setBusy(true);
+    try {
+      const updated = await api.updateProject({
+        agentState: { answers: { [questionId]: answer } }
+      });
+      setProject(updated);
+      setPlan(updated.agentState?.lastPlan ?? null);
+      showToast('Preference recorded in project brief.', 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDecisionApproval(approvalId: string, decision: 'approved' | 'rejected') {
+    setBusy(true);
+    try {
+      const updated = await api.updateProject({
+        agentState: { approvals: { [approvalId]: decision } }
+      });
+      setProject(updated);
+      setPlan(updated.agentState?.lastPlan ?? null);
+      showToast(
+        decision === 'approved' ? 'Approval confirmed and saved.' : 'Approval held — adjust inventory and re-approve.',
+        'ok'
+      );
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        view={view}
+        onSelectView={setView}
+        project={project}
+        projectCount={projects.length}
+        mediaCount={project?.media.length ?? 0}
+        deliverableCount={project?.deliverables?.length ?? 0}
+        health={health}
+        needsAttention={needsAttention}
+      />
+
+      <main className="main-stage">
+        {view === 'projects' ? (
+          <ProjectsView
+            projects={projects}
+            activeProjectId={project?.id ?? null}
+            busy={busy}
+            onCreateProject={handleCreateProject}
+            onOpenProject={handleOpenProject}
+            onEnterWorkspace={() => setView('workspace')}
+          />
+        ) : view === 'deliverables' && project ? (
+          <DeliverablesView
+            project={project}
+            plan={plan}
+            health={health}
+            onBackToWorkspace={() => setView('workspace')}
+          />
+        ) : (
+          <div className="workspace-view">
+            <header className="workspace-topbar">
+              <div className="topbar-left">
+                <span className="eyebrow">PROJECT WORKSPACE</span>
+                <div className="topbar-title-row">
+                  {editingName ? (
+                    <input
+                      className="inline-title-input"
+                      value={draftName}
+                      onChange={e => setDraftName(e.target.value)}
+                      onBlur={() => void handleRenameProject()}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') void handleRenameProject();
+                        if (e.key === 'Escape') {
+                          setDraftName(project?.name ?? '');
+                          setEditingName(false);
+                        }
+                      }}
+                      autoFocus
+                      maxLength={120}
+                    />
+                  ) : (
+                    <button
+                      type="button"
+                      className="title-edit-btn"
+                      onClick={() => {
+                        setDraftName(project?.name ?? '');
+                        setEditingName(true);
+                      }}
+                      title="Click to rename project"
+                    >
+                      <h1>{project?.name ?? 'Loading project…'}</h1>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setView('projects')}
+                    title="Browse or create projects"
+                  >
+                    <FolderIcon size={14} />
+                    <span>Projects</span>
+                  </button>
+                </div>
+                {project?.description && (
+                  <p className="topbar-desc">{project.description}</p>
+                )}
+              </div>
+
+              <div className="topbar-metrics">
+                <div className="top-metric">
+                  <span>SOURCES</span>
+                  <strong>{stats.sources}</strong>
+                </div>
+                <div className="top-metric">
+                  <span>STREAMS</span>
+                  <strong>{stats.enabledStreams}/{stats.totalStreams}</strong>
+                </div>
+                <div className="top-metric">
+                  <span>ROLES</span>
+                  <strong className={stats.rolesReady ? 'text-lime' : stats.unassignedEnabled > 0 ? 'text-warn' : ''}>
+                    {!stats.sources ? '—' : stats.rolesReady ? 'Ready' : `${stats.unassignedEnabled} open`}
+                  </strong>
+                </div>
+              </div>
+            </header>
+
+            {project ? (
+              <div className="workspace-grid">
+                <AgentCenter
+                  project={project}
+                  plan={plan}
+                  busy={busy}
+                  onRunPlan={handleRunPlan}
+                  onAnswerQuestion={handleAnswerQuestion}
+                  onDecisionApproval={handleDecisionApproval}
+                  onOpenDeliverables={() => setView('deliverables')}
+                />
+                <MediaInventoryPanel
+                  media={project.media}
+                  busy={busy}
+                  uploadState={uploadState}
+                  maxUploadBytes={health?.maxUploadBytes}
+                  onImportFiles={handleImportFiles}
+                  onCancelUpload={handleCancelUpload}
+                  onUpdateStream={handleUpdateStream}
+                />
+              </div>
+            ) : (
+              <div className="loading-state">Connecting to local FramePilot engine…</div>
+            )}
+          </div>
+        )}
+
+        <footer className="status-footer">
+          <div className="footer-left">
+            {toast ? (
+              <span className={`footer-toast kind-${toast.kind}`}>
+                {toast.kind === 'error' ? <AlertIcon size={13} /> : toast.kind === 'ok' ? <CheckIcon size={13} /> : null}
+                <span>{toast.text}</span>
+              </span>
+            ) : (
+              <span>Local project ready</span>
+            )}
+          </div>
+          <span className="footer-right">
+            FramePilot · v{health?.version ?? '0.2.0'} · Local processing only
+          </span>
+        </footer>
+      </main>
+    </div>
+  );
 }
