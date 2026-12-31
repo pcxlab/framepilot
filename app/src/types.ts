@@ -1,3 +1,6 @@
+export type ProductionCategory = 'audio' | 'screen' | 'presenter';
+export type SourcePriority = 'primary' | 'secondary';
+
 export type StreamDisposition = {
   default: boolean;
   forced: boolean;
@@ -13,8 +16,13 @@ export type Stream = {
   codecLongName: string | null;
   profile: string | null;
   codecTag?: string | null;
-  role: string | null;
   enabled: boolean;
+  category: ProductionCategory | null;
+  priority: SourcePriority | null;
+  syncReference: boolean;
+  sourceLabel?: string | null;
+  role?: string | null;
+  legacyRole?: string | null;
   width: number | null;
   height: number | null;
   codedWidth?: number | null;
@@ -40,6 +48,18 @@ export type Stream = {
   disposition?: StreamDisposition;
 };
 
+export type StreamPatch = {
+  enabled?: boolean;
+  category?: ProductionCategory | null;
+  priority?: SourcePriority | null;
+  syncReference?: boolean;
+  sourceLabel?: string | null;
+};
+
+export type StreamUpdateResponse = Stream & {
+  changedStreams?: Stream[];
+};
+
 export type Media = {
   id: string;
   name: string;
@@ -53,6 +73,36 @@ export type Media = {
   totalBitRate: number | null;
   streamCount?: number;
   streams: Stream[];
+};
+
+export type ProductionSourceRef = {
+  mediaId: string;
+  mediaName: string;
+  streamId: string;
+  streamIndex: number;
+  type: string;
+  enabled: boolean;
+  category: ProductionCategory | null;
+  priority: SourcePriority | null;
+  sourceLabel: string | null;
+  syncReference: boolean;
+};
+
+export type CategorySummary = {
+  total: number;
+  enabled: number;
+  primaryCount: number;
+  secondaryCount: number;
+  primary: ProductionSourceRef | null;
+  secondaries: ProductionSourceRef[];
+};
+
+export type ProductionSummary = {
+  categories: Record<ProductionCategory, CategorySummary>;
+  unclassifiedEnabled: number;
+  categoriesMissingPrimary: ProductionCategory[];
+  syncReference: ProductionSourceRef | null;
+  classificationReady: boolean;
 };
 
 export type AgentTaskStatus =
@@ -110,9 +160,12 @@ export type AgentPlanStats = {
   videoStreams: number;
   audioStreams: number;
   otherStreams: number;
-  unassignedEnabled: number;
-  hasPrimaryAudio: boolean;
+  unclassifiedEnabled: number;
+  audioCategoryCount: number;
+  screenCategoryCount: number;
+  presenterCategoryCount: number;
   hasSyncRef: boolean;
+  syncReference: ProductionSourceRef | null;
 };
 
 export type AgentPlan = {
@@ -123,6 +176,7 @@ export type AgentPlan = {
   mode?: string;
   instruction?: string;
   stats?: AgentPlanStats;
+  productionSummary?: ProductionSummary;
   questions?: AgentQuestion[];
   approvals?: AgentApproval[];
   toolLog?: ToolLogEntry[];
@@ -183,7 +237,12 @@ export type ProjectSummary = {
   enabledStreamCount: number;
   videoStreamCount: number;
   audioStreamCount: number;
-  unassignedStreamCount: number;
+  audioCategoryCount: number;
+  screenCategoryCount: number;
+  presenterCategoryCount: number;
+  unclassifiedStreamCount: number;
+  hasSyncRef: boolean;
+  classificationReady: boolean;
   deliverableCount: number;
   hasPlan: boolean;
 };

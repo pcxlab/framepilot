@@ -1,4 +1,4 @@
-import type { AgentPlan, HealthStatus, Media, Project, ProjectSummary, Stream } from './types';
+import type { AgentPlan, HealthStatus, Media, Project, ProjectSummary, StreamPatch, StreamUpdateResponse } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -142,8 +142,8 @@ export const api = {
       xhr.send(file);
     }),
 
-  updateStream: (mediaId: string, streamId: string, patch: { enabled?: boolean; role?: string }) =>
-    request<Stream>(
+  updateStream: (mediaId: string, streamId: string, patch: StreamPatch) =>
+    request<StreamUpdateResponse>(
       `/api/media/${encodeURIComponent(mediaId)}/streams/${encodeURIComponent(streamId)}`,
       {
         method: 'PATCH',

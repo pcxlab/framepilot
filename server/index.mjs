@@ -7,6 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { runFfprobe, normalizeProbe } from './media.mjs';
 import { createInitialPlan } from './agent.mjs';
 import {
+  applyStreamClassificationPatch,
+  migrateLegacyRole,
+  migrateProjectClassification,
+  summarizeProductionSources
+} from './classification.mjs';
+import {
   DEFAULT_MAX_UPLOAD_BYTES,
   UploadError,
   getAvailableDiskBytes,
@@ -29,12 +35,6 @@ await fs.mkdir(projectsDir, { recursive: true });
 await cleanupStaleTempFiles(workspace);
 let project = await loadActiveProject();
 await saveProjectSnapshot(project);
-
-const ALLOWED_ROLES = {
-  video: ['unassigned-video', 'presenter-camera', 'screen-recording', 'b-roll', 'other-video'],
-  audio: ['unassigned-audio', 'primary-audio', 'presenter-mic', 'backup-audio', 'sync-reference', 'other-audio'],
-  other: ['unassigned', 'subtitle', 'data', 'other']
-};
 
 const send = (res, status, data) => {
   if (res.writableEnded || res.destroyed) return;
@@ -218,18 +218,40 @@ const server = http.createServer(async (req, res) => {
       const media = project.media.find(item => item.id === mediaId);
       const stream = media?.streams.find(item => item.id === streamId);
       if (!stream) return send(res, 404, { error: 'Media stream not found.' });
-      if (typeof body.enabled === 'boolean') stream.enabled = body.enabled;
-      if (typeof body.role === 'string') {
-        const allowed = ALLOWED_ROLES[stream.type] ?? ALLOWED_ROLES.other;
-        if (!allowed.includes(body.role)) throw new Error('Role is not valid for this stream type.');
-        stream.role = body.role;
+
+      const patch = {};
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled;
+      if (Object.prototype.hasOwnProperty.call(body, 'category')) patch.category = body.category;
+      if (Object.prototype.hasOwnProperty.call(body, 'priority')) patch.priority = body.priority;
+      if (Object.prototype.hasOwnProperty.call(body, 'syncReference')) patch.syncReference = body.syncReference;
+      if (Object.prototype.hasOwnProperty.call(body, 'sourceLabel')) patch.sourceLabel = body.sourceLabel;
+
+      // Backward compatibility if a legacy caller sends `{ role }`.
+      if (
+        typeof body.role === 'string' &&
+        !Object.prototype.hasOwnProperty.call(patch, 'category') &&
+        !Object.prototype.hasOwnProperty.call(patch, 'priority')
+      ) {
+        const mapped = migrateLegacyRole(body.role, stream.type);
+        patch.category = mapped.category;
+        if (mapped.category !== null) patch.priority = mapped.priority;
+        if (mapped.syncReference) patch.syncReference = true;
+        stream.legacyRole = body.role;
       }
+
+      const { stream: updatedStream, changedStreams } = applyStreamClassificationPatch(project, stream, patch);
       project.updatedAt = new Date().toISOString();
+      if (project.agentState?.approvals?.['approve-inventory']) {
+        const summaryInfo = summarizeProductionSources(project);
+        if (!summaryInfo.classificationReady) {
+          delete project.agentState.approvals['approve-inventory'];
+        }
+      }
       if (project.agentState?.lastPlan) {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
       await persistProject();
-      return send(res, 200, stream);
+      return send(res, 200, { ...updatedStream, changedStreams });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/agent/plan') {
@@ -279,7 +301,7 @@ server.listen(port, '127.0.0.1', () => {
 
 function normalizeProject(raw) {
   const now = new Date().toISOString();
-  return {
+  const normalized = {
     id: raw.id || 'project-default',
     name: raw.name || 'Untitled video project',
     description: typeof raw.description === 'string' ? raw.description : '',
@@ -295,12 +317,14 @@ function normalizeProject(raw) {
       lastPlan: raw.agentState?.lastPlan ?? null
     }
   };
+  migrateProjectClassification(normalized);
+  return normalized;
 }
 
 function summarizeProject(p, activeId) {
   const streams = (p.media ?? []).flatMap(m => m.streams ?? []);
   const enabled = streams.filter(s => s.enabled !== false);
-  const unassigned = enabled.filter(s => !s.role || s.role === 'unassigned' || s.role === 'unassigned-video' || s.role === 'unassigned-audio');
+  const prod = summarizeProductionSources(p);
   return {
     id: p.id,
     name: p.name,
@@ -313,7 +337,12 @@ function summarizeProject(p, activeId) {
     enabledStreamCount: enabled.length,
     videoStreamCount: streams.filter(s => s.type === 'video').length,
     audioStreamCount: streams.filter(s => s.type === 'audio').length,
-    unassignedStreamCount: unassigned.length,
+    audioCategoryCount: prod.categories.audio.enabled,
+    screenCategoryCount: prod.categories.screen.enabled,
+    presenterCategoryCount: prod.categories.presenter.enabled,
+    unclassifiedStreamCount: prod.unclassifiedEnabled,
+    hasSyncRef: Boolean(prod.syncReference),
+    classificationReady: prod.classificationReady,
     deliverableCount: (p.deliverables ?? []).length,
     hasPlan: Boolean(p.agentState?.lastPlan)
   };

@@ -1,40 +1,41 @@
-import type { Project, Stream } from './types';
+import type {
+  ProductionCategory,
+  ProductionSourceRef,
+  ProductionSummary,
+  Project,
+  Stream
+} from './types';
 
-export const STREAM_ROLES: Record<string, { value: string; label: string }[]> = {
-  video: [
-    { value: 'unassigned-video', label: 'Unassigned video' },
-    { value: 'presenter-camera', label: 'Presenter camera' },
-    { value: 'screen-recording', label: 'Screen recording' },
-    { value: 'b-roll', label: 'B-roll / secondary' },
-    { value: 'other-video', label: 'Other video' }
-  ],
-  audio: [
-    { value: 'unassigned-audio', label: 'Unassigned audio' },
-    { value: 'primary-audio', label: 'Primary audio' },
-    { value: 'presenter-mic', label: 'Presenter microphone' },
-    { value: 'backup-audio', label: 'Backup audio' },
-    { value: 'sync-reference', label: 'Sync reference' },
-    { value: 'other-audio', label: 'Other audio' }
-  ],
-  other: [
-    { value: 'unassigned', label: 'Unassigned' },
-    { value: 'subtitle', label: 'Subtitle' },
-    { value: 'data', label: 'Data' },
-    { value: 'other', label: 'Other' }
-  ]
+export const PRODUCTION_CATEGORIES: ProductionCategory[] = ['audio', 'screen', 'presenter'];
+
+export const CATEGORY_LABELS: Record<ProductionCategory, string> = {
+  audio: 'Audio',
+  screen: 'Screen',
+  presenter: 'Presenter'
 };
 
-export function roleLabel(role: string | null | undefined): string {
-  if (!role) return 'Unassigned';
-  for (const list of Object.values(STREAM_ROLES)) {
-    const found = list.find(item => item.value === role);
-    if (found) return found.label;
-  }
-  return role;
+export function allowedCategoriesForStreamType(type: string): ProductionCategory[] {
+  if (type === 'audio') return ['audio'];
+  if (type === 'video') return ['screen', 'presenter'];
+  return [];
 }
 
-export function isUnassignedRole(role: string | null | undefined): boolean {
-  return !role || role === 'unassigned' || role === 'unassigned-video' || role === 'unassigned-audio';
+export function isEligibleStream(stream: Stream): boolean {
+  return stream.type === 'audio' || stream.type === 'video';
+}
+
+export function isUnclassified(stream: Stream): boolean {
+  return isEligibleStream(stream) && !stream.category;
+}
+
+export function categoryLabel(category: ProductionCategory | null | undefined): string {
+  return category ? CATEGORY_LABELS[category] : 'Unclassified';
+}
+
+export function priorityLabel(priority: 'primary' | 'secondary' | null | undefined): string {
+  if (priority === 'primary') return 'Primary';
+  if (priority === 'secondary') return 'Secondary';
+  return 'Unset';
 }
 
 export function fmtDuration(seconds: number | null | undefined): string {
@@ -120,6 +121,65 @@ export function summarizeStreamSpecs(stream: Stream): string {
   return `Duration ${fmtDuration(stream.durationSeconds)}${stream.language ? ` · ${stream.language}` : ''}`;
 }
 
+export function computeProductionSummary(project: Project | null): ProductionSummary {
+  const entries = (project?.media ?? []).flatMap(media =>
+    media.streams.map(stream => ({
+      mediaId: media.id,
+      mediaName: media.name,
+      stream
+    }))
+  );
+
+  const toRef = (e: { mediaId: string; mediaName: string; stream: Stream }): ProductionSourceRef => ({
+    mediaId: e.mediaId,
+    mediaName: e.mediaName,
+    streamId: e.stream.id,
+    streamIndex: e.stream.streamIndex,
+    type: e.stream.type,
+    enabled: e.stream.enabled !== false,
+    category: e.stream.category ?? null,
+    priority: e.stream.priority ?? null,
+    sourceLabel: e.stream.sourceLabel ?? null,
+    syncReference: Boolean(e.stream.syncReference)
+  });
+
+  const categories = {} as ProductionSummary['categories'];
+  for (const cat of PRODUCTION_CATEGORIES) {
+    const matching = entries.filter(e => e.stream.category === cat);
+    const enabled = matching.filter(e => e.stream.enabled !== false);
+    const primary = matching.find(e => e.stream.priority === 'primary') ?? null;
+    const secondaries = matching.filter(e => e.stream.priority === 'secondary');
+    categories[cat] = {
+      total: matching.length,
+      enabled: enabled.length,
+      primaryCount: matching.filter(e => e.stream.priority === 'primary').length,
+      secondaryCount: secondaries.length,
+      primary: primary ? toRef(primary) : null,
+      secondaries: secondaries.map(toRef)
+    };
+  }
+
+  const eligible = entries.filter(e => isEligibleStream(e.stream));
+  const unclassifiedEnabled = eligible.filter(
+    e => e.stream.enabled !== false && !e.stream.category
+  ).length;
+  const categoriesMissingPrimary = PRODUCTION_CATEGORIES.filter(
+    cat => categories[cat].enabled > 0 && categories[cat].primaryCount === 0
+  );
+  const syncEntry = eligible.find(e => Boolean(e.stream.syncReference)) ?? null;
+
+  return {
+    categories,
+    unclassifiedEnabled,
+    categoriesMissingPrimary,
+    syncReference: syncEntry ? toRef(syncEntry) : null,
+    classificationReady:
+      entries.some(e => e.stream.enabled !== false) &&
+      unclassifiedEnabled === 0 &&
+      categoriesMissingPrimary.length === 0
+  };
+}
+
 export function computeInventoryStats(project: Project | null) {
   const media = project?.media ?? [];
   const allStreams = media.flatMap(m => m.streams);
@@ -128,11 +188,8 @@ export function computeInventoryStats(project: Project | null) {
   const video = allStreams.filter(s => s.type === 'video');
   const audio = allStreams.filter(s => s.type === 'audio');
   const other = allStreams.filter(s => s.type !== 'video' && s.type !== 'audio');
-  const enabledVideo = enabled.filter(s => s.type === 'video');
-  const enabledAudio = enabled.filter(s => s.type === 'audio');
-  const unassignedEnabled = enabled.filter(s => isUnassignedRole(s.role));
-  const hasPrimaryAudio = enabledAudio.some(s => s.role === 'primary-audio');
-  const hasSyncReference = enabledAudio.some(s => s.role === 'sync-reference');
+  const production = computeProductionSummary(project);
+
   return {
     sources: media.length,
     totalStreams: allStreams.length,
@@ -141,11 +198,10 @@ export function computeInventoryStats(project: Project | null) {
     videoStreams: video.length,
     audioStreams: audio.length,
     otherStreams: other.length,
-    enabledVideo: enabledVideo.length,
-    enabledAudio: enabledAudio.length,
-    unassignedEnabled: unassignedEnabled.length,
-    hasPrimaryAudio,
-    hasSyncReference,
-    rolesReady: enabled.length > 0 && unassignedEnabled.length === 0
+    unclassifiedEnabled: production.unclassifiedEnabled,
+    categoriesMissingPrimary: production.categoriesMissingPrimary,
+    syncReference: production.syncReference,
+    production,
+    classificationReady: production.classificationReady
   };
 }

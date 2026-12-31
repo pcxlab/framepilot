@@ -1,12 +1,21 @@
-import { useMemo, useState, type DragEvent } from 'react';
-import type { Media, Stream, UploadProgressState } from '../types';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import type {
+  Media,
+  ProductionCategory,
+  Stream,
+  StreamPatch,
+  UploadProgressState
+} from '../types';
 import {
-  STREAM_ROLES,
+  CATEGORY_LABELS,
+  PRODUCTION_CATEGORIES,
+  allowedCategoriesForStreamType,
+  computeProductionSummary,
   fmtBitRate,
   fmtDuration,
   fmtFileSize,
-  isUnassignedRole,
-  roleLabel,
+  isEligibleStream,
+  isUnclassified,
   summarizeStreamSpecs
 } from '../format';
 import {
@@ -14,10 +23,11 @@ import {
   ChevronDownIcon,
   FileDataIcon,
   FilmIcon,
+  LockIcon,
   UploadIcon
 } from './Icons';
 
-type FilterKey = 'all' | 'enabled' | 'excluded' | 'unassigned';
+type FilterKey = 'all' | 'enabled' | 'excluded' | 'unclassified';
 
 type MediaInventoryPanelProps = {
   media: Media[];
@@ -26,7 +36,7 @@ type MediaInventoryPanelProps = {
   maxUploadBytes?: number;
   onImportFiles: (files: FileList | null) => Promise<void>;
   onCancelUpload: () => void;
-  onUpdateStream: (mediaId: string, streamId: string, patch: { enabled?: boolean; role?: string }) => Promise<void>;
+  onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
 };
 
 export function MediaInventoryPanel({
@@ -49,11 +59,16 @@ export function MediaInventoryPanel({
       total: all.length,
       enabled: all.filter(s => s.enabled).length,
       excluded: all.filter(s => !s.enabled).length,
-      unassigned: all.filter(s => s.enabled && isUnassignedRole(s.role)).length,
+      unclassified: all.filter(s => s.enabled && isUnclassified(s)).length,
       video: all.filter(s => s.type === 'video').length,
       audio: all.filter(s => s.type === 'audio').length
     };
   }, [media]);
+
+  const production = useMemo(
+    () => computeProductionSummary({ id: '', name: '', media }),
+    [media]
+  );
 
   function toggleExpand(mediaId: string) {
     setExpanded(current =>
@@ -73,7 +88,7 @@ export function MediaInventoryPanel({
   function filterStreams(streams: Stream[]): Stream[] {
     if (filter === 'enabled') return streams.filter(s => s.enabled);
     if (filter === 'excluded') return streams.filter(s => !s.enabled);
-    if (filter === 'unassigned') return streams.filter(s => s.enabled && isUnassignedRole(s.role));
+    if (filter === 'unclassified') return streams.filter(s => s.enabled && isUnclassified(s));
     return streams;
   }
 
@@ -88,11 +103,11 @@ export function MediaInventoryPanel({
       onDragOver={e => { e.preventDefault(); if (!busy) setIsDragging(true); }}
       onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setIsDragging(false); }}
       onDrop={handleDrop}
-      aria-label="Media source and stream inventory"
+      aria-label="Production sources and stream inventory"
     >
       <div className="inventory-header">
         <div>
-          <span className="eyebrow">SOURCE INVENTORY</span>
+          <span className="eyebrow">PRODUCTION SOURCES</span>
           <h2>Media &amp; streams</h2>
         </div>
         <label className={`btn btn-secondary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
@@ -111,9 +126,107 @@ export function MediaInventoryPanel({
         </label>
       </div>
 
+      {/* Production Categories Overview: Audio / Screen / Presenter */}
+      {media.length > 0 && (
+        <div className="production-overview" aria-label="Production category assignments">
+          {PRODUCTION_CATEGORIES.map(cat => {
+            const info = production.categories[cat];
+            const items = [
+              ...(info.primary ? [info.primary] : []),
+              ...info.secondaries
+            ];
+            return (
+              <div className="category-group" key={cat}>
+                <div className="category-group-head">
+                  <span className={`category-dot cat-${cat}`} />
+                  <span className="category-name">{CATEGORY_LABELS[cat]}</span>
+                  <span className="category-count">
+                    {info.total === 0
+                      ? 'None'
+                      : info.primary
+                        ? `${info.enabled} active`
+                        : 'No Primary'}
+                  </span>
+                </div>
+                {items.length > 0 ? (
+                  <div className="category-items">
+                    {items.map(ref => (
+                      <div
+                        key={ref.streamId}
+                        className={`category-chip ${ref.priority === 'primary' ? 'is-primary' : 'is-secondary'} ${ref.enabled ? '' : 'is-excluded'}`}
+                      >
+                        <span className={`priority-pill prio-${ref.priority ?? 'secondary'}`}>
+                          {ref.priority === 'primary' ? 'P' : 'S'}
+                        </span>
+                        <span className="category-chip-label" title={`${ref.mediaName} #${ref.streamIndex}`}>
+                          {ref.mediaName}
+                          <span className="chip-stream-idx">#{ref.streamIndex}</span>
+                          {ref.sourceLabel && <span className="chip-custom-label">· {ref.sourceLabel}</span>}
+                        </span>
+                        {ref.syncReference && (
+                          <span className="sync-mini-badge" title="Designated sync reference (sync not yet run)">
+                            SYNC
+                          </span>
+                        )}
+                        {ref.priority !== 'primary' && (
+                          <button
+                            type="button"
+                            className="promote-btn"
+                            title={`Make ${ref.mediaName} #${ref.streamIndex} Primary ${CATEGORY_LABELS[cat]}`}
+                            disabled={busy}
+                            onClick={() => void onUpdateStream(ref.mediaId, ref.streamId, { priority: 'primary' })}
+                          >
+                            Primary
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="category-empty-hint">No {CATEGORY_LABELS[cat].toLowerCase()} streams assigned</div>
+                )}
+              </div>
+            );
+          })}
+
+          <div className="sync-ref-strip">
+            <div className="sync-ref-head">
+              <span className="sync-ref-label">SYNC REFERENCE</span>
+              <span className="sync-ref-note">
+                <LockIcon size={10} /> Optional · Independent of Primary
+              </span>
+            </div>
+            {production.syncReference ? (
+              <div className="sync-ref-active">
+                <span className="sync-ref-value">
+                  {production.syncReference.mediaName} #{production.syncReference.streamIndex}
+                  {production.syncReference.sourceLabel ? ` (${production.syncReference.sourceLabel})` : ''}
+                </span>
+                <button
+                  type="button"
+                  className="link-btn btn-xs"
+                  disabled={busy}
+                  onClick={() =>
+                    void onUpdateStream(
+                      production.syncReference!.mediaId,
+                      production.syncReference!.streamId,
+                      { syncReference: false }
+                    )
+                  }
+                >
+                  Clear
+                </button>
+              </div>
+            ) : (
+              <span className="sync-ref-none">None designated · Sync engine not yet implemented</span>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="inventory-stats">
         <div className="inv-stat">
-          <span>SOURCES</span>
+          <span>FILES</span>
           <strong>{summary.sources}</strong>
         </div>
         <div className="inv-stat">
@@ -138,7 +251,7 @@ export function MediaInventoryPanel({
             ['all', `All (${summary.total})`],
             ['enabled', `Selected (${summary.enabled})`],
             ['excluded', `Excluded (${summary.excluded})`],
-            ['unassigned', `Needs role (${summary.unassigned})`]
+            ['unclassified', `Unclassified (${summary.unclassified})`]
           ] as [FilterKey, string][]).map(([key, label]) => (
             <button
               key={key}
@@ -208,7 +321,7 @@ export function MediaInventoryPanel({
             </div>
             <h3>Drop media files here</h3>
             <p>
-              Import camera footage, screen recordings, and separate audio tracks. FFprobe inspects every stream locally inside your workspace.
+              Import screen recordings, camera footage, and separate audio files. Classify each stream independently into Audio, Screen, or Presenter.
             </p>
             <label className={`btn btn-primary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
               <UploadIcon size={14} />
@@ -241,7 +354,7 @@ export function MediaInventoryPanel({
             const streamsToShow = filterStreams(item.streams);
             const activeCount = item.streams.filter(s => s.enabled).length;
             const excludedCount = item.streams.length - activeCount;
-            const unassignedCount = item.streams.filter(s => s.enabled && isUnassignedRole(s.role)).length;
+            const unclassifiedCount = item.streams.filter(s => s.enabled && isUnclassified(s)).length;
 
             return (
               <article
@@ -270,10 +383,10 @@ export function MediaInventoryPanel({
                       {excludedCount > 0 && (
                         <span className="mini-pill pill-excluded">{excludedCount} excluded</span>
                       )}
-                      {unassignedCount > 0 ? (
-                        <span className="mini-pill pill-warn">{unassignedCount} needs role</span>
+                      {unclassifiedCount > 0 ? (
+                        <span className="mini-pill pill-warn">{unclassifiedCount} unclassified</span>
                       ) : activeCount > 0 ? (
-                        <span className="mini-pill pill-ready">roles set</span>
+                        <span className="mini-pill pill-ready">classified</span>
                       ) : null}
                     </span>
                   </span>
@@ -285,68 +398,21 @@ export function MediaInventoryPanel({
                 {isOpen && (
                   <div className="stream-list">
                     {streamsToShow.map(stream => {
-                      const roleOptions = STREAM_ROLES[stream.type] ?? STREAM_ROLES.other;
-                      const currentRole = stream.role ?? roleOptions[0].value;
-                      const unassigned = stream.enabled && isUnassignedRole(currentRole);
+                      const eligible = isEligibleStream(stream);
+                      const allowedCats = allowedCategoriesForStreamType(stream.type);
+                      const unclassified = stream.enabled && isUnclassified(stream);
 
                       return (
-                        <div
+                        <StreamRow
                           key={stream.id}
-                          className={`stream-item ${stream.enabled ? '' : 'is-excluded'} ${unassigned ? 'needs-role' : ''}`}
-                        >
-                          <div className="stream-item-top">
-                            <span className={`stream-type-badge type-${stream.type === 'video' || stream.type === 'audio' ? stream.type : 'other'}`}>
-                              {stream.type === 'video' ? <FilmIcon size={12} /> : stream.type === 'audio' ? <AudioIcon size={12} /> : <FileDataIcon size={12} />}
-                              <span>{stream.type.toUpperCase()} #{stream.streamIndex}</span>
-                            </span>
-
-                            <label className="stream-toggle" title={stream.enabled ? 'Exclude stream from project' : 'Include stream in project'}>
-                              <input
-                                type="checkbox"
-                                checked={stream.enabled}
-                                aria-label={`Use stream ${stream.streamIndex}`}
-                                onChange={e => void onUpdateStream(item.id, stream.id, { enabled: e.target.checked })}
-                              />
-                              <span className="toggle-track"><span className="toggle-thumb" /></span>
-                              <span className="toggle-label">{stream.enabled ? 'Included' : 'Excluded'}</span>
-                            </label>
-                          </div>
-
-                          <div className="stream-codec-line">
-                            <strong>{stream.codecLongName ?? stream.codec ?? 'Unknown codec'}</strong>
-                            {stream.profile && <span className="stream-profile">{stream.profile}</span>}
-                            {stream.disposition?.default && <span className="disp-tag">Default</span>}
-                            {stream.disposition?.forced && <span className="disp-tag">Forced</span>}
-                            {stream.disposition?.attachedPicture && <span className="disp-tag">Cover art</span>}
-                          </div>
-
-                          <div className="stream-specs-primary">{summarizeStreamSpecs(stream)}</div>
-
-                          <div className="stream-specs-secondary">
-                            <span>TB {stream.timeBase ?? '—'}</span>
-                            <span>Start {stream.startTimeSeconds != null ? `${stream.startTimeSeconds}s` : '—'}</span>
-                            {stream.frameRate && stream.type === 'video' && <span>Raw {stream.frameRate}</span>}
-                            {stream.language && <span>Lang {stream.language}</span>}
-                            {stream.title && <span title={stream.title}>“{stream.title}”</span>}
-                          </div>
-
-                          <div className="stream-role-row">
-                            <span className="stream-role-label">Role</span>
-                            <select
-                              aria-label={`Role for stream ${stream.streamIndex}`}
-                              value={currentRole}
-                              disabled={!STREAM_ROLES[stream.type] && stream.type === 'unknown'}
-                              onChange={e => void onUpdateStream(item.id, stream.id, { role: e.target.value })}
-                            >
-                              {roleOptions.map(opt => (
-                                <option key={opt.value} value={opt.value}>
-                                  {opt.label}
-                                </option>
-                              ))}
-                            </select>
-                            <span className="sr-only">{roleLabel(currentRole)}</span>
-                          </div>
-                        </div>
+                          mediaId={item.id}
+                          stream={stream}
+                          eligible={eligible}
+                          allowedCats={allowedCats}
+                          unclassified={unclassified}
+                          busy={busy}
+                          onUpdateStream={onUpdateStream}
+                        />
                       );
                     })}
                   </div>
@@ -357,5 +423,197 @@ export function MediaInventoryPanel({
         )}
       </div>
     </section>
+  );
+}
+
+function StreamRow({
+  mediaId,
+  stream,
+  eligible,
+  allowedCats,
+  unclassified,
+  busy,
+  onUpdateStream
+}: {
+  mediaId: string;
+  stream: Stream;
+  eligible: boolean;
+  allowedCats: ProductionCategory[];
+  unclassified: boolean;
+  busy: boolean;
+  onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
+}) {
+  const [labelDraft, setLabelDraft] = useState(stream.sourceLabel ?? '');
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setLabelDraft(stream.sourceLabel ?? '');
+  }, [stream.id, stream.sourceLabel]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, []);
+
+  function commitLabel(nextValue: string) {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const cleaned = nextValue.trim();
+    const existing = (stream.sourceLabel ?? '').trim();
+    if (cleaned !== existing) {
+      void onUpdateStream(mediaId, stream.id, { sourceLabel: cleaned || null });
+    }
+  }
+
+  function handleLabelChange(value: string) {
+    setLabelDraft(value);
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      const cleaned = value.trim();
+      const existing = (stream.sourceLabel ?? '').trim();
+      if (cleaned !== existing) {
+        void onUpdateStream(mediaId, stream.id, { sourceLabel: cleaned || null });
+      }
+    }, 300);
+  }
+
+  return (
+    <div
+      className={`stream-item ${stream.enabled ? '' : 'is-excluded'} ${unclassified ? 'needs-role' : ''}`}
+    >
+      <div className="stream-item-top">
+        <span className={`stream-type-badge type-${stream.type === 'video' || stream.type === 'audio' ? stream.type : 'other'}`}>
+          {stream.type === 'video' ? <FilmIcon size={12} /> : stream.type === 'audio' ? <AudioIcon size={12} /> : <FileDataIcon size={12} />}
+          <span>{stream.type.toUpperCase()} #{stream.streamIndex}</span>
+        </span>
+
+        <label className="stream-toggle" title={stream.enabled ? 'Exclude stream from project' : 'Include stream in project'}>
+          <input
+            type="checkbox"
+            checked={stream.enabled}
+            aria-label={`Use stream ${stream.streamIndex}`}
+            onChange={e => void onUpdateStream(mediaId, stream.id, { enabled: e.target.checked })}
+          />
+          <span className="toggle-track"><span className="toggle-thumb" /></span>
+          <span className="toggle-label">{stream.enabled ? 'Included' : 'Excluded'}</span>
+        </label>
+      </div>
+
+      <div className="stream-codec-line">
+        <strong>{stream.codecLongName ?? stream.codec ?? 'Unknown codec'}</strong>
+        {stream.profile && <span className="stream-profile">{stream.profile}</span>}
+        {stream.disposition?.default && <span className="disp-tag">Default</span>}
+        {stream.disposition?.forced && <span className="disp-tag">Forced</span>}
+        {stream.disposition?.attachedPicture && <span className="disp-tag">Cover art</span>}
+      </div>
+
+      <div className="stream-specs-primary">{summarizeStreamSpecs(stream)}</div>
+
+      <div className="stream-specs-secondary">
+        <span>TB {stream.timeBase ?? '—'}</span>
+        <span>Start {stream.startTimeSeconds != null ? `${stream.startTimeSeconds}s` : '—'}</span>
+        {stream.frameRate && stream.type === 'video' && <span>Raw {stream.frameRate}</span>}
+        {stream.language && <span>Lang {stream.language}</span>}
+        {stream.title && <span title={stream.title}>“{stream.title}”</span>}
+      </div>
+
+      {eligible && (
+        <div className="stream-classify-box">
+          <div className="classify-row">
+            <span className="stream-role-label">Category</span>
+            <select
+              aria-label={`Category for stream ${stream.streamIndex}`}
+              value={stream.category ?? ''}
+              disabled={busy}
+              onChange={e => {
+                const value = e.target.value;
+                void onUpdateStream(mediaId, stream.id, {
+                  category: value === '' ? null : (value as ProductionCategory)
+                });
+              }}
+            >
+              <option value="">Unclassified</option>
+              {allowedCats.map(cat => (
+                <option key={cat} value={cat}>
+                  {CATEGORY_LABELS[cat]}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {stream.category && (
+            <div className="classify-row">
+              <span className="stream-role-label">Priority</span>
+              <div className="priority-segmented" role="group" aria-label={`Priority for stream ${stream.streamIndex}`}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={stream.priority === 'primary' ? 'is-active is-primary' : ''}
+                  onClick={() => void onUpdateStream(mediaId, stream.id, { priority: 'primary' })}
+                >
+                  Primary
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  className={stream.priority === 'secondary' ? 'is-active is-secondary' : ''}
+                  onClick={() => void onUpdateStream(mediaId, stream.id, { priority: 'secondary' })}
+                >
+                  Secondary
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="classify-row classify-row-bottom">
+            <input
+              type="text"
+              className="source-label-input"
+              placeholder="Source label (optional)"
+              aria-label={`Source label for stream ${stream.streamIndex}`}
+              value={labelDraft}
+              maxLength={60}
+              disabled={busy}
+              onChange={e => handleLabelChange(e.target.value)}
+              onBlur={() => commitLabel(labelDraft)}
+              onKeyDown={e => {
+                if (e.key === 'Enter') {
+                  commitLabel(labelDraft);
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  if (saveTimerRef.current !== null) {
+                    window.clearTimeout(saveTimerRef.current);
+                    saveTimerRef.current = null;
+                  }
+                  setLabelDraft(stream.sourceLabel ?? '');
+                  e.currentTarget.blur();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className={`sync-ref-btn ${stream.syncReference ? 'is-active' : ''}`}
+              disabled={busy}
+              title="Toggle optional sync reference (independent of Primary priority)"
+              onClick={() =>
+                void onUpdateStream(mediaId, stream.id, {
+                  syncReference: !stream.syncReference
+                })
+              }
+            >
+              {stream.syncReference ? 'Sync ref ✓' : 'Set sync ref'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

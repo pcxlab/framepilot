@@ -34,7 +34,10 @@ export function normalizeProbe(file, probe) {
     profile: stream.profile ?? null,
     codecTag: stream.codec_tag_string ?? null,
     enabled: true,
-    role: defaultRole(stream.codec_type),
+    category: null,
+    priority: null,
+    syncReference: false,
+    sourceLabel: null,
     durationSeconds: numberOrNull(stream.duration),
     startTimeSeconds: numberOrNull(stream.start_time),
     startPts: numberOrNull(stream.start_pts),
@@ -77,9 +80,4 @@ export function normalizeProbe(file, probe) {
   };
 }
 
-function defaultRole(type) {
-  if (type === 'video') return 'unassigned-video';
-  if (type === 'audio') return 'unassigned-audio';
-  return 'unassigned';
-}
 function numberOrNull(value) { const n = Number(value); return value == null || value === '' || !Number.isFinite(n) ? null : n; }

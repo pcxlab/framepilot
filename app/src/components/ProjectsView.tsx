@@ -119,12 +119,14 @@ export function ProjectsView({
           <div className="project-grid">
             {projects.map(item => {
               const isActive = item.id === activeProjectId || item.active;
-              const rolesState =
+              const statusText =
                 item.mediaCount === 0
                   ? 'No media'
-                  : item.unassignedStreamCount > 0
-                    ? `${item.unassignedStreamCount} unassigned`
-                    : 'Roles ready';
+                  : item.unclassifiedStreamCount > 0
+                    ? `${item.unclassifiedStreamCount} unclassified`
+                    : item.classificationReady
+                      ? 'Ready'
+                      : 'Needs Primary';
 
               return (
                 <article
@@ -156,13 +158,15 @@ export function ProjectsView({
                       <span className="stat-val">{item.enabledStreamCount}/{item.streamCount}</span>
                     </div>
                     <div>
-                      <span className="stat-label">VIDEO / AUDIO</span>
-                      <span className="stat-val">{item.videoStreamCount} / {item.audioStreamCount}</span>
+                      <span className="stat-label">A / S / P</span>
+                      <span className="stat-val">
+                        {item.audioCategoryCount} / {item.screenCategoryCount} / {item.presenterCategoryCount}
+                      </span>
                     </div>
                     <div>
                       <span className="stat-label">STATUS</span>
-                      <span className={`stat-val ${item.mediaCount > 0 && item.unassignedStreamCount === 0 ? 'text-lime' : ''}`}>
-                        {rolesState}
+                      <span className={`stat-val ${item.mediaCount > 0 && item.classificationReady ? 'text-lime' : ''}`}>
+                        {statusText}
                       </span>
                     </div>
                   </div>

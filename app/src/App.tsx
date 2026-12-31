@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { AgentPlan, HealthStatus, Project, ProjectSummary, UploadProgressState, WorkspaceView } from './types';
+import type { AgentPlan, HealthStatus, Project, ProjectSummary, StreamPatch, UploadProgressState, WorkspaceView } from './types';
 import { computeInventoryStats } from './format';
 import { Sidebar } from './components/Sidebar';
 import { ProjectsView } from './components/ProjectsView';
@@ -66,7 +66,7 @@ export default function App() {
   const stats = useMemo(() => computeInventoryStats(project), [project]);
   const needsAttention = Boolean(
     stats.sources > 0 &&
-      (stats.unassignedEnabled > 0 || plan?.approvals?.some(a => a.status === 'pending' && a.canAct))
+      (!stats.classificationReady || plan?.approvals?.some(a => a.status === 'pending' && a.canAct))
   );
 
   async function handleCreateProject(name: string, description: string) {
@@ -226,21 +226,20 @@ export default function App() {
     }
   }
 
-  async function handleUpdateStream(mediaId: string, streamId: string, patch: { enabled?: boolean; role?: string }) {
+  async function handleUpdateStream(mediaId: string, streamId: string, patch: StreamPatch) {
     try {
-      const updatedStream = await api.updateStream(mediaId, streamId, patch);
+      const updated = await api.updateStream(mediaId, streamId, patch);
+      const changedMap = new Map(
+        (updated.changedStreams ?? [updated]).map(s => [s.id, s])
+      );
       setProject(current => {
         if (!current) return current;
         return {
           ...current,
-          media: current.media.map(m =>
-            m.id !== mediaId
-              ? m
-              : {
-                  ...m,
-                  streams: m.streams.map(s => (s.id === streamId ? updatedStream : s))
-                }
-          )
+          media: current.media.map(m => ({
+            ...m,
+            streams: m.streams.map(s => changedMap.get(s.id) ?? s)
+          }))
         };
       });
       if (plan) {
@@ -249,12 +248,24 @@ export default function App() {
         setPlan(refreshedProject.agentState?.lastPlan ?? plan);
       }
       await refreshProjectsList();
-      showToast(
+      const demotedCount = (updated.changedStreams?.length ?? 1) - 1;
+      const summary =
         patch.enabled !== undefined
-          ? `Stream #${updatedStream.streamIndex} ${updatedStream.enabled ? 'included' : 'excluded'}.`
-          : `Updated role for stream #${updatedStream.streamIndex}.`,
-        'ok'
-      );
+          ? `Stream #${updated.streamIndex} ${updated.enabled ? 'included' : 'excluded'}.`
+          : patch.syncReference !== undefined
+            ? patch.syncReference
+              ? `Stream #${updated.streamIndex} set as sync reference (sync not yet run).`
+              : `Cleared sync reference from stream #${updated.streamIndex}.`
+            : patch.priority === 'primary' && demotedCount > 0
+              ? `Stream #${updated.streamIndex} promoted to Primary; previous Primary moved to Secondary.`
+              : patch.category !== undefined
+                ? updated.category
+                  ? `Stream #${updated.streamIndex} assigned to ${updated.category} (${updated.priority}).`
+                  : `Stream #${updated.streamIndex} set to Unclassified.`
+                : patch.sourceLabel !== undefined
+                  ? `Updated label for stream #${updated.streamIndex}.`
+                  : `Updated stream #${updated.streamIndex}.`;
+      showToast(summary, 'ok');
     } catch (err) {
       showToast((err as Error).message, 'error');
     }
@@ -393,7 +404,7 @@ export default function App() {
 
               <div className="topbar-metrics">
                 <div className="top-metric">
-                  <span>SOURCES</span>
+                  <span>FILES</span>
                   <strong>{stats.sources}</strong>
                 </div>
                 <div className="top-metric">
@@ -401,9 +412,9 @@ export default function App() {
                   <strong>{stats.enabledStreams}/{stats.totalStreams}</strong>
                 </div>
                 <div className="top-metric">
-                  <span>ROLES</span>
-                  <strong className={stats.rolesReady ? 'text-lime' : stats.unassignedEnabled > 0 ? 'text-warn' : ''}>
-                    {!stats.sources ? '—' : stats.rolesReady ? 'Ready' : `${stats.unassignedEnabled} open`}
+                  <span>CLASSIFY</span>
+                  <strong className={stats.classificationReady ? 'text-lime' : stats.unclassifiedEnabled > 0 || stats.categoriesMissingPrimary.length > 0 ? 'text-warn' : ''}>
+                    {!stats.sources ? '—' : stats.classificationReady ? 'Ready' : stats.unclassifiedEnabled > 0 ? `${stats.unclassifiedEnabled} open` : 'No Primary'}
                   </strong>
                 </div>
               </div>

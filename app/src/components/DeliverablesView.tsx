@@ -32,33 +32,36 @@ export function DeliverablesView({
       detail: stats.sources > 0 ? `${stats.sources} source file(s) available in workspace.` : 'Import at least one source video or audio file.'
     },
     {
-      label: 'Active video stream selected',
-      status: stats.enabledVideo > 0 ? 'pass' : 'warn',
-      detail: stats.enabledVideo > 0 ? `${stats.enabledVideo} video stream(s) enabled.` : 'Enable at least one video stream.'
+      label: 'Production source classification',
+      status: stats.classificationReady ? 'pass' : 'warn',
+      detail: stats.classificationReady
+        ? `Audio: ${stats.production.categories.audio.enabled} · Screen: ${stats.production.categories.screen.enabled} · Presenter: ${stats.production.categories.presenter.enabled} (each active category has a Primary).`
+        : [
+            stats.unclassifiedEnabled > 0 ? `${stats.unclassifiedEnabled} enabled stream(s) unclassified.` : null,
+            stats.categoriesMissingPrimary.length > 0 ? `Missing Primary in ${stats.categoriesMissingPrimary.join(', ')}.` : null
+          ].filter(Boolean).join(' ') || 'Import media to classify streams.'
     },
     {
-      label: 'Active audio stream selected',
-      status: stats.enabledAudio > 0 ? 'pass' : 'warn',
-      detail: stats.enabledAudio > 0
-        ? `${stats.enabledAudio} audio stream(s) enabled${stats.hasPrimaryAudio ? ' (primary assigned)' : ' (no primary audio set)'}.`
-        : 'Enable an audio stream if your deliverable requires sound.'
+      label: 'Sync reference (optional)',
+      status: 'pass',
+      detail: stats.syncReference
+        ? `Designated: ${stats.syncReference.mediaName} #${stats.syncReference.streamIndex} (independent of Primary). Automated sync has not run yet.`
+        : 'None designated. Automated synchronization is planned for a future milestone.'
     },
     {
-      label: 'Stream roles assigned',
-      status: stats.rolesReady ? 'pass' : 'warn',
-      detail: stats.rolesReady
-        ? 'All enabled streams have explicit roles.'
-        : `${stats.unassignedEnabled} enabled stream(s) still unassigned.`
-    },
-    {
-      label: 'User inventory approval',
+      label: 'User source approval',
       status: inventoryApproved ? 'pass' : 'warn',
-      detail: inventoryApproved ? 'Confirmed in Editing Agent.' : 'Confirm your source inventory inside the Workspace.'
+      detail: inventoryApproved ? 'Confirmed in Editing Agent.' : 'Confirm your production sources inside the Workspace.'
     },
     {
       label: 'Local FFmpeg binary',
       status: health?.ffmpeg ? 'pass' : 'warn',
       detail: health?.ffmpeg ? 'FFmpeg is installed on this machine and detected by the API.' : 'FFmpeg was not detected on PATH.'
+    },
+    {
+      label: 'Automated synchronization',
+      status: 'planned',
+      detail: 'Cross-source synchronization has not been implemented yet.'
     },
     {
       label: 'Automated render pipeline',

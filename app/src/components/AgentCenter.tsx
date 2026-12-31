@@ -24,9 +24,9 @@ type AgentCenterProps = {
 };
 
 const INSTRUCTION_PRESETS = [
-  'Create a tight tutorial combining screen recording and presenter camera',
-  'Assemble a multi-cam interview using primary microphone audio',
-  'Verify source roles, flag missing metadata, and prepare sync plan'
+  'Create a tight tutorial combining Screen Primary and Presenter Primary',
+  'Assemble a multi-angle edit using Audio Primary with Secondary backups',
+  'Verify Audio, Screen, and Presenter classification and sync readiness'
 ];
 
 export function AgentCenter({
@@ -52,13 +52,15 @@ export function AgentCenter({
     ? { label: 'Analyzing locally', tone: 'working' }
     : !stats.sources
       ? { label: 'Waiting for media', tone: 'idle' }
-      : stats.unassignedEnabled > 0
-        ? { label: 'Needs stream roles', tone: 'warn' }
-        : plan?.approvals?.some(a => a.status === 'pending' && a.canAct)
-          ? { label: 'Awaiting your approval', tone: 'approval' }
-          : plan
-            ? { label: 'Inventory confirmed', tone: 'ready' }
-            : { label: 'Ready to plan', tone: 'idle' };
+      : stats.unclassifiedEnabled > 0
+        ? { label: 'Needs classification', tone: 'warn' }
+        : stats.categoriesMissingPrimary.length > 0
+          ? { label: 'Needs Primary source', tone: 'warn' }
+          : plan?.approvals?.some(a => a.status === 'pending' && a.canAct)
+            ? { label: 'Awaiting your approval', tone: 'approval' }
+            : plan
+              ? { label: 'Sources confirmed', tone: 'ready' }
+              : { label: 'Ready to plan', tone: 'idle' };
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();

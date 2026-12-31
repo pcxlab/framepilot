@@ -13,8 +13,10 @@ test('normalizes every audio and video stream independently', () => {
   assert.deepEqual(media.streams.map(s => s.type), ['video', 'audio', 'audio']);
   assert.equal(media.streams[2].streamIndex, 2);
   assert.equal(media.durationSeconds, 12.5);
-  assert.equal(media.streams[0].role, 'unassigned-video');
-  assert.equal(media.streams[1].role, 'unassigned-audio');
+  assert.equal(media.streams[0].category, null);
+  assert.equal(media.streams[0].priority, null);
+  assert.equal(media.streams[0].syncReference, false);
+  assert.equal(media.streams[1].category, null);
 });
 
 test('preserves detailed video, audio, timing and disposition metadata', () => {
@@ -41,10 +43,11 @@ test('handles missing and malformed optional metadata safely', () => {
   assert.equal(media.durationSeconds, null);
   assert.equal(media.streams[0].durationSeconds, null);
   assert.equal(media.streams[0].bitRate, null);
-  assert.equal(media.streams[0].role, 'unassigned');
+  assert.equal(media.streams[0].category, null);
+  assert.equal(media.streams[0].priority, null);
 });
 
-test('deterministic planner reports live inventory state and honest roadmap gates', () => {
+test('deterministic planner reports production classification state and honest sync/render gates', () => {
   const plan = createInitialPlan({
     id: 'p1',
     name: 'Demo',
@@ -53,9 +56,9 @@ test('deterministic planner reports live inventory state and honest roadmap gate
         id: 'm1',
         name: 'cam.mp4',
         streams: [
-          { id: 's0', streamIndex: 0, type: 'video', role: 'presenter-camera', enabled: true, width: 1920, height: 1080 },
-          { id: 's1', streamIndex: 1, type: 'audio', role: 'unassigned-audio', enabled: true, sampleRate: 48000, channels: 2 },
-          { id: 's2', streamIndex: 2, type: 'audio', role: 'unassigned-audio', enabled: false, sampleRate: 48000, channels: 2 }
+          { id: 's0', streamIndex: 0, type: 'video', category: 'presenter', priority: 'primary', syncReference: false, enabled: true, width: 1920, height: 1080 },
+          { id: 's1', streamIndex: 1, type: 'audio', category: null, priority: null, syncReference: false, enabled: true, sampleRate: 48000, channels: 2 },
+          { id: 's2', streamIndex: 2, type: 'audio', category: null, priority: null, syncReference: false, enabled: false, sampleRate: 48000, channels: 2 }
         ]
       }
     ]
@@ -65,33 +68,35 @@ test('deterministic planner reports live inventory state and honest roadmap gate
   assert.equal(plan.instruction, 'Cut a clean tutorial from cam.mp4');
   assert.equal(plan.stats.enabledStreams, 2);
   assert.equal(plan.stats.excludedStreams, 1);
-  assert.equal(plan.stats.unassignedEnabled, 1);
+  assert.equal(plan.stats.unclassifiedEnabled, 1);
   assert.equal(plan.tasks.find(t => t.id === 'inspect').status, 'complete');
-  assert.equal(plan.tasks.find(t => t.id === 'roles').status, 'needs_input');
+  assert.equal(plan.tasks.find(t => t.id === 'classify').status, 'needs_input');
+  assert.equal(plan.tasks.find(t => t.id === 'sync').status, 'unavailable');
   assert.equal(plan.tasks.find(t => t.id === 'render').status, 'unavailable');
-  assert.ok(plan.questions.some(q => q.id === 'q-unassigned-roles'));
-  assert.ok(plan.toolLog.length >= 3);
+  assert.ok(plan.questions.some(q => q.id === 'q-unclassified-streams'));
+  assert.ok(plan.toolLog.length >= 4);
 });
 
-test('deterministic planner unlocks inventory approval once all enabled streams have roles', () => {
+test('deterministic planner treats video-only projects as valid and unlocks approval', () => {
   const plan = createInitialPlan({
     id: 'p2',
-    name: 'Ready',
+    name: 'Screen Only',
     media: [
       {
         id: 'm1',
-        name: 'cam.mp4',
+        name: 'screen.mp4',
         streams: [
-          { id: 's0', streamIndex: 0, type: 'video', role: 'presenter-camera', enabled: true, width: 1920, height: 1080 },
-          { id: 's1', streamIndex: 1, type: 'audio', role: 'primary-audio', enabled: true, sampleRate: 48000, channels: 2 }
+          { id: 's0', streamIndex: 0, type: 'video', category: 'screen', priority: 'primary', syncReference: false, enabled: true, width: 1920, height: 1080 }
         ]
       }
     ],
-    agentState: { instruction: 'Assemble cut', answers: {}, approvals: { 'approve-inventory': 'approved' } }
+    agentState: { instruction: 'Silent demo', answers: {}, approvals: { 'approve-inventory': 'approved' } }
   });
 
-  assert.equal(plan.stats.unassignedEnabled, 0);
-  assert.equal(plan.tasks.find(t => t.id === 'roles').status, 'complete');
+  assert.equal(plan.stats.unclassifiedEnabled, 0);
+  assert.equal(plan.stats.audioCategoryCount, 0);
+  assert.equal(plan.stats.screenCategoryCount, 1);
+  assert.equal(plan.tasks.find(t => t.id === 'classify').status, 'complete');
   assert.equal(plan.tasks.find(t => t.id === 'confirm-inventory').status, 'complete');
   assert.equal(plan.approvals.find(a => a.id === 'approve-inventory').status, 'approved');
 });
