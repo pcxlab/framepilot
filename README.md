@@ -1,15 +1,15 @@
-# Agentic Video Editor — First Cut
+# FramePilot
 
-A clean-room, local web application foundation for an agent-led video editing workflow. It is not copied from the Hassan repository. The interface runs in a browser; the Node.js backend and media processing run locally. Desktop packaging (Electron/Tauri) can be considered later without changing the product direction.
+A clean-room, local web application foundation for an agent-led video editing workflow. The interface runs in a browser; the Node.js backend and media processing run locally. Desktop packaging can be considered later.
 
-## First-cut capabilities
-- Local React + TypeScript interface.
-- Local Node.js API.
-- Import media into the project workspace.
-- Probe and retain **all** audio/video streams independently using FFprobe.
-- Stream metadata includes codec, dimensions, frame rate, sample rate, channels, time base, start time and language where available.
-- Initial agent planning boundary, separated from media execution.
-- A deterministic starter plan that reports detected sources and identifies the next workflow decisions.
+## Version 0.2 — Media Intelligence
+- Import multiple local media files into the project workspace.
+- Discover every FFprobe stream independently, including audio, video and other stream types.
+- Preserve codec/profile, dimensions, frame rate, pixel format, sample rate, channels, channel layout, bitrate, timing, language, title and disposition metadata when available.
+- Expand each source to inspect its individual streams.
+- Assign generic stream roles and independently enable or exclude streams.
+- Persist the project inventory and stream choices in `workspace/project.json`.
+- Expose media inspection results to the agent planning boundary.
 
 ## Requirements
 - Node.js 20+
@@ -28,5 +28,5 @@ npm test
 npm run build
 ```
 
-## Current limitations
-This is the first vertical slice, not a finished editor. Agent planning is currently deterministic; no LLM provider is connected yet. Stream-role assignment, synchronization, timeline/EDL execution, graphics, rendering and render verification are next implementation phases. The 2 GB upload limit is for this initial cut. Imported media is copied into `workspace/`.
+## Notes
+Imported media is copied into `workspace/<project-id>/`. Project metadata is stored in `workspace/project.json`. Workspace media and project data are excluded from Git. The initial upload limit is 2 GB per file. Agent planning remains deterministic in this milestone; provider/model integration, synchronization, timeline editing, rendering and render verification are subsequent milestones.
