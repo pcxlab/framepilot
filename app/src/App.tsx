@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import type { AgentPlan, HealthStatus, Project, ProjectSummary, StreamPatch, UploadProgressState, WorkspaceView } from './types';
+import type {
+  AgentPlan,
+  EffectiveSyncReference,
+  HealthStatus,
+  Project,
+  ProjectSummary,
+  StreamPatch,
+  SyncState,
+  UploadProgressState,
+  WorkspaceView
+} from './types';
 import { computeInventoryStats } from './format';
 import { Sidebar } from './components/Sidebar';
 import { ProjectsView } from './components/ProjectsView';
 import { AgentCenter } from './components/AgentCenter';
 import { MediaInventoryPanel } from './components/MediaInventoryPanel';
+import { SynchronizationView } from './components/SynchronizationView';
 import { DeliverablesView } from './components/DeliverablesView';
 import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
 
@@ -14,6 +25,9 @@ export default function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [plan, setPlan] = useState<AgentPlan | null>(null);
+  const [sync, setSync] = useState<SyncState | null>(null);
+  const [effectiveReference, setEffectiveReference] = useState<EffectiveSyncReference | null>(null);
+  const [syncRunning, setSyncRunning] = useState(false);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploadState, setUploadState] = useState<UploadProgressState | null>(null);
@@ -35,18 +49,31 @@ export default function App() {
     }
   }, []);
 
+  const refreshSync = useCallback(async () => {
+    try {
+      const data = await api.getSync();
+      setSync(data.sync);
+      setEffectiveReference(data.effectiveReference);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     async function boot() {
       try {
-        const [proj, projList, healthData] = await Promise.all([
+        const [proj, projList, healthData, syncData] = await Promise.all([
           api.getProject(),
           api.getProjects(),
-          api.getHealth()
+          api.getHealth(),
+          api.getSync()
         ]);
         if (cancelled) return;
         setProject(proj);
         setPlan(proj.agentState?.lastPlan ?? null);
+        setSync(syncData.sync);
+        setEffectiveReference(syncData.effectiveReference);
         setProjects(projList.projects);
         setHealth(healthData);
         setDraftName(proj.name);
@@ -75,8 +102,10 @@ export default function App() {
       const created = await api.createProject({ name, description });
       setProject(created);
       setPlan(null);
+      setSync(created.sync ?? null);
+      setEffectiveReference(null);
       setDraftName(created.name);
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       setView('workspace');
       showToast(`Created project “${created.name}”.`, 'ok');
     } catch (err) {
@@ -93,7 +122,7 @@ export default function App() {
       setProject(loaded);
       setPlan(loaded.agentState?.lastPlan ?? null);
       setDraftName(loaded.name);
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       setView('workspace');
       showToast(`Opened “${loaded.name}”.`, 'ok');
     } catch (err) {
@@ -115,7 +144,7 @@ export default function App() {
       const updated = await api.updateProject({ name: trimmed });
       setProject(updated);
       setDraftName(updated.name);
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       showToast(`Renamed project to “${updated.name}”.`, 'ok');
     } catch (err) {
       setDraftName(project.name);
@@ -206,7 +235,7 @@ export default function App() {
         setProject(refreshed);
       }
 
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       if (cancelled) {
         showToast(
           succeeded > 0
@@ -247,7 +276,7 @@ export default function App() {
         setProject(refreshedProject);
         setPlan(refreshedProject.agentState?.lastPlan ?? plan);
       }
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       const demotedCount = (updated.changedStreams?.length ?? 1) - 1;
       const summary =
         patch.enabled !== undefined
@@ -271,6 +300,64 @@ export default function App() {
     }
   }
 
+  async function handleRunSync(preserveManual: boolean) {
+    setSyncRunning(true);
+    try {
+      const data = await api.runSync(preserveManual);
+      setSync(data.sync);
+      setEffectiveReference(data.effectiveReference);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      if (refreshed.agentState?.lastPlan) {
+        setPlan(refreshed.agentState.lastPlan);
+      }
+      showToast(
+        data.sync.status === 'complete'
+          ? 'Synchronization complete across all active streams.'
+          : 'Synchronization finished — review flagged or unaligned streams.',
+        data.sync.status === 'complete' ? 'ok' : 'info'
+      );
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setSyncRunning(false);
+    }
+  }
+
+  async function handleSelectExplicitReference(mediaId: string, streamId: string | null) {
+    if (streamId === null) {
+      const currentExplicit = project?.media
+        .flatMap(m => m.streams.map(s => ({ mediaId: m.id, stream: s })))
+        .find(x => x.stream.syncReference);
+      if (!currentExplicit) return;
+      await handleUpdateStream(currentExplicit.mediaId, currentExplicit.stream.id, { syncReference: false });
+      return;
+    }
+    await handleUpdateStream(mediaId, streamId, { syncReference: true });
+  }
+
+  async function handleUpdateManualOffset(streamId: string, payload: { offsetSeconds?: number; reset?: boolean }) {
+    setBusy(true);
+    try {
+      const data = await api.updateSyncOffset(streamId, payload);
+      setSync(data.sync);
+      setEffectiveReference(data.effectiveReference);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      if (refreshed.agentState?.lastPlan) {
+        setPlan(refreshed.agentState.lastPlan);
+      }
+      showToast(
+        payload.reset ? 'Manual offset reset. Run synchronization to recalculate.' : 'Manual offset saved.',
+        'ok'
+      );
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleRunPlan(instruction: string) {
     setBusy(true);
     try {
@@ -278,7 +365,7 @@ export default function App() {
       setPlan(nextPlan);
       const refreshed = await api.getProject();
       setProject(refreshed);
-      await refreshProjectsList();
+      await Promise.all([refreshProjectsList(), refreshSync()]);
       showToast('Local editing plan updated from current media inventory.', 'ok');
     } catch (err) {
       showToast((err as Error).message, 'error');
@@ -344,6 +431,18 @@ export default function App() {
             onCreateProject={handleCreateProject}
             onOpenProject={handleOpenProject}
             onEnterWorkspace={() => setView('workspace')}
+          />
+        ) : view === 'sync' && project ? (
+          <SynchronizationView
+            project={project}
+            sync={sync}
+            effectiveReference={effectiveReference}
+            busy={busy}
+            syncRunning={syncRunning}
+            onRunSync={handleRunSync}
+            onSelectExplicitReference={handleSelectExplicitReference}
+            onUpdateManualOffset={handleUpdateManualOffset}
+            onBackToWorkspace={() => setView('workspace')}
           />
         ) : view === 'deliverables' && project ? (
           <DeliverablesView

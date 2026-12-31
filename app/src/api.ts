@@ -1,4 +1,14 @@
-import type { AgentPlan, HealthStatus, Media, Project, ProjectSummary, StreamPatch, StreamUpdateResponse } from './types';
+import type {
+  AgentPlan,
+  EffectiveSyncReference,
+  HealthStatus,
+  Media,
+  Project,
+  ProjectSummary,
+  StreamPatch,
+  StreamUpdateResponse,
+  SyncState
+} from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -157,5 +167,25 @@ export const api = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(instruction !== undefined ? { instruction } : {})
-    })
+    }),
+
+  getSync: () =>
+    request<{ sync: SyncState; effectiveReference: EffectiveSyncReference | null }>('/api/sync'),
+
+  runSync: (preserveManual = true) =>
+    request<{ sync: SyncState; effectiveReference: EffectiveSyncReference | null }>('/api/sync/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ preserveManual })
+    }),
+
+  updateSyncOffset: (streamId: string, payload: { offsetSeconds?: number; reset?: boolean; note?: string | null }) =>
+    request<{ sync: SyncState; effectiveReference: EffectiveSyncReference | null }>(
+      `/api/sync/streams/${encodeURIComponent(streamId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    )
 };

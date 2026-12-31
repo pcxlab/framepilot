@@ -49,6 +49,20 @@ export function createInitialPlan(project, options = {}) {
 
   const needsClassificationInput = sources.length > 0 && !classificationReady;
 
+  const syncState = cloned.sync;
+  const syncResults = syncState?.results ? Object.values(syncState.results) : [];
+  const syncHasRun = Boolean(syncState?.lastRunAt && syncResults.length > 0);
+  const syncedCount = syncResults.filter(r => r.status === 'reference' || r.status === 'synchronized').length;
+  const syncReviewCount = syncResults.filter(r => r.status === 'needs_review').length;
+  const syncMissingCount = syncResults.filter(r => r.status === 'not_synchronized').length;
+  const syncTaskStatus = !sources.length
+    ? 'blocked'
+    : !syncHasRun
+      ? 'needs_input'
+      : syncState.stale || syncReviewCount > 0 || syncMissingCount > 0
+        ? 'needs_input'
+        : 'complete';
+
   const tasks = [
     {
       id: 'inspect',
@@ -108,13 +122,17 @@ export function createInitialPlan(project, options = {}) {
     },
     {
       id: 'sync',
-      title: 'Synchronize sources across categories',
-      status: !sources.length ? 'blocked' : 'unavailable',
-      tool: 'sync.correlate (planned)',
-      live: false,
-      detail: syncReference
-        ? `Sync reference designated: ${displayRef(syncReference)} (independent of Primary). Automated synchronization has NOT been run yet — planned for a future milestone.`
-        : 'No sync reference stream designated (optional). Automated synchronization has NOT been run yet — planned for a future milestone.'
+      title: 'Synchronize sources onto common timeline',
+      status: syncTaskStatus,
+      tool: 'sync.correlate',
+      live: true,
+      detail: !sources.length
+        ? 'Import media sources before running synchronization.'
+        : !syncHasRun
+          ? syncReference
+            ? `Sync reference designated: ${displayRef(syncReference)}. Run synchronization to compute relative offsets.`
+            : 'Synchronization has not been run yet. Open Synchronization to run waveform & timestamp alignment.'
+          : `${syncedCount}/${syncResults.length} aligned${syncReviewCount ? `, ${syncReviewCount} needs review` : ''}${syncMissingCount ? `, ${syncMissingCount} not synchronized` : ''}${syncState.stale ? ' (stale — recalculate after source/reference change).' : '.'}`
     },
     {
       id: 'edit',
@@ -239,11 +257,13 @@ export function createInitialPlan(project, options = {}) {
     {
       id: `log-sync-${now}`,
       tool: 'sync.status',
-      status: 'info',
+      status: syncHasRun ? (syncReviewCount || syncMissingCount || syncState.stale ? 'warn' : 'ok') : 'info',
       timestamp: now,
-      summary: syncReference
-        ? `Sync reference designated: ${displayRef(syncReference)}. Automated synchronization has not been performed yet.`
-        : 'No sync reference designated (optional). Automated synchronization has not been performed yet.'
+      summary: syncHasRun
+        ? `Last sync: ${syncedCount}/${syncResults.length} aligned, ${syncReviewCount} needs review, ${syncMissingCount} not synchronized${syncState.stale ? ' (stale)' : ''}.`
+        : syncReference
+          ? `Sync reference designated: ${displayRef(syncReference)}. Synchronization has not been run yet.`
+          : 'No sync reference designated (falls back to Primary Audio, then Primary Video). Synchronization has not been run yet.'
     },
     {
       id: `log-plan-${now}`,
@@ -301,9 +321,9 @@ export function createInitialPlan(project, options = {}) {
       { id: 'ffprobe', label: 'FFprobe stream discovery', status: 'live' },
       { id: 'classify', label: 'Source categories & priority', status: 'live' },
       { id: 'syncref', label: 'Sync ref selection', status: 'live' },
+      { id: 'sync', label: 'Waveform & timestamp sync', status: 'live' },
       { id: 'planner', label: 'Deterministic planner', status: 'live' },
       { id: 'llm', label: 'Model-backed agent', status: 'planned' },
-      { id: 'sync', label: 'Auto A/V sync', status: 'planned' },
       { id: 'render', label: 'FFmpeg render engine', status: 'planned' },
       { id: 'verify', label: 'Output verification', status: 'planned' }
     ]

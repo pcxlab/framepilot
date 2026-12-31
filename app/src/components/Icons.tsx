@@ -187,3 +187,12 @@ export function RefreshIcon({ size = 16, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function SyncIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <path d="M4 9h12M13 6l3 3-3 3" />
+      <path d="M20 15H8M11 12l-3 3 3 3" />
+    </svg>
+  );
+}

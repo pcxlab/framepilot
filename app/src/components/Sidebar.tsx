@@ -3,6 +3,7 @@ import {
   BrandMark,
   DeliverableIcon,
   FolderIcon,
+  SyncIcon,
   WorkspaceIcon
 } from './Icons';
 
@@ -68,6 +69,15 @@ export function Sidebar({
           {needsAttention && view !== 'workspace' && (
             <span className="nav-dot" title="Agent needs input or approval" />
           )}
+        </button>
+
+        <button
+          type="button"
+          className={`nav-item ${view === 'sync' ? 'is-active' : ''}`}
+          onClick={() => onSelectView('sync')}
+        >
+          <SyncIcon size={16} />
+          <span>Sync</span>
         </button>
 
         <button

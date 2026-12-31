@@ -71,7 +71,7 @@ test('deterministic planner reports production classification state and honest s
   assert.equal(plan.stats.unclassifiedEnabled, 1);
   assert.equal(plan.tasks.find(t => t.id === 'inspect').status, 'complete');
   assert.equal(plan.tasks.find(t => t.id === 'classify').status, 'needs_input');
-  assert.equal(plan.tasks.find(t => t.id === 'sync').status, 'unavailable');
+  assert.equal(plan.tasks.find(t => t.id === 'sync').status, 'needs_input');
   assert.equal(plan.tasks.find(t => t.id === 'render').status, 'unavailable');
   assert.ok(plan.questions.some(q => q.id === 'q-unclassified-streams'));
   assert.ok(plan.toolLog.length >= 4);

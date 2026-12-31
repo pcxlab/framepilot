@@ -137,8 +137,8 @@ test('sync reference is completely independent of category and priority', () => 
 
   const plan = createInitialPlan(project);
   const syncTask = plan.tasks.find(t => t.id === 'sync');
-  assert.equal(syncTask.status, 'unavailable');
-  assert.match(syncTask.detail, /NOT been run yet/);
+  assert.equal(syncTask.status, 'needs_input');
+  assert.match(syncTask.detail, /Run synchronization/);
 });
 
 test('migrates legacy stream roles cleanly, preserves legacyRole, and resolves duplicate Primaries', () => {

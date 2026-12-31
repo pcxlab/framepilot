@@ -13,6 +13,13 @@ import {
   summarizeProductionSources
 } from './classification.mjs';
 import {
+  applyManualSyncOffset,
+  createEmptySyncState,
+  evaluateSyncStaleness,
+  runProjectSynchronization,
+  selectSyncReference
+} from './sync.mjs';
+import {
   DEFAULT_MAX_UPLOAD_BYTES,
   UploadError,
   getAvailableDiskBytes,
@@ -93,6 +100,7 @@ const server = http.createServer(async (req, res) => {
         updatedAt: now,
         media: [],
         deliverables: [],
+        sync: createEmptySyncState(null),
         agentState: { instruction: '', answers: {}, approvals: {}, planHistory: [], lastPlan: null }
       });
       await persistProject();
@@ -193,6 +201,7 @@ const server = http.createServer(async (req, res) => {
         if (normalizedTarget.agentState?.approvals?.['approve-inventory']) {
           delete normalizedTarget.agentState.approvals['approve-inventory'];
         }
+        refreshSyncStaleness(normalizedTarget);
         if (project.id === targetProjectId) {
           project = normalizedTarget;
           await persistProject();
@@ -247,11 +256,64 @@ const server = http.createServer(async (req, res) => {
           delete project.agentState.approvals['approve-inventory'];
         }
       }
+      refreshSyncStaleness(project);
       if (project.agentState?.lastPlan) {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
       await persistProject();
       return send(res, 200, { ...updatedStream, changedStreams });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/sync') {
+      refreshSyncStaleness(project);
+      return send(res, 200, {
+        sync: project.sync,
+        effectiveReference: formatEffectiveRef(selectSyncReference(project))
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sync/run') {
+      const body = await readJson(req);
+      const targetProjectId = project.id;
+      const preserveManual = body.preserveManual !== false;
+      const working = structuredClone(project);
+      const syncResult = await runProjectSynchronization(working, { preserveManual });
+      if (project.id === targetProjectId) {
+        project.sync = syncResult;
+        project.updatedAt = new Date().toISOString();
+        if (project.agentState?.lastPlan) {
+          project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+        }
+        await persistProject();
+      } else {
+        working.sync = syncResult;
+        working.updatedAt = new Date().toISOString();
+        await saveProjectSnapshot(working);
+      }
+      return send(res, 200, {
+        sync: syncResult,
+        effectiveReference: formatEffectiveRef(selectSyncReference(working))
+      });
+    }
+
+    const syncStreamMatch = url.pathname.match(/^\/api\/sync\/streams\/([^/]+)$/);
+    if (req.method === 'PATCH' && syncStreamMatch) {
+      const streamId = decodeURIComponent(syncStreamMatch[1]);
+      const body = await readJson(req);
+      const syncResult = applyManualSyncOffset(project, streamId, {
+        offsetSeconds: body.offsetSeconds,
+        reset: Boolean(body.reset),
+        note: body.note ?? null
+      });
+      project.updatedAt = new Date().toISOString();
+      if (project.agentState?.lastPlan) {
+        project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+      }
+      await persistProject();
+      return send(res, 200, {
+        sync: syncResult,
+        effectiveReference: formatEffectiveRef(selectSyncReference(project))
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/agent/plan') {
@@ -309,6 +371,7 @@ function normalizeProject(raw) {
     updatedAt: raw.updatedAt || raw.createdAt || now,
     media: Array.isArray(raw.media) ? raw.media : [],
     deliverables: Array.isArray(raw.deliverables) ? raw.deliverables : [],
+    sync: raw.sync && typeof raw.sync === 'object' ? raw.sync : createEmptySyncState(null),
     agentState: {
       instruction: raw.agentState?.instruction ?? '',
       answers: raw.agentState?.answers ?? {},
@@ -318,7 +381,33 @@ function normalizeProject(raw) {
     }
   };
   migrateProjectClassification(normalized);
+  refreshSyncStaleness(normalized);
   return normalized;
+}
+
+function refreshSyncStaleness(p) {
+  if (!p.sync) {
+    p.sync = createEmptySyncState(selectSyncReference(p));
+    return;
+  }
+  const { stale, reason } = evaluateSyncStaleness(p);
+  p.sync.stale = stale;
+  p.sync.staleReason = reason;
+}
+
+function formatEffectiveRef(ref) {
+  if (!ref) return null;
+  return {
+    streamId: ref.stream.id,
+    mediaId: ref.media.id,
+    mediaName: ref.media.name,
+    streamIndex: ref.stream.streamIndex,
+    type: ref.stream.type,
+    category: ref.stream.category ?? null,
+    priority: ref.stream.priority ?? null,
+    sourceLabel: ref.stream.sourceLabel ?? null,
+    mode: ref.mode
+  };
 }
 
 function summarizeProject(p, activeId) {

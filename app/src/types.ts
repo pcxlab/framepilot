@@ -214,6 +214,61 @@ export type AgentState = {
   lastPlan: AgentPlan | null;
 };
 
+export type SyncStatus = 'reference' | 'synchronized' | 'needs_review' | 'not_synchronized';
+export type SyncMethod =
+  | 'reference'
+  | 'audio-waveform'
+  | 'same-source'
+  | 'timecode'
+  | 'metadata-timestamp'
+  | 'manual'
+  | 'none';
+
+export type SyncStreamResult = {
+  streamId: string;
+  mediaId: string;
+  mediaName: string;
+  streamIndex: number;
+  type: string;
+  referenceStreamId: string | null;
+  offsetSeconds: number | null;
+  status: SyncStatus;
+  confidence: number;
+  method: SyncMethod;
+  manual: boolean;
+  warnings: string[];
+  evidence?: Record<string, unknown>;
+  updatedAt?: string;
+};
+
+export type SyncState = {
+  version: number;
+  status: 'idle' | 'complete' | 'needs_review';
+  referenceStreamId: string | null;
+  referenceSourceName: string | null;
+  referenceStreamIndex: number | null;
+  referenceMode: 'explicit' | 'primary-audio' | 'primary-video' | null;
+  lastRunAt: string | null;
+  stale?: boolean;
+  staleReason?: string | null;
+  timelineStartSeconds?: number;
+  timelineDurationSeconds?: number;
+  preservedManualCount?: number;
+  results: Record<string, SyncStreamResult>;
+};
+
+export type EffectiveSyncReference = {
+  streamId: string;
+  mediaId: string;
+  mediaName: string;
+  streamIndex: number;
+  type: string;
+  category: ProductionCategory | null;
+  priority: SourcePriority | null;
+  sourceLabel: string | null;
+  mode: 'explicit' | 'primary-audio' | 'primary-video';
+};
+
 export type Project = {
   id: string;
   name: string;
@@ -222,6 +277,7 @@ export type Project = {
   updatedAt?: string;
   media: Media[];
   deliverables?: Deliverable[];
+  sync?: SyncState;
   agentState?: AgentState;
 };
 
@@ -266,4 +322,4 @@ export type UploadProgressState = {
   phase: 'uploading' | 'probing';
 };
 
-export type WorkspaceView = 'workspace' | 'projects' | 'deliverables';
+export type WorkspaceView = 'workspace' | 'sync' | 'projects' | 'deliverables';
