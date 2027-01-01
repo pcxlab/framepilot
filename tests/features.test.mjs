@@ -118,14 +118,12 @@ test('missing optional project configuration is backward compatible and never mu
   assert.equal(report.readOnly, true);
   assert.equal(JSON.stringify(oldProject), snap);
 
-  // Unsupported project.features entries (all except Milestone B's `silence-detection`)
+  // Unsupported project.features entries (all except Milestones B & D project-toggleable intelligence features)
   // MUST NOT cause the registry to falsely report disabled while runtime does not read them.
   const unsupportedProject = {
     id: 'legacy-with-unused-features',
     name: 'Ignored project.features',
     features: {
-      'whisper-transcription': false,
-      'visual-analysis': false,
       captions: false,
       'graphics-overlays': false,
       'content-understanding': true,
@@ -140,7 +138,9 @@ test('missing optional project configuration is backward compatible and never mu
   assert.equal(unsupportedReport.features.find(f => f.id === 'silence-detection').enabled, true);
   assert.equal(unsupportedReport.features.find(f => f.id === 'silence-detection').enabledSource, 'default');
   assert.equal(unsupportedReport.features.find(f => f.id === 'whisper-transcription').enabled, true);
+  assert.equal(unsupportedReport.features.find(f => f.id === 'whisper-transcription').enabledSource, 'default');
   assert.equal(unsupportedReport.features.find(f => f.id === 'visual-analysis').enabled, true);
+  assert.equal(unsupportedReport.features.find(f => f.id === 'visual-analysis').enabledSource, 'default');
   assert.equal(unsupportedReport.features.find(f => f.id === 'captions').enabled, true);
   assert.equal(unsupportedReport.features.find(f => f.id === 'graphics-overlays').enabled, true);
   assert.equal(unsupportedReport.features.find(f => f.id === 'content-understanding').enabled, false);

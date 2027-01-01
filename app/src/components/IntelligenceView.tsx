@@ -56,7 +56,10 @@ export function IntelligenceView({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [intelligence, setIntelligence] = useState<IntelligenceDocument | null>(null);
-  const [silenceFeature, setSilenceFeature] = useState<FeatureRegistryEntry | null>(null);
+  const [featureMap, setFeatureMap] = useState<Record<string, FeatureRegistryEntry>>({});
+  const silenceFeature = featureMap['silence-detection'] ?? null;
+  const whisperFeature = featureMap['whisper-transcription'] ?? null;
+  const visualFeature = featureMap['visual-analysis'] ?? null;
   const [job, setJob] = useState<IntelligenceJobStatus | null>(null);
   const [modelAvailable, setModelAvailable] = useState<boolean>(false);
   const [recStatus, setRecStatus] = useState<RecommendationStatusResponse | null>(null);
@@ -97,7 +100,15 @@ export function IntelligenceView({
       setIntelligence(intelRes.intelligence);
       setJob(statusRes.activeJob);
       setModelAvailable(statusRes.modelAvailable);
-      setSilenceFeature(featRes?.features.find(f => f.id === 'silence-detection') ?? null);
+      if (featRes?.features) {
+        const nextMap: Record<string, FeatureRegistryEntry> = {};
+        for (const f of featRes.features) {
+          nextMap[f.id] = f;
+        }
+        setFeatureMap(nextMap);
+      } else {
+        setFeatureMap({});
+      }
       setRecStatus(rStatusRes);
       setProposals(propRes.proposals ?? []);
 
@@ -162,17 +173,25 @@ export function IntelligenceView({
     }
   }
 
-  async function handleToggleSilenceDetection(enabled: boolean) {
+  async function handleToggleFeature(
+    featureId: 'silence-detection' | 'whisper-transcription' | 'visual-analysis',
+    enabled: boolean,
+    label: string
+  ) {
     setBusyAction(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.setSilenceDetectionEnabled(enabled);
-      setSilenceFeature(res.feature ?? res.features.find(f => f.id === 'silence-detection') ?? null);
+      const res = await api.setFeatureEnabled(featureId, enabled);
+      const nextMap: Record<string, FeatureRegistryEntry> = {};
+      for (const f of res.features) {
+        nextMap[f.id] = f;
+      }
+      setFeatureMap(nextMap);
       setNotice(
         enabled
-          ? 'Silence detection enabled. Previously generated results remain intact.'
-          : 'Silence detection disabled. Previously generated results remain preserved and read-only.'
+          ? `${label} enabled. Previously generated results remain intact.`
+          : `${label} disabled. Previously generated results remain preserved and read-only.`
       );
       await onProjectUpdated();
     } catch (err) {
@@ -187,10 +206,13 @@ export function IntelligenceView({
     setError(null);
     setNotice(null);
     try {
-      const silenceEnabled = silenceFeature ? silenceFeature.enabled : true;
+      const silenceReady = silenceFeature ? silenceFeature.ready : true;
+      const whisperReady = whisperFeature ? whisperFeature.ready : modelAvailable;
       const payload: Record<string, unknown> = {};
-      if (!modelAvailable && silenceEnabled) {
+      if (!whisperReady && silenceReady) {
         payload.skipTranscription = true;
+      } else if (!silenceReady && whisperReady) {
+        payload.skipSilence = true;
       }
       const res = await api.runAudioIntelligence(payload);
       setJob(res.job);
@@ -427,36 +449,52 @@ export function IntelligenceView({
               </span>
             </div>
             <div className="intel-actions-row">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={
-                  busyAction ||
-                  isJobRunning ||
-                  !project.media.length ||
-                  (!modelAvailable && !(silenceFeature?.ready ?? true))
-                }
-                title={
-                  !modelAvailable && !(silenceFeature?.ready ?? true)
-                    ? 'Enable silence detection or install Whisper model to run audio analysis'
-                    : modelAvailable
-                      ? 'Run local audio analysis'
-                      : 'Run silence detection (Whisper model not installed)'
-                }
-                onClick={() => void handleRunAudio()}
-              >
-                <AudioIcon size={14} />
-                <span>Run audio analysis</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                disabled={busyAction || isJobRunning || !project.media.length}
-                onClick={() => void handleRunVisual()}
-              >
-                <FilmIcon size={14} />
-                <span>Run visual analysis</span>
-              </button>
+              {(() => {
+                const silenceReady = silenceFeature ? silenceFeature.ready : true;
+                const whisperReady = whisperFeature ? whisperFeature.ready : modelAvailable;
+                const canRunAudio = silenceReady || whisperReady;
+                const audioTitle = !canRunAudio
+                  ? silenceFeature && !silenceFeature.enabled && whisperFeature && !whisperFeature.enabled
+                    ? 'Silence detection and Whisper transcription are both disabled for this project.'
+                    : !whisperReady && whisperFeature && !whisperFeature.available
+                      ? 'Enable silence detection or install the local Whisper model to run audio analysis.'
+                      : 'Enable silence detection or Whisper transcription to run audio analysis.'
+                  : silenceReady && whisperReady
+                    ? 'Run local silence detection and Whisper transcription'
+                    : silenceReady
+                      ? whisperFeature && !whisperFeature.enabled
+                        ? 'Run silence detection (Whisper transcription is disabled)'
+                        : 'Run silence detection (Whisper model not installed)'
+                      : 'Run Whisper transcription (silence detection is disabled)';
+                const visualReady = visualFeature ? visualFeature.ready : true;
+                const visualTitle = visualReady
+                  ? 'Run local visual analysis (scdet, freezedetect, blackdetect)'
+                  : visualFeature?.reason ?? 'Visual analysis is unavailable';
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busyAction || isJobRunning || !project.media.length || !canRunAudio}
+                      title={audioTitle}
+                      onClick={() => void handleRunAudio()}
+                    >
+                      <AudioIcon size={14} />
+                      <span>Run audio analysis</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busyAction || isJobRunning || !project.media.length || !visualReady}
+                      title={visualTitle}
+                      onClick={() => void handleRunVisual()}
+                    >
+                      <FilmIcon size={14} />
+                      <span>Run visual analysis</span>
+                    </button>
+                  </>
+                );
+              })()}
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -557,20 +595,59 @@ export function IntelligenceView({
                 </span>
               )}
             </div>
-            <input
-              type="search"
-              className="source-label-input"
-              placeholder="Search transcript…"
-              value={transcriptQuery}
-              onChange={e => setTranscriptQuery(e.target.value)}
-            />
+            <div className="intel-actions-row">
+              {whisperFeature && (
+                <>
+                  <span className={`mini-pill ${whisperFeature.ready ? 'pill-selected' : 'pill-muted'}`}>
+                    Whisper transcription: {whisperFeature.status.replace(/_/g, ' ')}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busyAction || isJobRunning}
+                    onClick={() => void handleToggleFeature('whisper-transcription', !whisperFeature.enabled, 'Whisper transcription')}
+                  >
+                    {whisperFeature.enabled ? 'Disable Whisper transcription' : 'Enable Whisper transcription'}
+                  </button>
+                </>
+              )}
+              <input
+                type="search"
+                className="source-label-input"
+                placeholder="Search transcript…"
+                value={transcriptQuery}
+                onChange={e => setTranscriptQuery(e.target.value)}
+              />
+            </div>
           </div>
+
+          {whisperFeature && !whisperFeature.enabled && (
+            <div className="intel-notice-banner">
+              <AlertIcon size={14} />
+              <span>
+                Whisper transcription is disabled for this project. New transcription runs will be skipped.
+                {overview.transcriptAvailable
+                  ? ' Showing previously generated transcript (read-only).'
+                  : ' No previously generated transcript exists.'}
+              </span>
+            </div>
+          )}
+          {whisperFeature && whisperFeature.enabled && !whisperFeature.available && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>{whisperFeature.reason} Toggling this feature does not download or install the model.</span>
+            </div>
+          )}
 
           {!overview.transcriptAvailable ? (
             <div className="empty-state">
               <AudioIcon size={24} className="empty-icon-svg" />
-              <h3>No transcript available</h3>
-              <p>Run audio analysis from the Overview tab to transcribe the primary audio stream locally.</p>
+              <h3>{whisperFeature && !whisperFeature.enabled ? 'Whisper transcription disabled' : 'No transcript available'}</h3>
+              <p>
+                {whisperFeature && !whisperFeature.enabled
+                  ? 'Re-enable Whisper transcription to run local speech-to-text transcription.'
+                  : 'Run audio analysis from the Overview tab to transcribe the primary audio stream locally.'}
+              </p>
             </div>
           ) : filteredTranscript.length === 0 ? (
             <p className="mono-meta">No transcript segments match “{transcriptQuery}”.</p>
@@ -608,13 +685,50 @@ export function IntelligenceView({
               <h2>Visual Intelligence</h2>
               <span className="mono-meta">Deterministic FFmpeg detections (scdet, freezedetect, blackdetect)</span>
             </div>
+            {visualFeature && (
+              <div className="intel-actions-row">
+                <span className={`mini-pill ${visualFeature.ready ? 'pill-selected' : 'pill-muted'}`}>
+                  Visual analysis: {visualFeature.status.replace(/_/g, ' ')}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={busyAction || isJobRunning}
+                  onClick={() => void handleToggleFeature('visual-analysis', !visualFeature.enabled, 'Visual analysis')}
+                >
+                  {visualFeature.enabled ? 'Disable visual analysis' : 'Enable visual analysis'}
+                </button>
+              </div>
+            )}
           </div>
+
+          {visualFeature && !visualFeature.enabled && (
+            <div className="intel-notice-banner">
+              <AlertIcon size={14} />
+              <span>
+                Visual analysis is disabled for this project. New visual scans will be skipped.
+                {overview.visualAvailable
+                  ? ' Showing previously generated results (read-only).'
+                  : ' No previously generated visual analysis exists.'}
+              </span>
+            </div>
+          )}
+          {visualFeature && visualFeature.enabled && !visualFeature.available && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>{visualFeature.reason}</span>
+            </div>
+          )}
 
           {!overview.visualAvailable ? (
             <div className="empty-state">
               <FilmIcon size={24} className="empty-icon-svg" />
-              <h3>No visual analysis available</h3>
-              <p>Run visual analysis from the Overview tab to detect scene changes, freezes, and black frames.</p>
+              <h3>{visualFeature && !visualFeature.enabled ? 'Visual analysis disabled' : 'No visual analysis available'}</h3>
+              <p>
+                {visualFeature && !visualFeature.enabled
+                  ? 'Re-enable visual analysis to run new scene, freeze, and black-frame detections.'
+                  : 'Run visual analysis from the Overview tab to detect scene changes, freezes, and black frames.'}
+              </p>
             </div>
           ) : (
             <div className="intel-list">
@@ -683,7 +797,7 @@ export function IntelligenceView({
                   type="button"
                   className="btn btn-secondary btn-xs"
                   disabled={busyAction || isJobRunning}
-                  onClick={() => void handleToggleSilenceDetection(!silenceFeature.enabled)}
+                  onClick={() => void handleToggleFeature('silence-detection', !silenceFeature.enabled, 'Silence detection')}
                 >
                   {silenceFeature.enabled ? 'Disable silence detection' : 'Enable silence detection'}
                 </button>

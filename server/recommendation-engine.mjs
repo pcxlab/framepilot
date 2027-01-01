@@ -5,7 +5,8 @@ import { atomicWriteJson } from './process-utils.mjs';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
 import { buildProposedEdl } from './proposed-edl.mjs';
 import { classifySyncVerification } from './sync.mjs';
-import { isSilenceDetectionEnabled } from './audio-intel.mjs';
+import { isSilenceDetectionEnabled, isWhisperTranscriptionEnabled } from './audio-intel.mjs';
+import { isVisualAnalysisEnabled } from './visual-intel.mjs';
 import {
   EDITING_QUALITY_DIMENSIONS,
   EDITING_QUALITY_MODEL_VERSION,
@@ -914,7 +915,9 @@ export async function runRecommendationEngine({
       ? buildNoRecommendationReasons({
           understanding: inputUnderstanding,
           project,
-          silenceEnabled: isSilenceDetectionEnabled(project)
+          silenceEnabled: isSilenceDetectionEnabled(project),
+          whisperEnabled: isWhisperTranscriptionEnabled(project),
+          visualEnabled: isVisualAnalysisEnabled(project)
         })
       : [];
 

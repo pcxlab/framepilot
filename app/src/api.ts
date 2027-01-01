@@ -369,6 +369,19 @@ export const api = {
   getFeatures: () =>
     request<FeatureRegistryResponse>('/api/features'),
 
+  setFeatureEnabled: (
+    featureId: 'silence-detection' | 'whisper-transcription' | 'visual-analysis',
+    enabled: boolean
+  ) =>
+    request<FeatureRegistryResponse & { feature: FeatureRegistryEntry | null }>(
+      `/api/features/${encodeURIComponent(featureId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled })
+      }
+    ),
+
   setSilenceDetectionEnabled: (enabled: boolean) =>
     request<FeatureRegistryResponse & { feature: FeatureRegistryEntry | null }>('/api/features/silence-detection', {
       method: 'PATCH',

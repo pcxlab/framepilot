@@ -12,6 +12,20 @@ import { resolveResourceLimits, terminateChildProcess } from './process-utils.mj
 
 const VISUAL_INTEL_LIMITS = resolveResourceLimits();
 
+export const VISUAL_ANALYSIS_FEATURE_ID = 'visual-analysis';
+
+/**
+ * Backward-compatible project-level enablement check for optional visual analysis.
+ * Missing `project.features` or missing key defaults to `true` (preserves legacy behavior).
+ */
+export function isVisualAnalysisEnabled(project) {
+  if (!project || typeof project !== 'object') return true;
+  if (project.features && typeof project.features === 'object' && typeof project.features[VISUAL_ANALYSIS_FEATURE_ID] === 'boolean') {
+    return project.features[VISUAL_ANALYSIS_FEATURE_ID];
+  }
+  return true;
+}
+
 export const DEFAULT_VISUAL_PARAMS = {
   sceneThreshold: 12,
   freezeNoise: 0.003,
@@ -377,6 +391,9 @@ export async function runVisualIntelligence({
 }) {
   if (!project?.id) {
     throw new VisualIntelError('Project ID is required.', 400, 'NO_PROJECT');
+  }
+  if (!isVisualAnalysisEnabled(project)) {
+    throw new VisualIntelError('Visual analysis is disabled for this project.', 403, 'FEATURE_DISABLED');
   }
   const params = normalizeVisualParams(rawParams);
   const selected = selectAnalysisVideoSources(project, { includeSecondary });

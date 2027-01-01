@@ -795,7 +795,14 @@ export function computePriorityRanking(rec) {
 /**
  * Generates clear, honest reasons when a recommendation run produces zero suggestions.
  */
-export function buildNoRecommendationReasons({ understanding, project, thresholds, silenceEnabled = true }) {
+export function buildNoRecommendationReasons({
+  understanding,
+  project,
+  thresholds,
+  silenceEnabled = true,
+  whisperEnabled = true,
+  visualEnabled = true
+}) {
   const reasons = [];
   const pauses = (understanding?.audioEvents ?? []).filter(e => e.eventType === 'pause');
   const freezes = understanding?.freezes ?? [];
@@ -812,13 +819,17 @@ export function buildNoRecommendationReasons({ understanding, project, threshold
       reasons.push(`Longest detected pause (${roundSec(maxPause)}s) is below the ${thresholds?.excessPauseSeconds ?? 0.8}s pacing review threshold.`);
     }
   }
-  if (freezes.length === 0) {
+  if (!visualEnabled && freezes.length === 0) {
+    reasons.push('Visual analysis is disabled for this project.');
+  } else if (freezes.length === 0) {
     reasons.push(`No static visual segments exceeded the ${thresholds?.freezeSeconds ?? 2.5}s freeze threshold.`);
   }
-  if (blacks.length === 0) {
+  if (visualEnabled && blacks.length === 0) {
     reasons.push('No black frames were detected in analyzed video sources.');
   }
-  if (captions.length === 0) {
+  if (!whisperEnabled && captions.length === 0) {
+    reasons.push('Whisper transcription is disabled for this project.');
+  } else if (captions.length === 0) {
     reasons.push('No transcript captions available, so repetition/recap and context-dependency checks had no text input.');
   }
   if (!project?.sync?.results || Object.keys(project.sync.results).length === 0) {

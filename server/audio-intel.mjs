@@ -23,6 +23,7 @@ const AUDIO_INTEL_LIMITS = resolveResourceLimits();
 
 export const DEFAULT_WHISPER_MODEL_FILE = 'ggml-base.en.bin';
 export const SILENCE_DETECTION_FEATURE_ID = 'silence-detection';
+export const WHISPER_TRANSCRIPTION_FEATURE_ID = 'whisper-transcription';
 
 /**
  * Backward-compatible project-level enablement check for optional editorial silence detection.
@@ -33,6 +34,18 @@ export function isSilenceDetectionEnabled(project) {
   if (!project || typeof project !== 'object') return true;
   if (project.features && typeof project.features === 'object' && typeof project.features[SILENCE_DETECTION_FEATURE_ID] === 'boolean') {
     return project.features[SILENCE_DETECTION_FEATURE_ID];
+  }
+  return true;
+}
+
+/**
+ * Backward-compatible project-level enablement check for optional local Whisper transcription.
+ * Missing `project.features` or missing key defaults to `true` (preserves legacy behavior).
+ */
+export function isWhisperTranscriptionEnabled(project) {
+  if (!project || typeof project !== 'object') return true;
+  if (project.features && typeof project.features === 'object' && typeof project.features[WHISPER_TRANSCRIPTION_FEATURE_ID] === 'boolean') {
+    return project.features[WHISPER_TRANSCRIPTION_FEATURE_ID];
   }
   return true;
 }
@@ -411,12 +424,30 @@ export async function runAudioIntelligence({
   }
 
   const silenceEnabled = isSilenceDetectionEnabled(project);
-  const shouldSkipSilence = Boolean(skipSilence) || !silenceEnabled;
+  const whisperEnabled = isWhisperTranscriptionEnabled(project);
+  const explicitSkipTranscription = Boolean(skipTranscription);
+  const explicitSkipSilence = Boolean(skipSilence);
+  const shouldSkipSilence = explicitSkipSilence || !silenceEnabled;
+  const shouldSkipTranscription = explicitSkipTranscription || !whisperEnabled;
 
-  // Enforce disabled state at the backend/service boundary when only silence detection is requested.
-  if (!silenceEnabled && skipTranscription) {
+  // Enforce disabled state at the backend/service boundary.
+  if (!silenceEnabled && !whisperEnabled) {
+    throw new AudioIntelError(
+      'Both silence detection and Whisper transcription are disabled for this project.',
+      403,
+      'FEATURE_DISABLED'
+    );
+  }
+  if (!silenceEnabled && explicitSkipTranscription) {
     throw new AudioIntelError(
       'Silence detection is disabled for this project.',
+      403,
+      'FEATURE_DISABLED'
+    );
+  }
+  if (!whisperEnabled && explicitSkipSilence) {
+    throw new AudioIntelError(
+      'Whisper transcription is disabled for this project.',
       403,
       'FEATURE_DISABLED'
     );
@@ -429,6 +460,14 @@ export async function runAudioIntelligence({
     shouldSkipSilence && existingIntel?.silence && Array.isArray(existingIntel.silence.pauses) && existingIntel.silence.status === 'ok'
       ? existingIntel.silence
       : null;
+  const preservedTranscription =
+    shouldSkipTranscription &&
+    existingIntel?.transcription &&
+    Array.isArray(existingIntel.transcription.segments) &&
+    existingIntel.transcription.status === 'ok'
+      ? existingIntel.transcription
+      : null;
+  const preservedModel = preservedTranscription && existingIntel?.model ? existingIntel.model : null;
 
   // Gracefully handle video-only projects
   if (!selection) {
@@ -439,22 +478,26 @@ export async function runAudioIntelligence({
       analyzedAt: startedAt,
       audioSource: null,
       syncMapping: null,
-      model: null,
-      transcription: {
-        status: 'skipped',
-        error: null,
-        wordTimestampsSupported: false,
-        timestampPrecision: null,
-        segments: []
-      },
-      silence: preservedSilence ?? {
-        status: 'skipped',
-        error: null,
-        noiseThresholdDb: silenceNoiseDb,
-        minDurationSeconds: silenceMinDuration,
-        pauses: [],
-        speechIntervals: []
-      },
+      model: preservedModel ? structuredClone(preservedModel) : null,
+      transcription: preservedTranscription
+        ? structuredClone(preservedTranscription)
+        : {
+            status: 'skipped',
+            error: null,
+            wordTimestampsSupported: false,
+            timestampPrecision: null,
+            segments: []
+          },
+      silence: preservedSilence
+        ? structuredClone(preservedSilence)
+        : {
+            status: 'skipped',
+            error: null,
+            noiseThresholdDb: silenceNoiseDb,
+            minDurationSeconds: silenceMinDuration,
+            pauses: [],
+            speechIntervals: []
+          },
       stale: false,
       staleReason: null
     };
@@ -504,13 +547,15 @@ export async function runAudioIntelligence({
         speechIntervals: []
       };
 
-  const transcriptionResult = {
-    status: skipTranscription ? 'skipped' : 'pending',
-    error: null,
-    wordTimestampsSupported: false,
-    timestampPrecision: 'milliseconds (segment-level)',
-    segments: []
-  };
+  const transcriptionResult = preservedTranscription
+    ? structuredClone(preservedTranscription)
+    : {
+        status: shouldSkipTranscription ? 'skipped' : 'pending',
+        error: null,
+        wordTimestampsSupported: false,
+        timestampPrecision: 'milliseconds (segment-level)',
+        segments: []
+      };
 
   try {
     await fs.mkdir(path.join(workspaceDir, project.id), { recursive: true });
@@ -561,7 +606,7 @@ export async function runAudioIntelligence({
     }
 
     // Phase 2: Built-in FFmpeg whisper.cpp transcription (independent — does not erase silence results on failure)
-    if (!skipTranscription) {
+    if (!shouldSkipTranscription) {
       onProgress?.({ phase: 'transcribing', percent: 20, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
       try {
         await assertValidModelFile(resolvedModelPath);
@@ -622,7 +667,8 @@ export async function runAudioIntelligence({
         ? 'failed'
         : transcriptionResult.status === 'failed' || silenceResult.status === 'failed'
           ? 'partial'
-          : transcriptionResult.status === 'skipped' && (silenceResult.status === 'skipped' || preservedSilence)
+          : (transcriptionResult.status === 'skipped' || preservedTranscription) &&
+              (silenceResult.status === 'skipped' || preservedSilence)
             ? 'skipped'
             : 'complete';
 
@@ -648,8 +694,10 @@ export async function runAudioIntelligence({
         fingerprint: computeAudioSourceFingerprint(media, stream)
       },
       syncMapping,
-      model: skipTranscription
-        ? null
+      model: shouldSkipTranscription
+        ? preservedModel
+          ? structuredClone(preservedModel)
+          : null
         : {
             engine: 'ffmpeg-whisper.cpp',
             file: path.basename(resolvedModelPath),

@@ -1,10 +1,29 @@
 import { existsSync } from 'node:fs';
 import {
   SILENCE_DETECTION_FEATURE_ID,
+  WHISPER_TRANSCRIPTION_FEATURE_ID,
   isSilenceDetectionEnabled,
+  isWhisperTranscriptionEnabled,
   resolveWhisperModelPath
 } from './audio-intel.mjs';
-export { SILENCE_DETECTION_FEATURE_ID, isSilenceDetectionEnabled };
+import {
+  VISUAL_ANALYSIS_FEATURE_ID,
+  isVisualAnalysisEnabled
+} from './visual-intel.mjs';
+export {
+  SILENCE_DETECTION_FEATURE_ID,
+  WHISPER_TRANSCRIPTION_FEATURE_ID,
+  VISUAL_ANALYSIS_FEATURE_ID,
+  isSilenceDetectionEnabled,
+  isWhisperTranscriptionEnabled,
+  isVisualAnalysisEnabled
+};
+
+export const PROJECT_TOGGLEABLE_FEATURE_IDS = Object.freeze([
+  SILENCE_DETECTION_FEATURE_ID,
+  WHISPER_TRANSCRIPTION_FEATURE_ID,
+  VISUAL_ANALYSIS_FEATURE_ID
+]);
 import {
   CONTENT_UNDERSTANDING_FLAG_ENV,
   isContentUnderstandingEnabled
@@ -287,7 +306,7 @@ function resolveEnabledState(def, { project = null, env = process.env } = {}) {
     return { enabled: false, enabledSource: 'default' };
   }
 
-  // Milestone B pilot: `silence-detection` supports explicit per-project enable/disable via `project.features['silence-detection']`.
+  // Milestones B & D: project-level toggleable optional intelligence features.
   if (def.id === SILENCE_DETECTION_FEATURE_ID) {
     const hasExplicit =
       project?.features &&
@@ -295,6 +314,26 @@ function resolveEnabledState(def, { project = null, env = process.env } = {}) {
       typeof project.features[SILENCE_DETECTION_FEATURE_ID] === 'boolean';
     return {
       enabled: isSilenceDetectionEnabled(project),
+      enabledSource: hasExplicit ? 'project' : 'default'
+    };
+  }
+  if (def.id === WHISPER_TRANSCRIPTION_FEATURE_ID) {
+    const hasExplicit =
+      project?.features &&
+      typeof project.features === 'object' &&
+      typeof project.features[WHISPER_TRANSCRIPTION_FEATURE_ID] === 'boolean';
+    return {
+      enabled: isWhisperTranscriptionEnabled(project),
+      enabledSource: hasExplicit ? 'project' : 'default'
+    };
+  }
+  if (def.id === VISUAL_ANALYSIS_FEATURE_ID) {
+    const hasExplicit =
+      project?.features &&
+      typeof project.features === 'object' &&
+      typeof project.features[VISUAL_ANALYSIS_FEATURE_ID] === 'boolean';
+    return {
+      enabled: isVisualAnalysisEnabled(project),
       enabledSource: hasExplicit ? 'project' : 'default'
     };
   }
@@ -342,7 +381,7 @@ export function evaluateFeatureEntry(def, { deps, project = null, env = process.
           ? `Disabled by default (set ${def.envFlag}=1 to enable).`
         : def.id === 'circular-presenter-border'
           ? 'Disabled by default in the active EDL.'
-          : def.id === SILENCE_DETECTION_FEATURE_ID
+          : PROJECT_TOGGLEABLE_FEATURE_IDS.includes(def.id)
             ? 'Disabled for this project. Previously generated results are preserved.'
             : 'Disabled in project configuration.';
   } else {

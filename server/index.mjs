@@ -57,7 +57,9 @@ import {
   AudioIntelError,
   DEFAULT_WHISPER_MODEL_FILE,
   SILENCE_DETECTION_FEATURE_ID,
+  WHISPER_TRANSCRIPTION_FEATURE_ID,
   isSilenceDetectionEnabled,
+  isWhisperTranscriptionEnabled,
   loadProjectIntelligence,
   resolveDefaultModelsDir,
   resolveWhisperModelPath,
@@ -65,11 +67,13 @@ import {
 } from './audio-intel.mjs';
 import {
   DEFAULT_VISUAL_PARAMS,
+  VISUAL_ANALYSIS_FEATURE_ID,
   VisualIntelError,
+  isVisualAnalysisEnabled,
   projectVisualAnalysisToTimeline,
   runVisualIntelligence
 } from './visual-intel.mjs';
-import { buildFeatureRegistryReport } from './features.mjs';
+import { PROJECT_TOGGLEABLE_FEATURE_IDS, buildFeatureRegistryReport } from './features.mjs';
 import {
   CONTENT_UNDERSTANDING_FLAG_ENV,
   ContentIntelError,
@@ -252,7 +256,17 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, report);
     }
 
-    if (req.method === 'PATCH' && url.pathname === '/api/features/silence-detection') {
+    const featurePatchMatch = url.pathname.match(/^\/api\/features\/([^/]+)$/);
+    if (req.method === 'PATCH' && featurePatchMatch) {
+      const featureId = decodeURIComponent(featurePatchMatch[1]);
+      if (!PROJECT_TOGGLEABLE_FEATURE_IDS.includes(featureId)) {
+        return send(res, 404, {
+          error: `Feature "${featureId}" is unknown or does not support project-level toggling.`,
+          code: 'FEATURE_NOT_TOGGLEABLE',
+          featureId,
+          requestId: incomingReqId
+        });
+      }
       const body = await readJson(req);
       if (typeof body?.enabled !== 'boolean') {
         return send(res, 400, {
@@ -263,7 +277,7 @@ const server = http.createServer(async (req, res) => {
       }
       const nextFeatures = {
         ...(project.features && typeof project.features === 'object' && !Array.isArray(project.features) ? project.features : {}),
-        [SILENCE_DETECTION_FEATURE_ID]: body.enabled
+        [featureId]: body.enabled
       };
       project.features = nextFeatures;
       project.updatedAt = new Date().toISOString();
@@ -278,7 +292,7 @@ const server = http.createServer(async (req, res) => {
         ffmpegAvailable: ffmpeg,
         ffprobeAvailable: ffprobe
       });
-      const feature = report.features.find(f => f.id === SILENCE_DETECTION_FEATURE_ID) ?? null;
+      const feature = report.features.find(f => f.id === featureId) ?? null;
       return send(res, 200, { feature, ...report });
     }
 
@@ -1534,6 +1548,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/intelligence/visual/run') {
+      if (!isVisualAnalysisEnabled(project)) {
+        return send(res, 403, {
+          error: 'Visual analysis is disabled for this project.',
+          code: 'FEATURE_DISABLED',
+          featureId: VISUAL_ANALYSIS_FEATURE_ID,
+          requestId: incomingReqId
+        });
+      }
       if (activeIntelJob && activeIntelJob.status === 'running') {
         return send(res, 409, {
           error: `An intelligence job (${activeIntelJob.kind ?? 'audio'}) is already running (${activeIntelJob.percent}% complete). Wait or cancel it first.`,
@@ -1630,14 +1652,34 @@ const server = http.createServer(async (req, res) => {
 
       const body = await readJson(req);
       const silenceEnabled = isSilenceDetectionEnabled(project);
-      const skipTranscription = body.skipTranscription === true;
-      const skipSilence = body.skipSilence === true || !silenceEnabled;
+      const whisperEnabled = isWhisperTranscriptionEnabled(project);
+      const explicitSkipTranscription = body.skipTranscription === true;
+      const explicitSkipSilence = body.skipSilence === true;
+      const skipTranscription = explicitSkipTranscription || !whisperEnabled;
+      const skipSilence = explicitSkipSilence || !silenceEnabled;
 
-      if (!silenceEnabled && skipTranscription) {
+      if (!silenceEnabled && !whisperEnabled) {
+        return send(res, 403, {
+          error: 'Both silence detection and Whisper transcription are disabled for this project.',
+          code: 'FEATURE_DISABLED',
+          featureId: null,
+          featureIds: [SILENCE_DETECTION_FEATURE_ID, WHISPER_TRANSCRIPTION_FEATURE_ID],
+          requestId: incomingReqId
+        });
+      }
+      if (!silenceEnabled && explicitSkipTranscription) {
         return send(res, 403, {
           error: 'Silence detection is disabled for this project.',
           code: 'FEATURE_DISABLED',
           featureId: SILENCE_DETECTION_FEATURE_ID,
+          requestId: incomingReqId
+        });
+      }
+      if (!whisperEnabled && explicitSkipSilence) {
+        return send(res, 403, {
+          error: 'Whisper transcription is disabled for this project.',
+          code: 'FEATURE_DISABLED',
+          featureId: WHISPER_TRANSCRIPTION_FEATURE_ID,
           requestId: incomingReqId
         });
       }
