@@ -228,6 +228,7 @@ export type Deliverable = {
   version?: string;
   edlVersion?: number;
   edlHash?: string;
+  compositionMode?: 'continuous-base' | 'multi-segment';
   status: 'ready' | 'rendering' | 'failed' | 'queued';
   progress?: number;
   createdAt: string;

@@ -122,7 +122,23 @@ export async function validateRenderReadiness(project) {
     return media;
   };
 
-  for (const seg of edl.segments) {
+  let prevOut = -Infinity;
+  const sortedSegs = [...edl.segments].sort((a, b) => a.timelineIn - b.timelineIn);
+  for (const seg of sortedSegs) {
+    if (
+      typeof seg.timelineIn !== 'number' ||
+      typeof seg.timelineOut !== 'number' ||
+      !Number.isFinite(seg.timelineIn) ||
+      !Number.isFinite(seg.timelineOut) ||
+      seg.timelineOut <= seg.timelineIn
+    ) {
+      throw new RenderError(`Segment ${seg.id} has an invalid timeline range (${seg.timelineIn} → ${seg.timelineOut}).`, 400, 'INVALID_SEGMENT_RANGE');
+    }
+    if (seg.timelineIn < prevOut - 0.005) {
+      throw new RenderError(`Segment ${seg.id} overlaps the preceding segment on the timeline.`, 400, 'OVERLAPPING_SEGMENT');
+    }
+    prevOut = seg.timelineOut;
+
     if (seg.video) await ensureMedia(seg.video.mediaId, `video (${seg.id})`);
     if (seg.presenter?.visible) await ensureMedia(seg.presenter.mediaId, `presenter (${seg.id})`);
     if (seg.audio && !seg.audio.muted && seg.audio.mediaId) {
@@ -150,27 +166,69 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
   const audioCh = edl.output.audioChannels || 1;
   const audioLayout = edl.output.audioChannelLayout || (audioCh === 1 ? 'mono' : 'stereo');
 
-  // Identify primary continuous base video (most common video stream across segments)
-  const videoStreamIds = new Set(edl.segments.map(s => s.video?.streamId).filter(Boolean));
-  const audioStreamIds = new Set(edl.segments.filter(s => s.audio && !s.audio.muted).map(s => s.audio.streamId));
+  const orderedSegments = [...edl.segments].sort((a, b) => a.timelineIn - b.timelineIn);
+  const videoStreamIds = new Set(orderedSegments.map(s => s.video?.streamId).filter(Boolean));
+  const audioStreamIds = new Set(orderedSegments.filter(s => s.audio && !s.audio.muted && s.audio.mediaId).map(s => s.audio.streamId));
+  const hasGapSegment = orderedSegments.some(s => !s.video);
+  const hasAudioGaps =
+    orderedSegments.some(s => !s.audio || s.audio.muted || !s.audio.mediaId) && audioStreamIds.size > 0;
+  const hasNonContinuousAudio = (() => {
+    if (audioStreamIds.size !== 1 || hasAudioGaps) return false;
+    for (let i = 1; i < orderedSegments.length; i++) {
+      const prev = orderedSegments[i - 1].audio;
+      const cur = orderedSegments[i].audio;
+      if (prev.gainDb !== cur.gainDb) return true;
+      if (prev.sourceOut != null && cur.sourceIn != null && Math.abs(cur.sourceIn - prev.sourceOut) > 0.05) {
+        return true;
+      }
+    }
+    return false;
+  })();
 
-  if (videoStreamIds.size > 1) {
-    throw new RenderError(
-      'Multi-base video switching is not supported in this renderer version yet. Expected a single continuous base video stream.',
-      400,
-      'UNSUPPORTED_COMPOSITION'
-    );
-  }
-  if (audioStreamIds.size > 1) {
-    throw new RenderError(
-      'Multiple primary audio drivers across segments are not supported yet. Expected a single continuous audio stream.',
-      400,
-      'UNSUPPORTED_COMPOSITION'
-    );
+  const hasRepeatedVideoUse = (() => {
+    const seen = new Set();
+    for (const seg of orderedSegments) {
+      if (seg.presenter?.visible) {
+        const key = `${seg.presenter.mediaId}:${seg.presenter.streamIndex}`;
+        if (seen.has(key)) return true;
+        seen.add(key);
+      }
+    }
+    if (videoStreamIds.size === 1) {
+      const baseV = orderedSegments.find(s => s.video)?.video;
+      if (baseV && seen.has(`${baseV.mediaId}:${baseV.streamIndex}`)) return true;
+    }
+    return false;
+  })();
+
+  const useMultiSegment =
+    videoStreamIds.size > 1 ||
+    hasGapSegment ||
+    hasRepeatedVideoUse ||
+    audioStreamIds.size > 1 ||
+    hasAudioGaps ||
+    hasNonContinuousAudio;
+
+  if (useMultiSegment) {
+    return buildMultiSegmentRenderPlan({
+      orderedSegments,
+      mediaById,
+      options,
+      outputPath,
+      maskPath,
+      edl,
+      outW,
+      outH,
+      fps,
+      totalDur,
+      audioRate,
+      audioCh,
+      audioLayout
+    });
   }
 
-  const baseVideoSeg = edl.segments.find(s => s.video) ?? null;
-  const baseAudioSeg = edl.segments.find(s => s.audio && !s.audio.muted) ?? null;
+  const baseVideoSeg = orderedSegments.find(s => s.video) ?? null;
+  const baseAudioSeg = orderedSegments.find(s => s.audio && !s.audio.muted && s.audio.mediaId) ?? null;
   if (!baseVideoSeg) {
     throw new RenderError('Approved EDL has no base video stream to render.', 400, 'NO_VIDEO_BASE');
   }
@@ -197,50 +255,448 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     `[0:${baseVideoSeg.video.streamIndex}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:out_range=tv:out_color_matrix=bt709,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=0.25,trim=0:${totalDur},setpts=PTS-STARTPTS[base0]`
   ];
 
-  let currentVideoLabel = 'base0';
-  const pipSegments = edl.segments.filter(s => s.presenter?.visible);
-  let maskConfig = null;
+  const {
+    videoLabel: currentVideoLabel,
+    masks,
+    maskConfig
+  } = appendPresenterPipOverlays({
+    orderedSegments,
+    baseVideoLabel: 'base0',
+    filterParts,
+    inputs,
+    getInputIndex,
+    maskPath,
+    outW,
+    outH,
+    fps
+  });
 
-  if (pipSegments.length > 0) {
-    // Prepare rounded-rect mask using the first visible PiP segment's placement
-    const firstPlacement = pipSegments[0].presenter.placement ?? {
-      position: 'bottom-right',
-      widthRatio: 0.26,
-      marginPx: 28,
-      borderRadiusPx: 12
-    };
-    const pipW = Math.round((outW * (firstPlacement.widthRatio ?? 0.26)) / 2) * 2;
-    const pipH = Math.round((pipW * (9 / 16)) / 2) * 2;
-    const radius = Math.max(0, Math.min(Math.floor(Math.min(pipW, pipH) / 2), firstPlacement.borderRadiusPx ?? 12));
+  // Enforce standard yuv420p tv-range right before encoding
+  filterParts.push(`[${currentVideoLabel}]format=yuv420p[vout]`);
 
-    let maskInputIdx = null;
-    if (radius > 0 && maskPath) {
-      maskInputIdx = inputs.length;
-      inputs.push(maskPath);
-      maskConfig = { width: pipW, height: pipH, radius, maskPath };
+  let hasAudio = false;
+  if (baseAudioSeg) {
+    const aIdx = getInputIndex(baseAudioSeg.audio.mediaId);
+    const loudnorm = options.normalizeAudio
+      ? `,loudnorm=I=${options.targetLufs}:TP=${options.targetTruePeak}:LRA=${options.targetLra},aresample=${audioRate}`
+      : '';
+    const gainFilter =
+      typeof baseAudioSeg.audio.gainDb === 'number' && baseAudioSeg.audio.gainDb !== 0
+        ? `,volume=${baseAudioSeg.audio.gainDb}dB`
+        : '';
+    filterParts.push(
+      `[${aIdx}:${baseAudioSeg.audio.streamIndex}]atrim=0:${totalDur},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter}${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+    );
+    hasAudio = true;
+  }
+
+  return finalizeRenderPlan({
+    inputs,
+    filterParts,
+    masks,
+    maskConfig,
+    compositionMode: 'continuous-base',
+    options,
+    hasAudio,
+    totalDur,
+    edl,
+    outW,
+    outH,
+    fps,
+    audioRate,
+    audioCh,
+    audioLayout,
+    outputPath
+  });
+}
+
+function buildMultiSegmentRenderPlan({
+  orderedSegments,
+  mediaById,
+  options,
+  outputPath,
+  maskPath,
+  edl,
+  outW,
+  outH,
+  fps,
+  totalDur,
+  audioRate,
+  audioCh,
+  audioLayout
+}) {
+  const inputs = [];
+  const inputIndexByMediaId = new Map();
+  const getInputIndex = mediaId => {
+    if (inputIndexByMediaId.has(mediaId)) return inputIndexByMediaId.get(mediaId);
+    const m = mediaById.get(mediaId);
+    if (!m?.path) throw new RenderError(`Media file missing for ${mediaId}.`, 400, 'MISSING_MEDIA');
+    const idx = inputs.length;
+    inputs.push(m.path);
+    inputIndexByMediaId.set(mediaId, idx);
+    return idx;
+  };
+
+  // Pre-allocate split labels for any input:stream referenced more than once
+  const videoUseCounts = new Map();
+  const audioUseCounts = new Map();
+
+  for (const seg of orderedSegments) {
+    if (seg.video) {
+      const idx = getInputIndex(seg.video.mediaId);
+      const key = `${idx}:${seg.video.streamIndex}`;
+      videoUseCounts.set(key, (videoUseCounts.get(key) ?? 0) + 1);
+    }
+    if (seg.presenter?.visible) {
+      const idx = getInputIndex(seg.presenter.mediaId);
+      const key = `${idx}:${seg.presenter.streamIndex}`;
+      videoUseCounts.set(key, (videoUseCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  const audioSpans = mergeContiguousAudioSpans(orderedSegments);
+  const hasAnyAudio = audioSpans.some(s => !s.muted && s.mediaId);
+  if (hasAnyAudio) {
+    for (const span of audioSpans) {
+      if (!span.muted && span.mediaId) {
+        const idx = getInputIndex(span.mediaId);
+        const key = `${idx}:${span.streamIndex}`;
+        audioUseCounts.set(key, (audioUseCounts.get(key) ?? 0) + 1);
+      }
+    }
+  }
+
+  const filterParts = [];
+  const videoBranchPool = new Map();
+  const audioBranchPool = new Map();
+
+  for (const [key, count] of videoUseCounts.entries()) {
+    if (count > 1) {
+      const safe = key.replace(':', '_');
+      const labels = Array.from({ length: count }, (_, i) => `vsrc_${safe}_${i}`);
+      filterParts.push(`[${key}]split=${count}${labels.map(l => `[${l}]`).join('')}`);
+      videoBranchPool.set(key, labels);
+    }
+  }
+  for (const [key, count] of audioUseCounts.entries()) {
+    if (count > 1) {
+      const safe = key.replace(':', '_');
+      const labels = Array.from({ length: count }, (_, i) => `asrc_${safe}_${i}`);
+      filterParts.push(`[${key}]asplit=${count}${labels.map(l => `[${l}]`).join('')}`);
+      audioBranchPool.set(key, labels);
+    }
+  }
+
+  const takeVideoInput = (mediaId, streamIndex) => {
+    const idx = getInputIndex(mediaId);
+    const key = `${idx}:${streamIndex}`;
+    const pool = videoBranchPool.get(key);
+    return pool ? pool.shift() : key;
+  };
+  const takeAudioInput = (mediaId, streamIndex) => {
+    const idx = getInputIndex(mediaId);
+    const key = `${idx}:${streamIndex}`;
+    const pool = audioBranchPool.get(key);
+    return pool ? pool.shift() : key;
+  };
+
+  // Build normalized base video clip for each ordered segment
+  const segVideoLabels = [];
+  const segDurations = [];
+
+  orderedSegments.forEach((seg, idx) => {
+    const dur = Math.max(1 / fps, roundSec(seg.timelineOut - seg.timelineIn));
+    segDurations.push(dur);
+    const label = `vseg${idx}`;
+    segVideoLabels.push(label);
+
+    if (!seg.video) {
+      filterParts.push(
+        `color=c=black:s=${outW}x${outH}:r=${fps}:d=${dur},setsar=1,format=yuv420p,settb=AVTB[${label}]`
+      );
+      return;
     }
 
+    const srcRef = takeVideoInput(seg.video.mediaId, seg.video.streamIndex);
+    const srcIn = roundSec(seg.video.sourceIn ?? 0);
+    const srcOut = roundSec(
+      seg.video.sourceOut != null && seg.video.sourceOut > srcIn ? seg.video.sourceOut : srcIn + dur
+    );
+    const scaleFilter =
+      seg.video.scaleMode === 'cover'
+        ? `scale=${outW}:${outH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${outW}:${outH}`
+        : `scale=${outW}:${outH}:force_original_aspect_ratio=decrease:out_range=tv:out_color_matrix=bt709,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`;
+
+    // Clone tail up to segment duration if source ends a frame early so no black frames appear
+    filterParts.push(
+      `[${srcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,${scaleFilter},setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=${dur},trim=0:${dur},setpts=PTS-STARTPTS,settb=AVTB[${label}]`
+    );
+  });
+
+  // Chain base segments with hard cuts (concat) or dissolves (xfade), preserving exact timeline duration
+  let currentVideoLabel = segVideoLabels[0];
+  let accumulatedDur = segDurations[0];
+  const minFade = 1 / fps;
+
+  for (let i = 1; i < orderedSegments.length; i++) {
+    const seg = orderedSegments[i];
+    const nextLabel = segVideoLabels[i];
+    const curDur = segDurations[i];
+    const trans = seg.transitionIn;
+    const rawFade = trans?.type === 'crossfade' && trans.durationSeconds > 0 ? trans.durationSeconds : 0;
+    const fadeDur = rawFade > 0 ? roundSec(Math.min(rawFade, accumulatedDur / 2, curDur / 2)) : 0;
+    const outLabel = `vjoin${i}`;
+
+    if (fadeDur >= minFade) {
+      const paddedPrev = `vpad${i}`;
+      // Extend outgoing clip's tail by fadeDur so xfade at offset=accumulatedDur keeps exact timelineOut
+      filterParts.push(
+        `[${currentVideoLabel}]tpad=stop_mode=clone:stop_duration=${fadeDur},settb=AVTB[${paddedPrev}]`
+      );
+      filterParts.push(
+        `[${paddedPrev}][${nextLabel}]xfade=transition=fade:duration=${fadeDur}:offset=${roundSec(accumulatedDur)},settb=AVTB[${outLabel}]`
+      );
+    } else {
+      filterParts.push(`[${currentVideoLabel}][${nextLabel}]concat=n=2:v=1:a=0,settb=AVTB[${outLabel}]`);
+    }
+    currentVideoLabel = outLabel;
+    accumulatedDur = roundSec(accumulatedDur + curDur);
+  }
+
+  // Clamp base timeline cleanly to planned totalDurationSeconds
+  const baseFinalLabel = 'base_final';
+  filterParts.push(
+    `[${currentVideoLabel}]tpad=stop_mode=clone:stop_duration=0.25,trim=0:${totalDur},setpts=PTS-STARTPTS,format=yuv420p[${baseFinalLabel}]`
+  );
+
+  // Layer presenter PiP overlays on top of the composed base track
+  const {
+    videoLabel: postPipLabel,
+    masks,
+    maskConfig
+  } = appendPresenterPipOverlays({
+    orderedSegments,
+    baseVideoLabel: baseFinalLabel,
+    filterParts,
+    inputs,
+    getInputIndex,
+    takeVideoInput,
+    maskPath,
+    outW,
+    outH,
+    fps
+  });
+
+  filterParts.push(`[${postPipLabel}]format=yuv420p[vout]`);
+
+  // Build continuous / stitched audio track matching exact timeline duration
+  let hasAudio = false;
+  if (hasAnyAudio) {
+    const loudnorm = options.normalizeAudio
+      ? `,loudnorm=I=${options.targetLufs}:TP=${options.targetTruePeak}:LRA=${options.targetLra},aresample=${audioRate}`
+      : '';
+
+    if (audioSpans.length === 1) {
+      const span = audioSpans[0];
+      const aRef = takeAudioInput(span.mediaId, span.streamIndex);
+      const srcIn = roundSec(span.sourceIn ?? 0);
+      const srcOut = roundSec(
+        span.sourceOut != null && span.sourceOut > srcIn ? span.sourceOut : srcIn + totalDur
+      );
+      const gainFilter =
+        typeof span.gainDb === 'number' && span.gainDb !== 0 ? `,volume=${span.gainDb}dB` : '';
+      filterParts.push(
+        `[${aRef}]atrim=${srcIn}:${srcOut},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter},apad=whole_dur=${totalDur},atrim=0:${totalDur},asetpts=PTS-STARTPTS${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+      );
+    } else {
+      const aLabels = [];
+      const aDurs = [];
+      audioSpans.forEach((span, idx) => {
+        const dur = Math.max(0.02, roundSec(span.timelineOut - span.timelineIn));
+        aDurs.push(dur);
+        const label = `aseg${idx}`;
+        aLabels.push(label);
+
+        if (span.muted || !span.mediaId) {
+          filterParts.push(
+            `anullsrc=r=${audioRate}:cl=${audioLayout},atrim=0:${dur},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[${label}]`
+          );
+          return;
+        }
+        const aRef = takeAudioInput(span.mediaId, span.streamIndex);
+        const srcIn = roundSec(span.sourceIn ?? 0);
+        const srcOut = roundSec(
+          span.sourceOut != null && span.sourceOut > srcIn ? span.sourceOut : srcIn + dur
+        );
+        const gainFilter =
+          typeof span.gainDb === 'number' && span.gainDb !== 0 ? `,volume=${span.gainDb}dB` : '';
+        filterParts.push(
+          `[${aRef}]atrim=${srcIn}:${srcOut},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter},apad=whole_dur=${dur},atrim=0:${dur},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[${label}]`
+        );
+      });
+
+      let curAudio = aLabels[0];
+      let accAudioDur = aDurs[0];
+      for (let i = 1; i < audioSpans.length; i++) {
+        const span = audioSpans[i];
+        const nextAudio = aLabels[i];
+        const curDur = aDurs[i];
+        const outAudio = `ajoin${i}`;
+        const rawFade =
+          span.transitionIn?.type === 'crossfade' && span.transitionIn.durationSeconds > 0
+            ? span.transitionIn.durationSeconds
+            : 0;
+        const fadeDur = rawFade > 0 ? roundSec(Math.min(rawFade, accAudioDur / 2, curDur / 2)) : 0;
+
+        if (fadeDur >= 0.01) {
+          const padAudio = `apad${i}`;
+          filterParts.push(
+            `[${curAudio}]apad=pad_dur=${fadeDur},atrim=0:${roundSec(accAudioDur + fadeDur)},asetpts=PTS-STARTPTS[${padAudio}]`
+          );
+          filterParts.push(
+            `[${padAudio}][${nextAudio}]acrossfade=d=${fadeDur}:c1=tri:c2=tri[${outAudio}]`
+          );
+        } else {
+          filterParts.push(`[${curAudio}][${nextAudio}]concat=n=2:v=0:a=1[${outAudio}]`);
+        }
+        curAudio = outAudio;
+        accAudioDur = roundSec(accAudioDur + curDur);
+      }
+      filterParts.push(
+        `[${curAudio}]apad=whole_dur=${totalDur},atrim=0:${totalDur},asetpts=PTS-STARTPTS${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+      );
+    }
+    hasAudio = true;
+  }
+
+  return finalizeRenderPlan({
+    inputs,
+    filterParts,
+    masks,
+    maskConfig,
+    compositionMode: 'multi-segment',
+    options,
+    hasAudio,
+    totalDur,
+    edl,
+    outW,
+    outH,
+    fps,
+    audioRate,
+    audioCh,
+    audioLayout,
+    outputPath
+  });
+}
+
+function mergeContiguousAudioSpans(orderedSegments) {
+  const spans = [];
+  for (const seg of orderedSegments) {
+    const a = seg.audio;
+    const isMuted = !a || a.muted || !a.mediaId;
+    const next = {
+      timelineIn: seg.timelineIn,
+      timelineOut: seg.timelineOut,
+      muted: isMuted,
+      mediaId: isMuted ? null : a.mediaId,
+      streamId: isMuted ? null : a.streamId,
+      streamIndex: isMuted ? null : a.streamIndex,
+      sourceIn: isMuted ? null : (a.sourceIn ?? 0),
+      sourceOut: isMuted ? null : a.sourceOut,
+      gainDb: isMuted ? 0 : (a.gainDb ?? 0),
+      transitionIn: seg.transitionIn ?? { type: 'none', durationSeconds: 0 }
+    };
+    const prev = spans[spans.length - 1];
+    const contiguousSource =
+      prev &&
+      !prev.muted &&
+      !next.muted &&
+      prev.streamId === next.streamId &&
+      prev.gainDb === next.gainDb &&
+      Math.abs(next.timelineIn - prev.timelineOut) <= 0.005 &&
+      (prev.sourceOut == null || Math.abs(next.sourceIn - prev.sourceOut) <= 0.05);
+    const contiguousSilence =
+      prev && prev.muted && next.muted && Math.abs(next.timelineIn - prev.timelineOut) <= 0.005;
+
+    if (contiguousSource) {
+      prev.timelineOut = next.timelineOut;
+      prev.sourceOut = next.sourceOut ?? prev.sourceOut;
+    } else if (contiguousSilence) {
+      prev.timelineOut = next.timelineOut;
+    } else {
+      spans.push(next);
+    }
+  }
+  return spans;
+}
+
+function appendPresenterPipOverlays({
+  orderedSegments,
+  baseVideoLabel,
+  filterParts,
+  inputs,
+  getInputIndex,
+  takeVideoInput,
+  maskPath,
+  outW,
+  outH,
+  fps
+}) {
+  let currentVideoLabel = baseVideoLabel;
+  const pipSegments = orderedSegments.filter(s => s.presenter?.visible);
+  const masks = [];
+  const maskByKey = new Map();
+
+  if (pipSegments.length > 0) {
     pipSegments.forEach((seg, idx) => {
       const p = seg.presenter;
-      const pIdx = getInputIndex(p.mediaId);
-      const placement = p.placement ?? firstPlacement;
+      const pSrcRef = takeVideoInput
+        ? takeVideoInput(p.mediaId, p.streamIndex)
+        : `${getInputIndex(p.mediaId)}:${p.streamIndex}`;
+      const placement = p.placement ?? {
+        position: 'bottom-right',
+        widthRatio: 0.26,
+        marginPx: 28,
+        borderRadiusPx: 12
+      };
+      const pipW = Math.round((outW * (placement.widthRatio ?? 0.26)) / 2) * 2;
+      const pipH = Math.round((pipW * (9 / 16)) / 2) * 2;
+      const radius = Math.max(0, Math.min(Math.floor(Math.min(pipW, pipH) / 2), placement.borderRadiusPx ?? 12));
       const margin = placement.marginPx ?? 28;
-      const srcIn = p.sourceIn;
-      const srcOut = p.sourceOut;
-      const pipDur = Math.max(0.05, srcOut - srcIn);
+      const srcIn = roundSec(p.sourceIn ?? 0);
+      const segDur = Math.max(0.05, roundSec(seg.timelineOut - seg.timelineIn));
+      const srcOut = roundSec(
+        p.sourceOut != null && p.sourceOut > srcIn ? p.sourceOut : srcIn + segDur
+      );
+      const pipDur = Math.max(0.05, roundSec(srcOut - srcIn));
       const fadeDur =
         seg.transitionIn?.type === 'crossfade' && seg.transitionIn.durationSeconds > 0
-          ? Math.min(seg.transitionIn.durationSeconds, pipDur / 4)
+          ? roundSec(Math.min(seg.transitionIn.durationSeconds, pipDur / 4))
           : 0;
       const fadeOutStart = Math.max(0, pipDur - fadeDur).toFixed(3);
       const { x, y } = resolvePipCoords(placement.position ?? 'bottom-right', margin);
+
+      let maskInputIdx = null;
+      if (radius > 0 && maskPath) {
+        const key = `${pipW}x${pipH}_r${radius}`;
+        if (maskByKey.has(key)) {
+          maskInputIdx = maskByKey.get(key);
+        } else {
+          const entryMaskPath =
+            masks.length === 0 ? maskPath : maskPath.replace(/\.png$/i, `-${key}.png`);
+          maskInputIdx = inputs.length;
+          inputs.push(entryMaskPath);
+          maskByKey.set(key, maskInputIdx);
+          masks.push({ width: pipW, height: pipH, radius, maskPath: entryMaskPath });
+        }
+      }
 
       const rawLabel = `pipraw${idx}`;
       const pipLabel = `pip${idx}`;
       const outLabel = `vstep${idx}`;
 
       filterParts.push(
-        `[${pIdx}:${p.streamIndex}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=yuva420p[${rawLabel}]`
+        `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=yuva420p[${rawLabel}]`
       );
 
       if (maskInputIdx !== null) {
@@ -262,25 +718,27 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     });
   }
 
-  // Enforce standard yuv420p tv-range right before encoding
-  filterParts.push(`[${currentVideoLabel}]format=yuv420p[vout]`);
+  return { videoLabel: currentVideoLabel, masks, maskConfig: masks[0] ?? null };
+}
 
-  let hasAudio = false;
-  if (baseAudioSeg) {
-    const aIdx = getInputIndex(baseAudioSeg.audio.mediaId);
-    const loudnorm = options.normalizeAudio
-      ? `,loudnorm=I=${options.targetLufs}:TP=${options.targetTruePeak}:LRA=${options.targetLra},aresample=${audioRate}`
-      : '';
-    const gainFilter =
-      typeof baseAudioSeg.audio.gainDb === 'number' && baseAudioSeg.audio.gainDb !== 0
-        ? `,volume=${baseAudioSeg.audio.gainDb}dB`
-        : '';
-    filterParts.push(
-      `[${aIdx}:${baseAudioSeg.audio.streamIndex}]atrim=0:${totalDur},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter}${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
-    );
-    hasAudio = true;
-  }
-
+function finalizeRenderPlan({
+  inputs,
+  filterParts,
+  masks,
+  maskConfig,
+  compositionMode,
+  options,
+  hasAudio,
+  totalDur,
+  edl,
+  outW,
+  outH,
+  fps,
+  audioRate,
+  audioCh,
+  audioLayout,
+  outputPath
+}) {
   const filterGraph = filterParts.join(';');
   const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
   for (const inp of inputs) {
@@ -319,11 +777,17 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     filterGraph,
     args,
     maskConfig,
+    masks,
+    compositionMode,
     options,
     hasAudio,
     totalDurationSeconds: totalDur,
     expectedOutput: { width: outW, height: outH, fps, audioRate, audioCh, audioLayout }
   };
+}
+
+function roundSec(val) {
+  return Number(Number(val).toFixed(3));
 }
 
 function resolvePipCoords(position, margin) {
@@ -425,9 +889,11 @@ export async function executeRenderJob({
   }
 
   try {
-    if (plan.maskConfig) {
+    if (Array.isArray(plan.masks) && plan.masks.length > 0) {
       onProgress?.({ phase: 'preparing', percent: 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: 0 });
-      await generateRoundedRectMask(plan.maskConfig, ffmpegBin);
+      for (const m of plan.masks) {
+        await generateRoundedRectMask(m, ffmpegBin);
+      }
     }
 
     onProgress?.({ phase: 'rendering', percent: 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: 0 });
@@ -501,6 +967,7 @@ export async function executeRenderJob({
       version: `EDL v${edl.version} (#${edl.edlHash})`,
       edlVersion: edl.version,
       edlHash: edl.edlHash,
+      compositionMode: plan.compositionMode,
       status: 'ready',
       progress: 100,
       createdAt: new Date().toISOString(),
@@ -522,7 +989,10 @@ export async function executeRenderJob({
     throw error;
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
-    await fs.rm(maskPath, { force: true }).catch(() => {});
+    const masksToClean = Array.isArray(plan.masks) && plan.masks.length > 0 ? plan.masks.map(m => m.maskPath) : [maskPath];
+    for (const mp of masksToClean) {
+      await fs.rm(mp, { force: true }).catch(() => {});
+    }
     logStream.end();
   }
 }
