@@ -17,6 +17,7 @@ import {
   runRecommendationEngine,
   validateEngineRecommendation
 } from '../server/recommendation-engine.mjs';
+import { assessWhisperLanguageCompatibility } from '../server/audio-intel.mjs';
 import { createEmptyUnifiedDocument } from '../server/content-intel.mjs';
 import { buildProposedEdl } from '../server/proposed-edl.mjs';
 import { computeEdlHash, validateEdl } from '../server/edl.mjs';
@@ -406,4 +407,217 @@ test('Scenario 7: ambiguous unverified sync evidence triggers review, blocks aut
   const ranked = computePriorityRanking(pause);
   assert.ok(ranked.priorityIndex >= 0 && ranked.priorityIndex <= 100);
   assert.equal(ranked.isProbability, false);
+});
+
+test('non-zero EDL offset (+1.836s muted opening segment) aligns safe-trim, context, and deliberate-pause coordinates without false overlaps', async () => {
+  // Mirrors TEST01: muted opening segment-01 [0 -> 1.836], active audio segment-02 [1.836 -> 54.895] (src 0 -> 53.059),
+  // and trailing segment-03 [54.895 -> 62.039] (src 53.059 -> 60.202).
+  const offset = 1.836;
+  const project = {
+    id: 'test01-coord',
+    name: 'Offset Regression',
+    media: [
+      {
+        id: 'm1', name: 'screen.mp4', durationSeconds: 60.203,
+        streams: [
+          { id: 'v1', streamIndex: 0, type: 'video', enabled: true, category: 'screen', priority: 'primary', durationSeconds: 60.203 },
+          { id: 'a1', streamIndex: 1, type: 'audio', enabled: true, category: 'audio', priority: 'primary', durationSeconds: 60.203 }
+        ]
+      }
+    ],
+    sync: {
+      version: 2, status: 'complete', referenceStreamId: 'a1',
+      results: {
+        a1: { streamId: 'a1', mediaId: 'm1', mediaName: 'screen.mp4', streamIndex: 1, offsetSeconds: 0, status: 'reference', manual: false, confidence: 1, method: 'reference' },
+        v1: { streamId: 'v1', mediaId: 'm1', mediaName: 'screen.mp4', streamIndex: 0, offsetSeconds: 0, status: 'synchronized', manual: false, confidence: 1, method: 'same-source' }
+      }
+    },
+    edl: {
+      version: 11, edlHash: 'offset11', totalDurationSeconds: 62.039,
+      output: { width: 1920, height: 1080, frameRate: 30 },
+      segments: [
+        {
+          id: 'segment-01', timelineIn: 0, timelineOut: offset, durationSeconds: offset, layout: 'screen-full',
+          video: { mediaId: 'm1', streamId: 'v1', streamIndex: 0, sourceIn: 0, sourceOut: offset, sourceDurationSeconds: 60.203 },
+          presenter: null,
+          audio: { mediaId: 'm1', streamId: 'a1', streamIndex: 1, sourceIn: 0, sourceOut: offset, sourceDurationSeconds: 60.203, muted: true }
+        },
+        {
+          id: 'segment-02', timelineIn: offset, timelineOut: 54.895, durationSeconds: 53.059, layout: 'screen-full',
+          video: { mediaId: 'm1', streamId: 'v1', streamIndex: 0, sourceIn: 0, sourceOut: 53.059, sourceDurationSeconds: 60.203 },
+          presenter: null,
+          audio: { mediaId: 'm1', streamId: 'a1', streamIndex: 1, sourceIn: 0, sourceOut: 53.059, sourceDurationSeconds: 60.203, muted: false }
+        },
+        {
+          id: 'segment-03', timelineIn: 54.895, timelineOut: 62.039, durationSeconds: 7.144, layout: 'screen-full',
+          video: { mediaId: 'm1', streamId: 'v1', streamIndex: 0, sourceIn: 53.059, sourceOut: 60.202, sourceDurationSeconds: 60.203 },
+          presenter: null,
+          audio: { mediaId: 'm1', streamId: 'a1', streamIndex: 1, sourceIn: 53.059, sourceOut: 60.202, sourceDurationSeconds: 60.203, muted: false }
+        }
+      ],
+      graphics: [], captions: []
+    }
+  };
+
+  // Source-time events (sync-projected timelineStartSeconds == sourceStartSeconds, NO +1.836s EDL shift yet)
+  const speechIntervals = [
+    { id: 'sp-1', sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 3.0, sourceEndSeconds: 48.2, timelineStartSeconds: 3.0, timelineEndSeconds: 48.2 }
+  ];
+  const captions = [
+    { id: 'c-q', sourceId: 'm1', streamId: 'a1', text: 'Did that make sense?', sourceStartSeconds: 44.0, sourceEndSeconds: 48.0, timelineStartSeconds: 44.0, timelineEndSeconds: 48.0 }
+  ];
+  const shotBoundaries = [
+    { id: 'sb-1', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 10.0, timelineTimeSeconds: 10.0, score: 25 }
+  ];
+
+  // 1. Opening dead air [src 0 -> 2.8] mapped to [tl 1.836 -> 4.636]
+  const openMap = resolveEventTimeMapping(
+    { sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 0, sourceEndSeconds: 2.8 },
+    { project }
+  );
+  assert.equal(openMap.timelineStartSeconds, 1.836);
+  assert.equal(openMap.timelineEndSeconds, 4.636);
+
+  const openSafe = computeSafeTrimWindow({
+    startTime: openMap.timelineStartSeconds,
+    endTime: openMap.timelineEndSeconds,
+    speechIntervals,
+    captions,
+    project,
+    leadingPadSeconds: 0.2,
+    trailingPadSeconds: 0.2
+  });
+  assert.equal(openSafe.safe, true);
+  assert.equal(openSafe.speechOverlap, false);
+  assert.equal(openSafe.trimStartSeconds, 1.936); // no speech before opening -> 0.1s lead
+  assert.equal(openSafe.trimEndSeconds, 4.436); // speech starts at tl 4.836 (src 3.0) -> 0.2s tail
+
+  // 2. Trailing dead air [src 48.205 -> 60.202] mapped to [tl 50.041 -> 62.038]
+  const tailMap = resolveEventTimeMapping(
+    { sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 48.205, sourceEndSeconds: 60.202 },
+    { project }
+  );
+  const tailSafe = computeSafeTrimWindow({
+    startTime: tailMap.timelineStartSeconds,
+    endTime: tailMap.timelineEndSeconds,
+    speechIntervals,
+    captions,
+    project,
+    leadingPadSeconds: 0.2,
+    trailingPadSeconds: 0.2
+  });
+  assert.equal(tailSafe.safe, true);
+  assert.equal(tailSafe.speechOverlap, false);
+  assert.equal(tailSafe.trimStartSeconds, 50.241); // preserves 0.2s lead after src 48.2 (tl 50.036)
+
+  // 3. Deliberate pause immediately after EDL-mapped question (src 48.0 -> tl 49.836)
+  const delib = assessDeliberatePause({
+    startTime: tailMap.timelineStartSeconds, // tl 50.041 (only 0.205s after question!)
+    endTime: tailMap.timelineEndSeconds,
+    captions,
+    shotBoundaries,
+    project
+  });
+  assert.equal(delib.likelyDeliberate, true);
+  assert.match(delib.reasons[0], /spoken question/i);
+
+  // 4. Context dependency does NOT falsely match unshifted coordinates
+  const ctxAtWrongUnshifted = detectContextDependencies({
+    startTime: 41.0, // src ~39.164 -> far from src 44.0 (tl 45.836)
+    endTime: 41.5,
+    captions: [{ id: 'c-dep', sourceId: 'm1', streamId: 'a1', text: 'Click here next', sourceStartSeconds: 44.0, sourceEndSeconds: 46.0 }],
+    project,
+    lookaroundSeconds: 3.0
+  });
+  assert.equal(ctxAtWrongUnshifted.length, 0);
+
+  // 5. Genuine speech overlap & short natural pause MUST remain protected
+  const realOverlap = computeSafeTrimWindow({
+    startTime: offset + 10,
+    endTime: offset + 12,
+    speechIntervals,
+    captions,
+    project
+  });
+  assert.equal(realOverlap.safe, false);
+  assert.equal(realOverlap.speechOverlap, true);
+
+  const shortNatural = computeSafeTrimWindow({
+    startTime: offset + 0.0,
+    endTime: offset + 0.5,
+    speechIntervals: [{ id: 'sp-adj', sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 0.5, sourceEndSeconds: 5.0 }],
+    captions: [],
+    project,
+    leadingPadSeconds: 0.2,
+    trailingPadSeconds: 0.2,
+    minRemovableSeconds: 0.4
+  });
+  assert.equal(shortNatural.safe, false);
+  assert.equal(shortNatural.speechOverlap, false);
+
+  // 6. Zero-offset EDL maps identically
+  const zeroProj = makeProject({ id: 'zero-off', sourceIn: 0, sourceOut: 30 });
+  const zeroSafe = computeSafeTrimWindow({
+    startTime: 0,
+    endTime: 3,
+    speechIntervals: [{ id: 'sz', sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 3, sourceEndSeconds: 10 }],
+    captions: [],
+    project: zeroProj
+  });
+  assert.equal(zeroSafe.safe, true);
+  assert.equal(zeroSafe.trimEndSeconds, 2.8);
+});
+
+test('Whisper language/model compatibility surfaces warnings honestly and qualifies/suppresses unreliable semantic cues', async () => {
+  const enOnlyEn = assessWhisperLanguageCompatibility({ modelFile: 'ggml-base.en.bin', language: 'en' });
+  assert.equal(enOnlyEn.status, 'english_only_unverified');
+  assert.equal(enOnlyEn.englishOnlyModel, true);
+  assert.equal(enOnlyEn.autoLanguageDetectionSupported, false);
+  assert.equal(enOnlyEn.reliableForSemanticEvidence, false);
+  assert.match(enOnlyEn.warning, /Hinglish|mixed-language/i);
+
+  const mismatch = assessWhisperLanguageCompatibility({ modelFile: 'ggml-base.en.bin', language: 'hi' });
+  assert.equal(mismatch.status, 'mismatch');
+  assert.equal(mismatch.reliableForSemanticEvidence, false);
+  assert.match(mismatch.warning, /English-only/i);
+
+  const multi = assessWhisperLanguageCompatibility({ modelFile: 'ggml-base.bin', language: 'hi' });
+  assert.equal(multi.status, 'multilingual_configured');
+  assert.equal(multi.englishOnlyModel, false);
+  assert.equal(multi.warning, null);
+
+  // Recommendation engine qualifies semantic cues on english_only_unverified and warns in upstreamStatus
+  const project = makeProject({ id: 'lang-proj', sourceIn: 0, sourceOut: 20 });
+  const unverifiedIntel = {
+    status: 'complete',
+    audioSource: { mediaId: 'm1', streamId: 'a1', durationSeconds: 20 },
+    model: { engine: 'ffmpeg-whisper.cpp', file: 'ggml-base.en.bin', language: 'en' },
+    transcription: {
+      status: 'ok',
+      languageCompatibility: enOnlyEn,
+      segments: [{ id: 'tr-1', sourceId: 'm1', streamId: 'a1', text: 'Hallucinated question?', sourceStartSeconds: 0, sourceEndSeconds: 3, durationSeconds: 3, timelineStartSeconds: 0, timelineEndSeconds: 3 }]
+    },
+    silence: {
+      status: 'ok',
+      pauses: [{ id: 'p-1', sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 3.1, sourceEndSeconds: 5.5, durationSeconds: 2.4, timelineStartSeconds: 3.1, timelineEndSeconds: 5.5 }],
+      speechIntervals: [{ id: 'sp-1', sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 0, sourceEndSeconds: 3.0, durationSeconds: 3.0, timelineStartSeconds: 0, timelineEndSeconds: 3.0 }]
+    }
+  };
+  const docUnverified = await runRecommendationEngine({ project, intelligence: unverifiedIntel, persist: false });
+  assert.equal(docUnverified.upstreamStatus.languageCompatibility.status, 'english_only_unverified');
+  assert.ok(docUnverified.upstreamStatus.warnings.some(w => /English-only model/i.test(w)));
+  const pauseUnv = docUnverified.recommendations.find(r => r.evidence[0]?.refId === 'p-1');
+  assert.ok(pauseUnv.risks.some(r => /without automatic language detection/i.test(r)));
+
+  // Mismatch suppresses unreliable semantic caption cues while keeping speech-boundary protection active
+  const mismatchIntel = {
+    ...unverifiedIntel,
+    model: { engine: 'ffmpeg-whisper.cpp', file: 'ggml-base.en.bin', language: 'hi' },
+    transcription: { ...unverifiedIntel.transcription, languageCompatibility: mismatch }
+  };
+  const docMismatch = await runRecommendationEngine({ project, intelligence: mismatchIntel, persist: false });
+  const pauseMis = docMismatch.recommendations.find(r => r.evidence[0]?.refId === 'p-1');
+  assert.equal(pauseMis.deliberatePause.likelyDeliberate, false);
+  assert.deepEqual(pauseMis.contextDependencies, []);
+  assert.equal(docMismatch.upstreamStatus.languageCompatibility.status, 'mismatch');
 });

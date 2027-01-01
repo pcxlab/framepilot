@@ -8,7 +8,8 @@ import type {
   IntelligenceJobStatus,
   Project,
   ProposedEdlDocument,
-  RecommendationStatusResponse
+  RecommendationStatusResponse,
+  RecommendationUpstreamStatus
 } from '../types';
 import {
   buildAppliedHistoryRows,
@@ -71,6 +72,8 @@ export function IntelligenceView({
   const [recStatus, setRecStatus] = useState<RecommendationStatusResponse | null>(null);
   const [recommendations, setRecommendations] = useState<EngineRecommendation[]>([]);
   const [noRecReasons, setNoRecReasons] = useState<string[]>([]);
+  const [recUpstreamStatus, setRecUpstreamStatus] = useState<RecommendationUpstreamStatus | null>(null);
+  const [recBusyId, setRecBusyId] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ProposedEdlDocument[]>([]);
 
   const activeProjectIdRef = useRef<string>(project.id);
@@ -136,9 +139,11 @@ export function IntelligenceView({
         if (!isCurrent()) return;
         setRecommendations(recsRes.recommendations ?? []);
         setNoRecReasons(recsRes.noRecommendationReasons ?? []);
+        setRecUpstreamStatus(recsRes.upstreamStatus ?? null);
       } else {
         setRecommendations([]);
         setNoRecReasons([]);
+        setRecUpstreamStatus(null);
       }
     } catch (err) {
       if (!isCurrent()) return;
@@ -161,6 +166,8 @@ export function IntelligenceView({
     setIntelligence(null);
     setError(null);
     setNotice(null);
+    setRecUpstreamStatus(null);
+    setRecBusyId(null);
     setSelectedRecIds(new Set());
     void refreshAll();
   }, [project.id, refreshAll]);
@@ -350,6 +357,7 @@ export function IntelligenceView({
       const res = await api.runRecommendationEngine();
       setRecommendations(res.recommendations ?? []);
       setNoRecReasons(res.noRecommendationReasons ?? []);
+      setRecUpstreamStatus(res.upstreamStatus ?? null);
       setNotice(
         `Generated ${res.stats.generatedThisRun} recommendation(s): ${res.stats.addedThisRun} added, ${res.stats.duplicatesSkipped} duplicate(s) skipped.`
       );
@@ -361,6 +369,33 @@ export function IntelligenceView({
     }
   }
 
+  async function handleUpdateRecStatus(rec: EngineRecommendation, status: 'pending' | 'reviewed' | 'dismissed') {
+    const reqProjectId = project.id;
+    setRecBusyId(rec.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.updateRecommendationStatus(rec.id, { status });
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      setRecommendations(prev => prev.map(r => (r.id === res.recommendation.id ? res.recommendation : r)));
+      if (status === 'dismissed') {
+        setSelectedRecIds(prev => {
+          const next = new Set(prev);
+          next.delete(rec.id);
+          return next;
+        });
+      }
+      setNotice(`Recommendation ${rec.id} marked ${status}. Timeline remains unchanged.`);
+    } catch (err) {
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      setError((err as Error).message);
+    } finally {
+      if (activeProjectIdRef.current === reqProjectId) {
+        setRecBusyId(null);
+      }
+    }
+  }
+
   async function handleCreateProposal() {
     if (selectedRecIds.size === 0) return;
     setBusyAction(true);
@@ -368,9 +403,16 @@ export function IntelligenceView({
     setNotice(null);
     try {
       const res = await api.proposeFromRecommendations(Array.from(selectedRecIds));
-      setProposals(prev => [res.proposal, ...prev]);
+      setProposals(prev => {
+        const exists = prev.some(p => p.proposalId === res.proposal.proposalId);
+        return exists ? prev.map(p => (p.proposalId === res.proposal.proposalId ? res.proposal : p)) : [res.proposal, ...prev];
+      });
       setSelectedRecIds(new Set());
-      setNotice(`Created pending proposal ${res.proposal.proposalId.slice(0, 8)} (${res.proposal.diff.summary}). Explicit approval required before applying.`);
+      setNotice(
+        res.deduplicated
+          ? `Existing proposal ${res.proposal.proposalId.slice(0, 8)} already matches this EDL and selection (status: ${res.proposal.status}). Prior review state preserved.`
+          : `Created pending proposal ${res.proposal.proposalId.slice(0, 8)} (${res.proposal.diff.summary}). Explicit approval required before applying.`
+      );
       setTab('proposals');
     } catch (err) {
       setError((err as Error).message);
@@ -1239,7 +1281,7 @@ export function IntelligenceView({
           <div className="panel-head-inline">
             <div className="panel-head-title">
               <h2>Editing Recommendations</h2>
-              <span className="mono-meta">{filteredRecs.length} shown · No auto-apply</span>
+              <span className="mono-meta">{filteredRecs.length} shown · Advisory only — does not alter the timeline</span>
             </div>
             <div className="intel-actions-row">
               <button
@@ -1280,6 +1322,7 @@ export function IntelligenceView({
             <select value={statusFilter} onChange={e => setStatusFilter(e.target.value)} aria-label="Filter by status">
               <option value="all">All statuses</option>
               <option value="pending">pending</option>
+              <option value="reviewed">reviewed</option>
               <option value="dismissed">dismissed</option>
             </select>
             <select value={kindFilter} onChange={e => setKindFilter(e.target.value)} aria-label="Filter by finding classification">
@@ -1290,11 +1333,26 @@ export function IntelligenceView({
             </select>
           </div>
 
+          {recUpstreamStatus && (recUpstreamStatus.stale || recUpstreamStatus.partial || recUpstreamStatus.warnings.length > 0) && (
+            <div className="sync-stale-banner" role="status">
+              <AlertIcon size={14} />
+              <span>
+                Upstream analysis warning ({recUpstreamStatus.stale ? 'stale' : ''}{recUpstreamStatus.stale && recUpstreamStatus.partial ? ', ' : ''}{recUpstreamStatus.partial ? 'partial/incomplete' : ''}):{' '}
+                {recUpstreamStatus.warnings.length > 0 ? recUpstreamStatus.warnings.join(' · ') : 'Review upstream audio/visual status before acting on recommendations.'}
+              </span>
+            </div>
+          )}
+
           {!recStatus?.enabled ? (
             <div className="empty-state">
               <AlertIcon size={24} className="empty-icon-svg" />
               <h3>Recommendations feature flag disabled</h3>
-              <p>Start the local server with <code>FRAMEPILOT_RECOMMENDATIONS=1</code> to generate and review recommendations.</p>
+              <p>
+                Start the local server with <code>FRAMEPILOT_RECOMMENDATIONS=1</code> to generate and review recommendations.
+                {(recStatus?.savedCount ?? 0) > 0
+                  ? ` Previously saved recommendations remain preserved on disk (${recStatus!.savedCount} saved).`
+                  : ''}
+              </p>
             </div>
           ) : filteredRecs.length === 0 ? (
             <div className="empty-state">
@@ -1389,13 +1447,45 @@ export function IntelligenceView({
                         {rec.timeMapping ? ` · map: ${rec.timeMapping.status}` : ''}
                         {' '}· autoApply: false
                       </span>
-                      <button
-                        type="button"
-                        className="link-btn btn-xs"
-                        onClick={() => setExpandedEvidenceId(expanded ? null : rec.id)}
-                      >
-                        {expanded ? 'Hide details' : `Inspect evidence & conflicts (${rec.evidence.length}${rec.conflictsWith?.length ? `, ${rec.conflictsWith.length} conflict` : ''})`}
-                      </button>
+                      <div className="intel-actions-row">
+                        {rec.status !== 'reviewed' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={recBusyId === rec.id || busyAction}
+                            onClick={() => void handleUpdateRecStatus(rec, 'reviewed')}
+                          >
+                            {recBusyId === rec.id ? 'Saving…' : 'Mark reviewed'}
+                          </button>
+                        )}
+                        {rec.status !== 'dismissed' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={recBusyId === rec.id || busyAction}
+                            onClick={() => void handleUpdateRecStatus(rec, 'dismissed')}
+                          >
+                            {recBusyId === rec.id ? 'Saving…' : 'Dismiss'}
+                          </button>
+                        )}
+                        {rec.status !== 'pending' && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={recBusyId === rec.id || busyAction}
+                            onClick={() => void handleUpdateRecStatus(rec, 'pending')}
+                          >
+                            {recBusyId === rec.id ? 'Saving…' : 'Reopen'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="link-btn btn-xs"
+                          onClick={() => setExpandedEvidenceId(expanded ? null : rec.id)}
+                        >
+                          {expanded ? 'Hide details' : `Inspect evidence & conflicts (${rec.evidence.length}${rec.conflictsWith?.length ? `, ${rec.conflictsWith.length} conflict` : ''})`}
+                        </button>
+                      </div>
                     </div>
                     {expanded && (
                       <div className="intel-evidence-box">
@@ -1470,11 +1560,36 @@ export function IntelligenceView({
                     {safety.reason && (
                       <p className="mono-meta">{safety.reason}</p>
                     )}
+                    {prop.evidenceSnapshot?.warnings && prop.evidenceSnapshot.warnings.length > 0 && (
+                      <div className="sync-stale-banner" role="status">
+                        <AlertIcon size={14} />
+                        <span>Evidence note: {prop.evidenceSnapshot.warnings.join(' · ')}</span>
+                      </div>
+                    )}
 
                     <div className="intel-evidence-box">
                       {prop.operations.map(op => (
                         <div key={op.id} className="mono-meta">
                           <strong>{op.actionType}</strong> (rec: <code>{op.recommendationId}</code>): {op.description}
+                          {op.visualActivityAssessment && (
+                            <>
+                              {' '}·{' '}
+                              <span className={`mini-pill ${op.visualActivityAssessment.trimEligible ? 'pill-selected' : 'pill-warn'}`}>
+                                {op.visualActivityAssessment.classification.replace(/_/g, ' ')}
+                              </span>{' '}
+                              <span>({op.visualActivityAssessment.reason})</span>
+                            </>
+                          )}
+                          {op.sourceRange && op.sourceRange.sourceStartSeconds != null && (
+                            <div>
+                              Source range: {fmtTimecode(op.sourceRange.sourceStartSeconds)}→{fmtTimecode(op.sourceRange.sourceEndSeconds)}
+                              {op.confidence ? ` · conf: ${op.confidence.score !== null ? `${Math.round(op.confidence.score * 100)}%` : op.confidence.level} (${op.confidence.basis})` : ''}
+                            </div>
+                          )}
+                          {op.expectedEffect && <div>Expected effect: {op.expectedEffect}</div>}
+                          {op.risks && op.risks.length > 0 && (
+                            <div className="intel-risk-line">Risks: {op.risks.join(' · ')}</div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -1516,9 +1631,10 @@ export function IntelligenceView({
                           type="button"
                           className="btn btn-primary btn-xs"
                           disabled={busyAction || !safety.canApply}
+                          title={`Creates pending EDL v${(edl?.version ?? prop.baseEdl.version) + 1} without modifying v${prop.baseEdl.version}.`}
                           onClick={() => void handleApplyProposal(prop)}
                         >
-                          Apply Approved Proposal
+                          Apply Approved Proposal (New v{(edl?.version ?? prop.baseEdl.version) + 1})
                         </button>
                       </div>
                     )}

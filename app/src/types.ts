@@ -1205,6 +1205,7 @@ export type IntelligenceDocument = {
     error: string | null;
     wordTimestampsSupported: boolean;
     timestampPrecision: string | null;
+    languageCompatibility?: WhisperLanguageCompatibility | null;
     segments: TranscriptSegment[];
   } | null;
   silence?: {
@@ -1325,9 +1326,34 @@ export type EngineRecommendation = {
     detail: string;
   }>;
   sourceReferences: Array<{ mediaId: string | null; streamId: string | null; streamIndex: number | null; label: string | null }>;
-  status: string;
+  status: 'pending' | 'reviewed' | 'dismissed' | string;
+  updatedAt?: string;
+  reviewedAt?: string | null;
+  reviewNote?: string | null;
   autoApply: boolean;
   createdAt: string;
+};
+
+export type WhisperLanguageCompatibility = {
+  status: 'mismatch' | 'english_only_unverified' | 'multilingual_configured' | 'unknown';
+  englishOnlyModel: boolean | null;
+  configuredLanguage: string | null;
+  modelFile: string | null;
+  autoLanguageDetectionSupported: boolean;
+  reliableForSemanticEvidence: boolean;
+  warning: string | null;
+};
+
+export type RecommendationUpstreamStatus = {
+  source: 'understanding' | 'intelligence_sidecar';
+  stale: boolean;
+  partial: boolean;
+  audioStatus: string | null;
+  silenceStatus: string | null;
+  transcriptionStatus: string | null;
+  visualStatus: string | null;
+  languageCompatibility?: WhisperLanguageCompatibility | null;
+  warnings: string[];
 };
 
 export type RecommendationStatusResponse = {
@@ -1336,6 +1362,7 @@ export type RecommendationStatusResponse = {
   schemaVersion: string;
   engineSchemaVersion?: string;
   defaultRecommender: string;
+  savedCount?: number;
   guarantees: { noAutoApply: boolean; readOnly: boolean; requiresUserApproval: boolean };
 };
 
@@ -1351,8 +1378,19 @@ export type RecommendationListResponse = {
     conflictCount?: number;
   };
   noRecommendationReasons?: string[];
+  upstreamStatus?: RecommendationUpstreamStatus | null;
   updatedAt: string | null;
   provider: { id: string; kind: string; label: string } | null;
+};
+
+export type VisualActivityAssessment = {
+  classification: 'meaningful_visual_demo' | 'natural_pause' | 'dead_air_candidate' | 'uncertain';
+  trimEligible: boolean;
+  requiresManualReview: boolean;
+  sceneChangeCount: number;
+  freezeCovered: boolean;
+  blackCovered: boolean;
+  reason: string;
 };
 
 export type ProposedEdlOperation = {
@@ -1362,15 +1400,50 @@ export type ProposedEdlOperation = {
   description: string;
   rationale: string;
   target: { section: string; id: string | null; timelineStartSeconds: number; timelineEndSeconds: number };
+  sourceRange?: {
+    sourceId: string | null;
+    streamId: string | null;
+    sourceStartSeconds: number | null;
+    sourceEndSeconds: number | null;
+  };
+  evidence?: Array<{ kind?: string; refId: string; detail?: string; sourceStartSeconds?: number | null; sourceEndSeconds?: number | null }>;
+  confidence?: { level: string; score: number | null; basis: string };
+  findingKind?: string;
+  safeTrimWindow?: {
+    safe: boolean;
+    trimStartSeconds: number | null;
+    trimEndSeconds: number | null;
+    removableSeconds: number;
+    speechOverlap: boolean;
+    leadingPadSeconds: number;
+    trailingPadSeconds: number;
+    reason: string;
+  };
+  visualActivityAssessment?: VisualActivityAssessment;
+  risks?: string[];
+  expectedEffect?: string;
+  reviewGuidance?: string;
+  requiresManualReview?: boolean;
   appliedToBase: boolean;
 };
 
 export type ProposedEdlDocument = {
   schemaVersion: string;
   proposalId: string;
+  proposalKey?: string;
   projectId: string;
   createdAt: string;
   baseEdl: { version: number; edlHash: string; approvalStatus: string };
+  evidenceSnapshot?: RecommendationUpstreamStatus | {
+    source?: string;
+    analyzedAt?: string | null;
+    audioStatus?: string | null;
+    visualStatus?: string | null;
+    stale?: boolean;
+    partial?: boolean;
+    languageCompatibility?: WhisperLanguageCompatibility | null;
+    warnings?: string[];
+  };
   status: 'pending_approval' | 'approved' | 'rejected' | 'applied';
   guarantees: { noAutoApply: boolean; readOnlyOnBaseEdl: boolean; requiresExplicitApproval: boolean; baseEdlModified: boolean };
   approvedRecommendationIds: string[];

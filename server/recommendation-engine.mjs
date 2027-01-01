@@ -5,7 +5,11 @@ import { atomicWriteJson } from './process-utils.mjs';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
 import { buildProposedEdl } from './proposed-edl.mjs';
 import { classifySyncVerification } from './sync.mjs';
-import { isSilenceDetectionEnabled, isWhisperTranscriptionEnabled } from './audio-intel.mjs';
+import {
+  assessWhisperLanguageCompatibility,
+  isSilenceDetectionEnabled,
+  isWhisperTranscriptionEnabled
+} from './audio-intel.mjs';
 import { isVisualAnalysisEnabled } from './visual-intel.mjs';
 import {
   EDITING_QUALITY_DIMENSIONS,
@@ -28,6 +32,7 @@ export const ENGINE_CATEGORIES = ['pacing', 'audio', 'visual', 'presentation', '
 export const ENGINE_SEVERITIES = ['info', 'low', 'medium', 'high'];
 export const ENGINE_FINDING_KINDS = ['verified', 'inferred', 'requires_review'];
 export const ENGINE_CONFIDENCE_LEVELS = ['low', 'medium', 'high', 'uncalibrated'];
+export const ENGINE_REVIEW_STATUSES = ['pending', 'reviewed', 'dismissed'];
 
 export class RecommendationEngineError extends Error {
   constructor(message, statusCode = 400, code = 'RECOMMENDATION_ENGINE_ERROR') {
@@ -82,6 +87,19 @@ export function createDeterministicRecommendationProvider(options = {}) {
       const captions = understanding.captions ?? [];
       const shots = understanding.shotBoundaries ?? [];
       const noisyBurstIds = detectNoisySceneBursts(shots);
+      const languageCompatibility =
+        intelligence?.transcription?.languageCompatibility ??
+        (intelligence?.model?.file
+          ? assessWhisperLanguageCompatibility({
+              modelFile: intelligence.model.file,
+              language: intelligence.model.language ?? 'en'
+            })
+          : null);
+      const semanticCaptions =
+        languageCompatibility?.status === 'mismatch' ? [] : captions;
+      const transcriptLanguageUncertain =
+        languageCompatibility?.status === 'english_only_unverified' ||
+        languageCompatibility?.status === 'mismatch';
 
       const makeRec = ({
         category,
@@ -212,20 +230,27 @@ export function createDeterministicRecommendationProvider(options = {}) {
           endTime: tlEnd,
           speechIntervals: speechEvents,
           captions,
+          project,
           leadingPadSeconds: leadPadSeconds,
           trailingPadSeconds: trailPadSeconds
         });
         const contextDependencies = detectContextDependencies({
           startTime: tlStart,
           endTime: tlEnd,
-          captions
+          captions: semanticCaptions,
+          project
         });
         const deliberatePause = assessDeliberatePause({
           startTime: tlStart,
           endTime: tlEnd,
-          captions,
-          shotBoundaries: shots
+          captions: semanticCaptions,
+          shotBoundaries: shots,
+          project
         });
+        const extraLangRisks =
+          transcriptLanguageUncertain && (deliberatePause.likelyDeliberate || contextDependencies.length > 0)
+            ? ['Transcript cue comes from an English-only Whisper model without automatic language detection; verify spoken language manually.']
+            : [];
 
         const baseTitle = isLong ? `Tighten ${roundSec(mappedDur)}s silence` : `Review ${roundSec(mappedDur)}s pause`;
         const title = deliberatePause.likelyDeliberate ? `${baseTitle} (possible deliberate pause)` : baseTitle;
@@ -266,6 +291,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
           safeTrimWindow,
           contextDependencies,
           deliberatePause,
+          risks: extraLangRisks,
           expectedEffect: safeTrimWindow.safe
             ? `Would tighten up to ${safeTrimWindow.removableSeconds}s while keeping speech-boundary padding.`
             : 'Review only — no safe automatic cut range without risking speech clipping or continuity.'
@@ -373,13 +399,15 @@ export function createDeterministicRecommendationProvider(options = {}) {
           endTime: tlEnd,
           speechIntervals: speechEvents,
           captions,
+          project,
           leadingPadSeconds: leadPadSeconds,
           trailingPadSeconds: trailPadSeconds
         });
         const contextDependencies = detectContextDependencies({
           startTime: tlStart,
           endTime: tlEnd,
-          captions
+          captions: semanticCaptions,
+          project
         });
         makeRec({
           category: 'visual',
@@ -534,7 +562,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
         const contextDependencies = detectContextDependencies({
           startTime: curMap.timelineStartSeconds ?? rf.timelineStartSeconds,
           endTime: curMap.timelineEndSeconds ?? rf.timelineEndSeconds,
-          captions
+          captions: semanticCaptions,
+          project
         });
         const isRecap = rf.kind === 'deliberate_recap';
         makeRec({
@@ -738,6 +767,7 @@ export function validateEngineRecommendation(rec) {
   if (!ENGINE_CATEGORIES.includes(rec.category)) errors.push(`Invalid category "${rec.category}".`);
   if (!ENGINE_SEVERITIES.includes(rec.severity)) errors.push(`Invalid severity "${rec.severity}".`);
   if (!ENGINE_FINDING_KINDS.includes(rec.findingKind)) errors.push(`Invalid findingKind "${rec.findingKind}".`);
+  if (!ENGINE_REVIEW_STATUSES.includes(rec.status)) errors.push(`Invalid status "${rec.status}".`);
   if (!rec.confidence || !ENGINE_CONFIDENCE_LEVELS.includes(rec.confidence.level)) {
     errors.push('confidence.level is required and must be valid.');
   } else if (rec.confidence.score !== null) {
@@ -790,9 +820,143 @@ export async function loadProjectRecommendations(workspaceDir, projectId) {
 }
 
 export async function saveProjectRecommendations(workspaceDir, projectId, doc) {
+  const dir = path.join(workspaceDir, projectId);
+  await fs.mkdir(dir, { recursive: true });
   const fp = recommendationsFilePath(workspaceDir, projectId);
   await atomicWriteJson(fp, doc);
   return doc;
+}
+
+/**
+ * Updates review status (`pending` | `reviewed` | `dismissed`) and optional note for one
+ * project-scoped recommendation without touching EDL, sync, approvals, or deliverables.
+ */
+export async function updateRecommendationStatus(
+  workspaceDir,
+  projectId,
+  recId,
+  { status, note = undefined } = {}
+) {
+  if (!projectId) {
+    throw new RecommendationEngineError('Project ID is required.', 400, 'NO_PROJECT');
+  }
+  if (!recId || typeof recId !== 'string') {
+    throw new RecommendationEngineError('Recommendation ID is required.', 400, 'INVALID_RECOMMENDATION_ID');
+  }
+  if (!ENGINE_REVIEW_STATUSES.includes(status)) {
+    throw new RecommendationEngineError(
+      `Invalid recommendation status "${status}". Must be one of: ${ENGINE_REVIEW_STATUSES.join(', ')}.`,
+      400,
+      'INVALID_RECOMMENDATION_STATUS'
+    );
+  }
+  const existing = await loadProjectRecommendations(workspaceDir, projectId);
+  if (!existing || !Array.isArray(existing.recommendations)) {
+    throw new RecommendationEngineError('Recommendation not found.', 404, 'RECOMMENDATION_NOT_FOUND');
+  }
+  const idx = existing.recommendations.findIndex(r => r.id === recId && r.projectId === projectId);
+  if (idx === -1) {
+    throw new RecommendationEngineError('Recommendation not found.', 404, 'RECOMMENDATION_NOT_FOUND');
+  }
+
+  const now = new Date().toISOString();
+  const prev = existing.recommendations[idx];
+  const normalizedNote =
+    note === undefined
+      ? (prev.reviewNote ?? null)
+      : typeof note === 'string' && note.trim()
+        ? note.trim().slice(0, 500)
+        : null;
+
+  const updatedRec = {
+    ...prev,
+    status,
+    updatedAt: now,
+    reviewedAt: status === 'pending' ? null : now,
+    reviewNote: normalizedNote
+  };
+
+  const nextRecs = existing.recommendations.map((r, i) => (i === idx ? updatedRec : r));
+  const nextDoc = {
+    ...existing,
+    updatedAt: now,
+    recommendations: nextRecs
+  };
+  await saveProjectRecommendations(workspaceDir, projectId, nextDoc);
+  return { recommendation: updatedRec, document: nextDoc };
+}
+
+/**
+ * Summarizes upstream analysis completeness, staleness, and component failures truthfully
+ * so recommendations generated from partial/stale inputs clearly surface those limits.
+ */
+export function summarizeUpstreamAnalysisStatus(intelligence, providedUnderstanding = false) {
+  if (providedUnderstanding) {
+    return {
+      source: 'understanding',
+      stale: false,
+      partial: false,
+      audioStatus: null,
+      silenceStatus: null,
+      transcriptionStatus: null,
+      visualStatus: null,
+      warnings: []
+    };
+  }
+  const warnings = [];
+  const audioStatus = intelligence?.status ?? null;
+  const silenceStatus = intelligence?.silence?.status ?? null;
+  const transcriptionStatus = intelligence?.transcription?.status ?? null;
+  const visualStatus = intelligence?.visualAnalysis?.status ?? null;
+  const audioStale = Boolean(intelligence?.stale);
+  const visualStale = Boolean(intelligence?.visualAnalysis?.stale);
+  const stale = audioStale || visualStale;
+
+  if (audioStale) {
+    warnings.push(`Audio intelligence is stale: ${intelligence.staleReason || 'source metadata changed.'}`);
+  }
+  if (visualStale) {
+    warnings.push(`Visual analysis is stale: ${intelligence.visualAnalysis.staleReason || 'video source metadata changed.'}`);
+  }
+  if (silenceStatus === 'failed') {
+    warnings.push(`Silence detection failed${intelligence.silence?.error ? `: ${intelligence.silence.error}` : '.'}`);
+  }
+  if (transcriptionStatus === 'failed') {
+    warnings.push(`Whisper transcription failed${intelligence.transcription?.error ? `: ${intelligence.transcription.error}` : '.'}`);
+  }
+  if (visualStatus === 'failed' || visualStatus === 'partial') {
+    warnings.push(`Visual analysis status is ${visualStatus}${intelligence.visualAnalysis?.error ? `: ${intelligence.visualAnalysis.error}` : '.'}`);
+  }
+  const languageCompatibility =
+    intelligence?.transcription?.languageCompatibility ??
+    (intelligence?.model?.file
+      ? assessWhisperLanguageCompatibility({
+          modelFile: intelligence.model.file,
+          language: intelligence.model.language ?? 'en'
+        })
+      : null);
+  if (languageCompatibility?.warning) {
+    warnings.push(languageCompatibility.warning);
+  }
+
+  const partial =
+    audioStatus === 'partial' ||
+    visualStatus === 'partial' ||
+    silenceStatus === 'failed' ||
+    transcriptionStatus === 'failed' ||
+    visualStatus === 'failed';
+
+  return {
+    source: 'intelligence_sidecar',
+    stale,
+    partial,
+    audioStatus,
+    silenceStatus,
+    transcriptionStatus,
+    visualStatus,
+    languageCompatibility,
+    warnings
+  };
 }
 
 /**
@@ -923,12 +1087,14 @@ export async function runRecommendationEngine({
 
   const conflictCount = mergedRecommendations.filter(r => (r.conflictsWith?.length ?? 0) > 0).length;
   const requiresReviewCount = mergedRecommendations.filter(r => r.findingKind === 'requires_review').length;
+  const upstreamStatus = summarizeUpstreamAnalysisStatus(intelligence, Boolean(understanding));
 
   const doc = {
     schemaVersion: RECOMMENDATION_ENGINE_SCHEMA_VERSION,
     projectId: project.id,
     updatedAt: new Date().toISOString(),
     provider: { id: active.id, kind: active.kind, label: active.label },
+    upstreamStatus,
     qualityModel: {
       version: EDITING_QUALITY_MODEL_VERSION,
       rankingNote: 'priorityIndex (0-100) orders human review only; it is not an AI probability or subjective quality score.',
@@ -966,7 +1132,9 @@ export function convertRecommendationsToProposedEdl({
   project,
   baseEdl,
   recommendations = [],
-  approvedRecommendationIds = []
+  approvedRecommendationIds = [],
+  intelligence = null,
+  upstreamStatus = null
 }) {
   if (!Array.isArray(recommendations)) {
     throw new RecommendationEngineError('recommendations must be an array.', 400, 'INVALID_RECOMMENDATIONS');
@@ -976,6 +1144,16 @@ export function convertRecommendationsToProposedEdl({
     actionType: r.actionType ?? mapTypeToAction(r.type),
     title: r.title,
     rationale: `${r.rationale}${r.evidence?.length ? ` [Evidence: ${r.evidence.map(e => e.refId).join(', ')}]` : ''}`,
+    evidence: r.evidence ?? [],
+    confidence: r.confidence ?? null,
+    findingKind: r.findingKind ?? null,
+    safeTrimWindow: r.safeTrimWindow ?? null,
+    deliberatePause: r.deliberatePause ?? null,
+    contextDependencies: r.contextDependencies ?? [],
+    timeMapping: r.timeMapping ?? null,
+    risks: r.risks ?? [],
+    expectedEffect: r.expectedEffect ?? null,
+    reviewGuidance: r.reviewGuidance ?? null,
     where: {
       timelineStartSeconds: r.startTime ?? 0,
       timelineEndSeconds: r.endTime ?? (r.startTime != null ? roundSec(r.startTime + 3) : 3)
@@ -986,7 +1164,9 @@ export function convertRecommendationsToProposedEdl({
     project,
     baseEdl,
     recommendations: adapted,
-    approvedRecommendationIds
+    approvedRecommendationIds,
+    intelligence,
+    upstreamStatus
   });
 }
 

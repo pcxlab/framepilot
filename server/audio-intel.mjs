@@ -26,6 +26,62 @@ export const SILENCE_DETECTION_FEATURE_ID = 'silence-detection';
 export const WHISPER_TRANSCRIPTION_FEATURE_ID = 'whisper-transcription';
 
 /**
+ * Evaluates whether a configured local Whisper model file and language setting
+ * are compatible. Automatic spoken-language detection is not currently supported.
+ */
+export function assessWhisperLanguageCompatibility({ modelFile = null, language = 'en' } = {}) {
+  const baseName = typeof modelFile === 'string' && modelFile.trim() ? path.basename(modelFile.trim()) : null;
+  const normalizedLang = typeof language === 'string' && language.trim() ? language.trim().toLowerCase() : 'en';
+  if (!baseName) {
+    return {
+      status: 'unknown',
+      englishOnlyModel: null,
+      configuredLanguage: normalizedLang,
+      modelFile: null,
+      autoLanguageDetectionSupported: false,
+      reliableForSemanticEvidence: false,
+      warning: 'Whisper model/language compatibility metadata is unavailable.'
+    };
+  }
+  const englishOnlyModel = /\.en(?:\.[^.]+)*$/i.test(baseName);
+  const isEnglishRequested = normalizedLang === 'en' || normalizedLang === 'english';
+
+  if (englishOnlyModel && !isEnglishRequested) {
+    return {
+      status: 'mismatch',
+      englishOnlyModel: true,
+      configuredLanguage: normalizedLang,
+      modelFile: baseName,
+      autoLanguageDetectionSupported: false,
+      reliableForSemanticEvidence: false,
+      warning: `Model "${baseName}" is English-only and cannot reliably transcribe language "${normalizedLang}". Use a multilingual local Whisper model (e.g., ggml-base.bin) or switch language to "en" for English recordings.`
+    };
+  }
+
+  if (englishOnlyModel) {
+    return {
+      status: 'english_only_unverified',
+      englishOnlyModel: true,
+      configuredLanguage: normalizedLang,
+      modelFile: baseName,
+      autoLanguageDetectionSupported: false,
+      reliableForSemanticEvidence: false,
+      warning: `English-only model (${baseName}) is configured with language="${normalizedLang}". Automatic language detection is unavailable; non-English or mixed-language (e.g., Hinglish) speech may produce unreliable English hallucinations.`
+    };
+  }
+
+  return {
+    status: 'multilingual_configured',
+    englishOnlyModel: false,
+    configuredLanguage: normalizedLang,
+    modelFile: baseName,
+    autoLanguageDetectionSupported: false,
+    reliableForSemanticEvidence: true,
+    warning: null
+  };
+}
+
+/**
  * Backward-compatible project-level enablement check for optional editorial silence detection.
  * Missing `project.features` or missing key defaults to `true` (preserves legacy behavior).
  * Does NOT affect the core post-render FFmpeg silence-integrity scan in `execution-orchestrator.mjs`.
@@ -623,6 +679,10 @@ export async function runAudioIntelligence({
     }
 
     // Phase 2: Built-in FFmpeg whisper.cpp transcription (independent — does not erase silence results on failure)
+    const languageCompatibility = assessWhisperLanguageCompatibility({
+      modelFile: path.basename(resolvedModelPath),
+      language
+    });
     if (!shouldSkipTranscription) {
       onProgress?.({
         phase: 'transcribing',
@@ -634,6 +694,9 @@ export async function runAudioIntelligence({
       });
       try {
         await assertValidModelFile(resolvedModelPath);
+        if (languageCompatibility.status === 'mismatch') {
+          throw new AudioIntelError(languageCompatibility.warning, 400, 'MODEL_LANGUAGE_MISMATCH');
+        }
 
         const filterParts = [
           `model='${escapeFilterPath(resolvedModelPath)}'`,
@@ -685,11 +748,13 @@ export async function runAudioIntelligence({
           transcriptionResult.status = 'ok';
           transcriptionResult.segments = parsed.segments;
           transcriptionResult.wordTimestampsSupported = parsed.wordTimestampsSupported;
+          transcriptionResult.languageCompatibility = languageCompatibility;
         }
       } catch (err) {
         if (aborted || err?.code === 'ABORTED') throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
         transcriptionResult.status = 'failed';
         transcriptionResult.error = err.message;
+        transcriptionResult.languageCompatibility = languageCompatibility;
       }
     }
 

@@ -1,12 +1,179 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { computeEdlHash, validateEdl } from './edl.mjs';
 import { validateGraphics } from './graphics.mjs';
-import { SUPPORTED_PROPOSED_ACTIONS } from './editing-quality.mjs';
+import { SUPPORTED_PROPOSED_ACTIONS, resolveEventTimeMapping } from './editing-quality.mjs';
 import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
+
+/**
+ * Deterministic deduplication key for a proposal against a specific base EDL snapshot
+ * and sorted set of approved recommendation IDs.
+ */
+export function computeProposalKey({ projectId, baseEdlVersion, baseEdlHash, approvedRecommendationIds = [] }) {
+  const payload = JSON.stringify({
+    projectId: projectId ?? 'unknown',
+    baseEdlVersion: baseEdlVersion ?? 0,
+    baseEdlHash: baseEdlHash ?? '',
+    approvedRecommendationIds: [...new Set(approvedRecommendationIds)].sort()
+  });
+  return createHash('sha256').update(payload).digest('hex').slice(0, 16);
+}
+
+/**
+ * Evaluates visual/screen activity independently from audio silence using existing
+ * `visualAnalysis` events (projected onto the EDL timeline when available).
+ * Never invents a new detector and keeps uncertain/missing evidence conservative.
+ */
+export function assessVisualActivityDuringSilence({
+  startTime,
+  endTime,
+  rec = null,
+  intelligence = null,
+  project = null
+}) {
+  if (rec?.deliberatePause?.likelyDeliberate || (rec?.contextDependencies?.length ?? 0) > 0) {
+    return {
+      classification: 'natural_pause',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      freezeCovered: false,
+      blackCovered: false,
+      reason: rec.deliberatePause?.likelyDeliberate
+        ? `Protected natural/deliberate pause: ${rec.deliberatePause.reasons.join(' ')}`
+        : 'Protected pause adjacent to context-dependent narration.'
+    };
+  }
+
+  if (rec?.safeTrimWindow && rec.safeTrimWindow.safe === false) {
+    return {
+      classification: 'natural_pause',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      freezeCovered: false,
+      blackCovered: false,
+      reason: rec.safeTrimWindow.reason || 'Speech boundary or padding protection prevents safe automatic trim.'
+    };
+  }
+
+  if (rec?.timeMapping?.status === 'outside_edl_trim' || rec?.timeMapping?.status === 'source_only_unmapped') {
+    return {
+      classification: 'uncertain',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      freezeCovered: false,
+      blackCovered: false,
+      reason: rec.timeMapping.note || 'Interval is unmapped or outside the active EDL trim range.'
+    };
+  }
+
+  const va = intelligence?.visualAnalysis ?? null;
+  if (!va || !Array.isArray(va.events)) {
+    return {
+      classification: 'uncertain',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      freezeCovered: false,
+      blackCovered: false,
+      reason: 'Visual analysis evidence is unavailable; cannot confirm whether meaningful screen activity occurs during silence.'
+    };
+  }
+  if (va.stale || va.status === 'failed' || va.status === 'partial') {
+    return {
+      classification: 'uncertain',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      freezeCovered: false,
+      blackCovered: false,
+      reason: va.stale
+        ? `Visual analysis is stale (${va.staleReason || 'video source changed'}); review manually before trimming.`
+        : `Visual analysis status is "${va.status}"; insufficient certainty for automatic trim.`
+    };
+  }
+
+  const mapTime = (ev, kind) => {
+    if (project?.edl?.segments?.length) {
+      const m = resolveEventTimeMapping(ev, { project, kind });
+      if (m.status === 'outside_edl_trim' || m.timelineStartSeconds == null) return null;
+      return {
+        start: m.timelineStartSeconds,
+        end: kind === 'point' ? m.timelineStartSeconds : (m.timelineEndSeconds ?? m.timelineStartSeconds)
+      };
+    }
+    const s = Number(ev.timelineStartSeconds ?? ev.sourceStartSeconds);
+    const e = kind === 'point' ? s : Number(ev.timelineEndSeconds ?? ev.sourceEndSeconds ?? s);
+    return Number.isFinite(s) && Number.isFinite(e) ? { start: s, end: e } : null;
+  };
+
+  let sceneChangeCount = 0;
+  let freezeCovered = false;
+  let blackCovered = false;
+
+  for (const ev of va.events) {
+    if (ev.type === 'scene_change') {
+      const pt = mapTime(ev, 'point');
+      if (pt && pt.start >= startTime && pt.start <= endTime && (ev.score == null || ev.score >= 15)) {
+        sceneChangeCount++;
+      }
+    } else if (ev.type === 'freeze') {
+      const span = mapTime(ev, 'interval');
+      if (span && span.start <= startTime + 0.15 && span.end >= endTime - 0.15) {
+        freezeCovered = true;
+      }
+    } else if (ev.type === 'black_frame') {
+      const span = mapTime(ev, 'interval');
+      if (span && span.start <= startTime + 0.15 && span.end >= endTime - 0.15) {
+        blackCovered = true;
+      }
+    }
+  }
+
+  if (sceneChangeCount > 0 && (freezeCovered || blackCovered)) {
+    return {
+      classification: 'uncertain',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount,
+      freezeCovered,
+      blackCovered,
+      reason: `Conflicting visual signals (${sceneChangeCount} scene change(s) inside a detected freeze/black interval); review manually.`
+    };
+  }
+
+  if (sceneChangeCount > 0) {
+    return {
+      classification: 'meaningful_visual_demo',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount,
+      freezeCovered,
+      blackCovered,
+      reason: `Detected ${sceneChangeCount} visual scene change(s) during silence; protected as possible on-screen demonstration/action.`
+    };
+  }
+
+  const eligible = rec?.safeTrimWindow ? rec.safeTrimWindow.safe === true : false;
+  return {
+    classification: eligible ? 'dead_air_candidate' : 'uncertain',
+    trimEligible: eligible,
+    requiresManualReview: true,
+    sceneChangeCount: 0,
+    freezeCovered,
+    blackCovered,
+    reason: eligible
+      ? freezeCovered || blackCovered
+        ? 'No meaningful visual activity (static/black frame) and speech boundaries are safe — eligible reviewable dead-air trim candidate (requires explicit approval).'
+        : 'No scene changes detected during silence and speech boundaries are safe — eligible reviewable dead-air trim candidate (requires explicit approval).'
+      : 'No scene changes detected, but a verified safe trim window is absent; remains review-only.'
+  };
+}
 
 export class ProposedEdlError extends Error {
   constructor(message, statusCode = 400, code = 'PROPOSED_EDL_ERROR') {
@@ -134,6 +301,13 @@ export function validateProposedEdlDocument(proposal) {
       if (!op || !op.recommendationId || !op.actionType) {
         errors.push(`operations[${i}] must define recommendationId and actionType.`);
       }
+      if (op?.target) {
+        const ts = op.target.timelineStartSeconds;
+        const te = op.target.timelineEndSeconds;
+        if (typeof ts === 'number' && typeof te === 'number' && (!Number.isFinite(ts) || !Number.isFinite(te) || ts < 0 || te < ts)) {
+          errors.push(`operations[${i}].target has invalid timeline range (${ts} -> ${te}).`);
+        }
+      }
     }
   }
   if (!proposal.proposedEdl || typeof proposal.proposedEdl !== 'object') {
@@ -161,7 +335,9 @@ export function buildProposedEdl({
   project,
   baseEdl,
   recommendations = [],
-  approvedRecommendationIds = []
+  approvedRecommendationIds = [],
+  intelligence = null,
+  upstreamStatus = null
 }) {
   if (!baseEdl || typeof baseEdl !== 'object') {
     throw new ProposedEdlError('A base EDL is required to generate a proposal.', 400, 'NO_BASE_EDL');
@@ -216,9 +392,35 @@ export function buildProposedEdl({
       );
     }
     const opId = `op-${String(i + 1).padStart(4, '0')}`;
-    const start = clampTime(rec.where?.timelineStartSeconds ?? 0, 0, Math.max(0, totalDur - 0.5));
-    const rawEnd = rec.where?.timelineEndSeconds ?? start + 3.0;
+    const rawStart = rec.where?.timelineStartSeconds ?? 0;
+    const rawEndVal = rec.where?.timelineEndSeconds;
+    if (!Number.isFinite(Number(rawStart)) || Number(rawStart) < 0) {
+      throw new ProposedEdlError(
+        `Invalid timelineStartSeconds (${rawStart}) for recommendation "${rec.id}".`,
+        400,
+        'INVALID_OPERATION_RANGE'
+      );
+    }
+    if (rawEndVal != null && (!Number.isFinite(Number(rawEndVal)) || Number(rawEndVal) < Number(rawStart))) {
+      throw new ProposedEdlError(
+        `Invalid timelineEndSeconds (${rawEndVal}) for recommendation "${rec.id}" (must be >= ${rawStart}).`,
+        400,
+        'INVALID_OPERATION_RANGE'
+      );
+    }
+    const start = clampTime(rawStart, 0, Math.max(0, totalDur - 0.5));
+    const rawEnd = rawEndVal ?? start + 3.0;
     const end = clampTime(Math.max(start + 0.5, rawEnd), start + 0.5, totalDur);
+
+    const firstEv = Array.isArray(rec.evidence) && rec.evidence.length > 0 ? rec.evidence[0] : null;
+    const sourceRange = firstEv && (firstEv.sourceStartSeconds != null || firstEv.sourceId)
+      ? {
+          sourceId: firstEv.sourceId ?? null,
+          streamId: firstEv.streamId ?? null,
+          sourceStartSeconds: firstEv.sourceStartSeconds ?? null,
+          sourceEndSeconds: firstEv.sourceEndSeconds ?? null
+        }
+      : null;
 
     if (rec.actionType === 'add_callout' || rec.actionType === 'add_lower_third' || rec.actionType === 'add_highlight') {
       const type =
@@ -265,12 +467,24 @@ export function buildProposedEdl({
         description: `Add proposed ${type} overlay "${id}" (${start}s → ${end}s).`,
         rationale: rec.rationale ?? '',
         target: { section: 'graphics', id, timelineStartSeconds: start, timelineEndSeconds: end },
+        ...(sourceRange ? { sourceRange } : {}),
+        ...(Array.isArray(rec.evidence) ? { evidence: rec.evidence } : {}),
+        ...(rec.confidence ? { confidence: rec.confidence } : {}),
+        ...(rec.findingKind ? { findingKind: rec.findingKind } : {}),
+        ...(Array.isArray(rec.risks) && rec.risks.length > 0 ? { risks: rec.risks } : {}),
+        ...(rec.expectedEffect ? { expectedEffect: rec.expectedEffect } : {}),
+        ...(rec.reviewGuidance ? { reviewGuidance: rec.reviewGuidance } : {}),
+        requiresManualReview: true,
         before: null,
         after: graphic,
         appliedToBase: false
       });
     } else {
-      // Non-destructive editorial review operations (cuts, blacks, chapters) do not silently rewrite synced segment offsets
+      // Non-destructive editorial review operations (cuts, blacks, chapters) do not silently rewrite synced segment offsets.
+      const visualActivityAssessment =
+        rec.actionType === 'trim_pause' || rec.actionType === 'trim_freeze'
+          ? assessVisualActivityDuringSilence({ startTime: start, endTime: end, rec, intelligence, project })
+          : null;
       operations.push({
         id: opId,
         recommendationId: rec.id,
@@ -278,6 +492,16 @@ export function buildProposedEdl({
         description: `Review/apply "${rec.title}" (${start}s → ${end}s) during manual timeline refinement.`,
         rationale: rec.rationale ?? '',
         target: { section: 'timeline', id: null, timelineStartSeconds: start, timelineEndSeconds: end },
+        ...(sourceRange ? { sourceRange } : {}),
+        ...(Array.isArray(rec.evidence) ? { evidence: rec.evidence } : {}),
+        ...(rec.confidence ? { confidence: rec.confidence } : {}),
+        ...(rec.findingKind ? { findingKind: rec.findingKind } : {}),
+        ...(rec.safeTrimWindow ? { safeTrimWindow: rec.safeTrimWindow } : {}),
+        ...(visualActivityAssessment ? { visualActivityAssessment } : {}),
+        ...(Array.isArray(rec.risks) && rec.risks.length > 0 ? { risks: rec.risks } : {}),
+        ...(rec.expectedEffect ? { expectedEffect: rec.expectedEffect } : {}),
+        ...(rec.reviewGuidance ? { reviewGuidance: rec.reviewGuidance } : {}),
+        requiresManualReview: true,
         before: null,
         after: { actionType: rec.actionType, title: rec.title, timelineStartSeconds: start, timelineEndSeconds: end },
         appliedToBase: false
@@ -318,16 +542,48 @@ export function buildProposedEdl({
 
   const diff = computeEdlDiff(baseEdl, proposedEdl, operations);
 
+  const projectId = project?.id ?? baseEdl.projectId ?? 'unknown';
+  const proposalKey = computeProposalKey({
+    projectId,
+    baseEdlVersion: baseEdl.version ?? 0,
+    baseEdlHash: baseHash,
+    approvedRecommendationIds: [...approvedSet]
+  });
+  const evidenceSnapshot = upstreamStatus
+    ? structuredClone(upstreamStatus)
+    : intelligence
+      ? {
+          source: 'intelligence_sidecar',
+          analyzedAt: intelligence.analyzedAt ?? null,
+          audioStatus: intelligence.status ?? null,
+          visualStatus: intelligence.visualAnalysis?.status ?? null,
+          stale: Boolean(intelligence.stale || intelligence.visualAnalysis?.stale),
+          partial:
+            intelligence.status === 'partial' ||
+            intelligence.visualAnalysis?.status === 'partial' ||
+            intelligence.silence?.status === 'failed' ||
+            intelligence.transcription?.status === 'failed',
+          languageCompatibility: intelligence.transcription?.languageCompatibility ?? null,
+          warnings: [
+            intelligence.stale ? (intelligence.staleReason || 'Audio intelligence is stale.') : null,
+            intelligence.visualAnalysis?.stale ? (intelligence.visualAnalysis.staleReason || 'Visual analysis is stale.') : null,
+            intelligence.transcription?.languageCompatibility?.warning ?? null
+          ].filter(Boolean)
+        }
+      : null;
+
   const proposal = {
     schemaVersion: PROPOSED_EDL_SCHEMA_VERSION,
     proposalId: randomUUID(),
-    projectId: project?.id ?? baseEdl.projectId ?? 'unknown',
+    proposalKey,
+    projectId,
     createdAt: new Date().toISOString(),
     baseEdl: {
       version: baseEdl.version ?? 0,
       edlHash: baseHash,
       approvalStatus: baseEdl.approval?.status ?? 'pending'
     },
+    ...(evidenceSnapshot ? { evidenceSnapshot } : {}),
     status: 'pending_approval',
     guarantees: {
       noAutoApply: true,
@@ -405,6 +661,13 @@ export function applyApprovedProposal({ project, proposal }) {
     );
   }
 
+  if (proposal.projectId && project.id && proposal.projectId !== project.id) {
+    throw new ProposedEdlError(
+      'Proposal belongs to a different project and cannot be applied here.',
+      409,
+      'PROJECT_MISMATCH'
+    );
+  }
   const currentEdl = project.edl;
   if (currentEdl.edlHash !== proposal.baseEdl?.edlHash) {
     throw new ProposedEdlError(
@@ -547,7 +810,9 @@ export async function loadProjectProposals(workspaceDir, projectId) {
 }
 
 export async function saveProjectProposals(workspaceDir, projectId, proposals) {
-  const fp = path.join(workspaceDir, projectId, 'proposals.json');
+  const dir = path.join(workspaceDir, projectId);
+  await fs.mkdir(dir, { recursive: true });
+  const fp = path.join(dir, 'proposals.json');
   await atomicWriteJson(fp, proposals);
   return proposals;
 }

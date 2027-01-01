@@ -104,7 +104,8 @@ import {
   convertRecommendationsToProposedEdl,
   listRecommendationProviders,
   loadProjectRecommendations,
-  runRecommendationEngine
+  runRecommendationEngine,
+  updateRecommendationStatus
 } from './recommendation-engine.mjs';
 import {
   ExecutionError,
@@ -958,18 +959,27 @@ const server = http.createServer(async (req, res) => {
         return send(res, 404, { error: 'No base EDL exists for this project yet.' });
       }
       const body = await readJson(req);
+      const rawIntel = await loadProjectIntelligence(workspace, project);
+      const intel = rawIntel?.visualAnalysis
+        ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
+        : rawIntel;
       // Strictly read-only toward project.edl: stores proposal separately unless persist === false
       const proposal = buildProposedEdl({
         project,
         baseEdl: project.edl,
         recommendations: body.recommendations ?? [],
-        approvedRecommendationIds: body.approvedRecommendationIds ?? []
+        approvedRecommendationIds: body.approvedRecommendationIds ?? [],
+        intelligence: intel
       });
       if (body.persist !== false) {
         const list = await loadProjectProposals(workspace, project.id);
+        const existing = list.find(p => p.proposalKey && p.proposalKey === proposal.proposalKey && p.status !== 'applied');
+        if (existing) {
+          return send(res, 200, { proposal: existing, deduplicated: true });
+        }
         await saveProjectProposals(workspace, project.id, [proposal, ...list].slice(0, 20));
       }
-      return send(res, 200, { proposal });
+      return send(res, 200, { proposal, deduplicated: false });
     }
 
     const proposalApproveMatch = url.pathname.match(/^\/api\/edl\/proposals\/([^/]+)\/approve$/);
@@ -1914,6 +1924,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/intelligence/recommend/status') {
+      const saved = await loadProjectRecommendations(workspace, project.id);
       return send(res, 200, {
         enabled: isRecommendationsEnabled(),
         flagEnv: RECOMMENDATIONS_FLAG_ENV,
@@ -1923,6 +1934,7 @@ const server = http.createServer(async (req, res) => {
         recommenders: listRecommenders(),
         engineProviders: listRecommendationProviders(),
         persistence: 'workspace/<projectId>/recommendations.json',
+        savedCount: saved?.recommendations?.length ?? 0,
         guarantees: {
           noAutoApply: true,
           readOnly: true,
@@ -1944,6 +1956,7 @@ const server = http.createServer(async (req, res) => {
         recommendations: saved?.recommendations ?? [],
         stats: saved?.stats ?? { total: 0, generatedThisRun: 0, addedThisRun: 0, duplicatesSkipped: 0, requiresReviewCount: 0, conflictCount: 0 },
         noRecommendationReasons: saved?.noRecommendationReasons ?? [],
+        upstreamStatus: saved?.upstreamStatus ?? null,
         qualityModel: saved?.qualityModel ?? null,
         updatedAt: saved?.updatedAt ?? null,
         provider: saved?.provider ?? null,
@@ -1966,6 +1979,26 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { recommendation: item });
     }
 
+    if (req.method === 'PATCH' && recDetailMatch) {
+      if (!isRecommendationsEnabled()) {
+        return send(res, 403, {
+          error: `Recommendations are disabled. Set ${RECOMMENDATIONS_FLAG_ENV}=1 to enable them.`,
+          enabled: false
+        });
+      }
+      const recId = decodeURIComponent(recDetailMatch[1]);
+      const body = await readJson(req);
+      const { recommendation, document } = await updateRecommendationStatus(workspace, project.id, recId, {
+        status: body?.status,
+        note: body?.note
+      });
+      return send(res, 200, {
+        projectId: project.id,
+        recommendation,
+        updatedAt: document.updatedAt
+      });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/intelligence/recommendations/propose') {
       if (!isRecommendationsEnabled()) {
         return send(res, 403, {
@@ -1978,18 +2011,28 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJson(req);
       const saved = await loadProjectRecommendations(workspace, project.id);
+      const rawIntel = await loadProjectIntelligence(workspace, project);
+      const intel = rawIntel?.visualAnalysis
+        ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
+        : rawIntel;
       const sourceRecs = Array.isArray(body.recommendations) ? body.recommendations : (saved?.recommendations ?? []);
       const proposal = convertRecommendationsToProposedEdl({
         project,
         baseEdl: project.edl,
         recommendations: sourceRecs,
-        approvedRecommendationIds: body.approvedRecommendationIds ?? []
+        approvedRecommendationIds: body.approvedRecommendationIds ?? [],
+        intelligence: intel,
+        upstreamStatus: saved?.upstreamStatus ?? null
       });
       if (body.persist !== false) {
         const list = await loadProjectProposals(workspace, project.id);
+        const existing = list.find(p => p.proposalKey && p.proposalKey === proposal.proposalKey && p.status !== 'applied');
+        if (existing) {
+          return send(res, 200, { proposal: existing, deduplicated: true });
+        }
         await saveProjectProposals(workspace, project.id, [proposal, ...list].slice(0, 20));
       }
-      return send(res, 200, { proposal });
+      return send(res, 200, { proposal, deduplicated: false });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/intelligence/recommend') {
@@ -2000,7 +2043,10 @@ const server = http.createServer(async (req, res) => {
         });
       }
       const body = await readJson(req);
-      const intelligence = await loadProjectIntelligence(workspace, project);
+      const rawIntelligence = await loadProjectIntelligence(workspace, project);
+      const intelligence = rawIntelligence?.visualAnalysis
+        ? { ...rawIntelligence, visualAnalysis: projectVisualAnalysisToTimeline(rawIntelligence.visualAnalysis, project) }
+        : rawIntelligence;
       const useEngine =
         body.useEngine === true ||
         body.mode === 'engine' ||

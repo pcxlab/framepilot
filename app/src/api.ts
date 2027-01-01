@@ -426,8 +426,21 @@ export const api = {
       body: JSON.stringify({ useEngine: true })
     }),
 
+  updateRecommendationStatus: (
+    recId: string,
+    payload: { status: 'pending' | 'reviewed' | 'dismissed'; note?: string | null }
+  ) =>
+    request<{ projectId: string; recommendation: EngineRecommendation; updatedAt: string }>(
+      `/api/intelligence/recommendations/${encodeURIComponent(recId)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    ),
+
   proposeFromRecommendations: (approvedRecommendationIds: string[], recommendations?: EngineRecommendation[]) =>
-    request<{ proposal: ProposedEdlDocument }>('/api/intelligence/recommendations/propose', {
+    request<{ proposal: ProposedEdlDocument; deduplicated?: boolean }>('/api/intelligence/recommendations/propose', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ approvedRecommendationIds, ...(recommendations ? { recommendations } : {}) })

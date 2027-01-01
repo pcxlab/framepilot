@@ -293,15 +293,47 @@ export function resolveEventTimeMapping(event, { project = null, kind = 'interva
 }
 
 /**
+ * Projects a candidate's evidence item into the EDL timeline frame when `project.edl` is available,
+ * ensuring candidate and evidence intervals are always compared in the same coordinate frame.
+ * Falls back to provided timeline/source fields when no project EDL mapping exists.
+ */
+function resolveEvidenceInterval(item, { project = null, kind = 'interval' } = {}) {
+  if (!item || typeof item !== 'object') return null;
+  if (project?.edl?.segments?.length) {
+    const mapped = resolveEventTimeMapping(item, { project, kind });
+    if (mapped.status === 'outside_edl_trim') return null;
+    if (mapped.timelineStartSeconds != null) {
+      const end = kind === 'point'
+        ? mapped.timelineStartSeconds
+        : (mapped.timelineEndSeconds ?? mapped.timelineStartSeconds);
+      return {
+        start: mapped.timelineStartSeconds,
+        end,
+        mappingStatus: mapped.status
+      };
+    }
+  }
+  const start = toFiniteOrNull(item.timelineStartSeconds ?? item.timelineTimeSeconds ?? item.sourceStartSeconds ?? item.sourceTimeSeconds);
+  const end = kind === 'point'
+    ? start
+    : toFiniteOrNull(item.timelineEndSeconds ?? item.timelineTimeSeconds ?? item.sourceEndSeconds ?? item.sourceTimeSeconds ?? start);
+  if (start == null || end == null) return null;
+  return { start, end, mappingStatus: null };
+}
+
+/**
  * Computes a speech-boundary-safe trim window inside a candidate pause/freeze interval.
  * Preserves configurable breathing room around adjacent transcript/speech boundaries
  * so cuts never clip the start or end of spoken words.
+ * When `project` (with EDL segments) is provided, all `speechIntervals` and `captions`
+ * are mapped onto the same EDL timeline coordinate frame as `startTime`/`endTime`.
  */
 export function computeSafeTrimWindow({
   startTime,
   endTime,
   speechIntervals = [],
   captions = [],
+  project = null,
   leadingPadSeconds = 0.2,
   trailingPadSeconds = 0.2,
   minRemovableSeconds = 0.4
@@ -320,17 +352,15 @@ export function computeSafeTrimWindow({
   }
 
   const allSpeech = [
-    ...speechIntervals.map(s => ({
-      start: toFiniteOrNull(s.timelineStartSeconds ?? s.sourceStartSeconds),
-      end: toFiniteOrNull(s.timelineEndSeconds ?? s.sourceEndSeconds),
-      kind: 'speech'
-    })),
-    ...captions.map(c => ({
-      start: toFiniteOrNull(c.timelineStartSeconds ?? c.sourceStartSeconds),
-      end: toFiniteOrNull(c.timelineEndSeconds ?? c.sourceEndSeconds),
-      kind: 'transcript'
-    }))
-  ].filter(x => x.start != null && x.end != null && x.end > x.start);
+    ...speechIntervals.map(s => {
+      const span = resolveEvidenceInterval(s, { project, kind: 'interval' });
+      return span ? { ...span, kind: 'speech' } : null;
+    }),
+    ...captions.map(c => {
+      const span = resolveEvidenceInterval(c, { project, kind: 'interval' });
+      return span ? { ...span, kind: 'transcript' } : null;
+    })
+  ].filter(x => x && x.start != null && x.end != null && x.end > x.start);
 
   // Check for direct speech/transcript overlap inside candidate interval
   const overlapping = allSpeech.filter(s => Math.min(s.end, endTime) - Math.max(s.start, startTime) > 0.05);
@@ -386,7 +416,7 @@ export function computeSafeTrimWindow({
 /**
  * Detects context-dependency markers in transcript segments near a timeline interval.
  */
-export function detectContextDependencies({ startTime, endTime, captions = [], lookaroundSeconds = 3.0 }) {
+export function detectContextDependencies({ startTime, endTime, captions = [], project = null, lookaroundSeconds = 3.0 }) {
   if (startTime == null) return [];
   const winStart = Math.max(0, startTime - lookaroundSeconds);
   const winEnd = (endTime ?? startTime) + lookaroundSeconds;
@@ -394,9 +424,10 @@ export function detectContextDependencies({ startTime, endTime, captions = [], l
   const hits = [];
   const seen = new Set();
   for (const cap of captions) {
-    const cStart = toFiniteOrNull(cap.timelineStartSeconds ?? cap.sourceStartSeconds);
-    const cEnd = toFiniteOrNull(cap.timelineEndSeconds ?? cap.sourceEndSeconds ?? cStart);
-    if (cStart == null || cEnd == null) continue;
+    const span = resolveEvidenceInterval(cap, { project, kind: 'interval' });
+    if (!span) continue;
+    const cStart = span.start;
+    const cEnd = span.end;
     if (cEnd < winStart || cStart > winEnd) continue;
     const text = String(cap.text ?? '').trim();
     if (!text) continue;
@@ -426,16 +457,19 @@ export function detectContextDependencies({ startTime, endTime, captions = [], l
  * Classifies whether a pause appears potentially deliberate (after a question,
  * recap/conclusion cue, or major scene change) rather than plain dead air.
  */
-export function assessDeliberatePause({ startTime, endTime, captions = [], shotBoundaries = [] }) {
+export function assessDeliberatePause({ startTime, endTime, captions = [], shotBoundaries = [], project = null }) {
   const reasons = [];
   if (startTime == null) return { likelyDeliberate: false, reasons };
 
   const prevCaps = captions
-    .map(c => ({
-      text: String(c.text ?? '').trim(),
-      start: toFiniteOrNull(c.timelineStartSeconds ?? c.sourceStartSeconds),
-      end: toFiniteOrNull(c.timelineEndSeconds ?? c.sourceEndSeconds)
-    }))
+    .map(c => {
+      const span = resolveEvidenceInterval(c, { project, kind: 'interval' });
+      return {
+        text: String(c.text ?? '').trim(),
+        start: span?.start ?? null,
+        end: span?.end ?? null
+      };
+    })
     .filter(c => c.end != null && c.end <= startTime + 0.25 && startTime - c.end <= 1.2)
     .sort((a, b) => b.end - a.end);
 
@@ -450,7 +484,8 @@ export function assessDeliberatePause({ startTime, endTime, captions = [], shotB
   }
 
   const nearScene = shotBoundaries.some(sb => {
-    const t = toFiniteOrNull(sb.timelineTimeSeconds ?? sb.sourceTimeSeconds);
+    const span = resolveEvidenceInterval(sb, { project, kind: 'point' });
+    const t = span?.start ?? null;
     return t != null && t >= startTime - 0.5 && t <= (endTime ?? startTime) + 0.5 && (sb.score == null || sb.score >= 15);
   });
   if (nearScene) {
