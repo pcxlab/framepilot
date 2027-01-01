@@ -103,8 +103,15 @@ import {
   buildExecutionPlan,
   executeOrchestratedRender,
   loadExecutionHistory,
+  reconcileInterruptedExecutions,
   validateExecutionRequest
 } from './execution-orchestrator.mjs';
+import {
+  AuditError,
+  appendAuditEvent,
+  readAuditEvents,
+  verifyAuditChain
+} from './audit.mjs';
 import {
   QaError,
   decideQaApproval,
@@ -137,6 +144,10 @@ await fs.mkdir(projectsDir, { recursive: true });
 await cleanupStaleTempFiles(workspace);
 let project = await loadActiveProject();
 await saveProjectSnapshot(project);
+// Safe startup recovery: only reconciles projects that actually have executions.json (never writes to untouched projects)
+if (existsSync(path.join(workspace, project.id, 'executions.json'))) {
+  await reconcileInterruptedExecutions(workspace, project.id, { source: 'startup-recovery' }).catch(() => {});
+}
 
 let activeRender = null;
 let activeRenderAbort = null;
@@ -182,11 +193,15 @@ const send = (res, status, data) => {
 };
 
 const server = http.createServer(async (req, res) => {
+  const incomingReqId = typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+    ? req.headers['x-request-id'].trim().slice(0, 120)
+    : randomUUID();
+  res.setHeader('x-request-id', incomingReqId);
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'access-control-allow-origin': 'http://127.0.0.1:5173',
       'access-control-allow-methods': 'GET,HEAD,POST,PATCH,OPTIONS',
-      'access-control-allow-headers': 'content-type,x-file-name,x-file-size,range'
+      'access-control-allow-headers': 'content-type,x-file-name,x-file-size,range,x-request-id'
     });
     return res.end();
   }
@@ -631,19 +646,136 @@ const server = http.createServer(async (req, res) => {
       if (!project.edl) {
         return send(res, 404, { error: 'No EDL exists for this project yet.' });
       }
+      const prevEdlSnapshot = structuredClone(project.edl);
+      const prevStatus = project.edl.approval?.status ?? 'pending';
       invalidateEdlIfChanged(project, 'Project state changed since last EDL generation.');
-      const edl = applyEdlApproval(project.edl, {
-        decision: body.decision,
-        version: body.version,
-        edlHash: body.edlHash,
-        note: body.note ?? null
+      if (prevStatus === 'approved' && project.edl.approval?.status === 'invalidated') {
+        await appendAuditEvent(workspace, {
+          eventType: 'edl.approval_invalidated',
+          projectId: project.id,
+          actor: { type: 'system', id: null },
+          requestId: incomingReqId,
+          source: 'POST /api/edl/approval',
+          targetId: project.edl.planId,
+          edlVersion: project.edl.version,
+          edlHash: project.edl.edlHash,
+          previousState: 'approved',
+          newState: 'invalidated',
+          outcome: 'invalidated',
+          reason: project.edl.approval?.note ?? 'Project state changed since last EDL generation.'
+        });
+      }
+
+      // Idempotent duplicate request handling (same version, hash, and decision already stored)
+      if (
+        (body.decision === 'approved' || body.decision === 'rejected') &&
+        Number(body.version) === project.edl.version &&
+        String(body.edlHash) === project.edl.edlHash &&
+        project.edl.approval?.status === body.decision &&
+        !project.edl.stale
+      ) {
+        await appendAuditEvent(workspace, {
+          eventType: body.decision === 'approved' ? 'edl.approval_accepted' : 'edl.approval_rejected',
+          projectId: project.id,
+          actor: { type: 'human', id: null },
+          requestId: incomingReqId,
+          source: 'POST /api/edl/approval',
+          targetId: project.edl.planId,
+          edlVersion: project.edl.version,
+          edlHash: project.edl.edlHash,
+          previousState: project.edl.approval.status,
+          newState: body.decision,
+          outcome: body.decision === 'approved' ? 'accepted' : 'rejected',
+          reason: 'Idempotent duplicate approval request.'
+        });
+        return send(res, 200, { edl: project.edl, idempotent: true });
+      }
+
+      // Phase 1: durably record requested event BEFORE mutating approval state
+      await appendAuditEvent(workspace, {
+        eventType: 'edl.approval_requested',
+        projectId: project.id,
+        actor: { type: 'human', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/edl/approval',
+        targetId: project.edl.planId,
+        edlVersion: body.version ?? project.edl.version,
+        edlHash: body.edlHash ?? project.edl.edlHash,
+        previousState: project.edl.approval?.status ?? 'pending',
+        newState: body.decision ?? null,
+        outcome: 'requested',
+        reason: typeof body.note === 'string' && body.note.trim() ? body.note.trim() : null
       });
+
+      let edl;
+      try {
+        edl = applyEdlApproval(project.edl, {
+          decision: body.decision,
+          version: body.version,
+          edlHash: body.edlHash,
+          note: body.note ?? null
+        });
+      } catch (approvalErr) {
+        await appendAuditEvent(workspace, {
+          eventType: 'edl.approval_failed',
+          projectId: project.id,
+          actor: { type: 'human', id: null },
+          requestId: incomingReqId,
+          source: 'POST /api/edl/approval',
+          targetId: project.edl.planId,
+          edlVersion: body.version ?? project.edl.version,
+          edlHash: body.edlHash ?? project.edl.edlHash,
+          previousState: project.edl.approval?.status ?? 'pending',
+          newState: project.edl.approval?.status ?? 'pending',
+          outcome: 'rejected',
+          errorCode: 'APPROVAL_REJECTED',
+          reason: approvalErr.message
+        }).catch(() => {});
+        throw approvalErr;
+      }
+
       project.edl = edl;
       project.updatedAt = new Date().toISOString();
       if (project.agentState?.lastPlan) {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
-      await persistProject();
+      try {
+        await persistProject();
+      } catch (persistErr) {
+        // Roll back in-memory state if persistence fails so state and disk stay consistent
+        project.edl = prevEdlSnapshot;
+        await appendAuditEvent(workspace, {
+          eventType: 'edl.approval_failed',
+          projectId: project.id,
+          actor: { type: 'system', id: null },
+          requestId: incomingReqId,
+          source: 'POST /api/edl/approval',
+          targetId: prevEdlSnapshot.planId,
+          edlVersion: edl.version,
+          edlHash: edl.edlHash,
+          previousState: prevEdlSnapshot.approval?.status ?? 'pending',
+          newState: prevEdlSnapshot.approval?.status ?? 'pending',
+          outcome: 'failed',
+          errorCode: 'PERSIST_FAILED',
+          reason: persistErr.message
+        }).catch(() => {});
+        throw persistErr;
+      }
+
+      await appendAuditEvent(workspace, {
+        eventType: body.decision === 'approved' ? 'edl.approval_accepted' : 'edl.approval_rejected',
+        projectId: project.id,
+        actor: { type: 'human', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/edl/approval',
+        targetId: edl.planId,
+        edlVersion: edl.version,
+        edlHash: edl.edlHash,
+        previousState: prevEdlSnapshot.approval?.status ?? 'pending',
+        newState: edl.approval.status,
+        outcome: body.decision === 'approved' ? 'accepted' : 'rejected',
+        reason: edl.approval.note
+      });
       return send(res, 200, { edl });
     }
 
@@ -686,6 +818,20 @@ const server = http.createServer(async (req, res) => {
       });
       list[idx] = updated;
       await saveProjectProposals(workspace, project.id, list);
+      await appendAuditEvent(workspace, {
+        eventType: body.decision === 'approved' ? 'proposal.approved' : 'proposal.rejected',
+        projectId: project.id,
+        actor: { type: 'human', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/edl/proposals/:id/approve',
+        targetId: proposalId,
+        edlVersion: project.edl?.version ?? null,
+        edlHash: body.baseEdlHash ?? null,
+        previousState: 'pending_approval',
+        newState: updated.status,
+        outcome: body.decision === 'approved' ? 'accepted' : 'rejected',
+        reason: typeof body.note === 'string' ? body.note : null
+      }).catch(() => {});
       return send(res, 200, { proposal: updated });
     }
 
@@ -707,6 +853,20 @@ const server = http.createServer(async (req, res) => {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
       await persistProject();
+      await appendAuditEvent(workspace, {
+        eventType: 'proposal.applied',
+        projectId: project.id,
+        actor: { type: 'human', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/edl/proposals/:id/apply',
+        targetId: proposalId,
+        edlVersion: newEdl.version,
+        edlHash: newEdl.edlHash,
+        previousState: 'approved',
+        newState: 'pending',
+        outcome: 'accepted',
+        reason: `Applied proposal to create EDL v${newEdl.version} (approval remains pending).`
+      }).catch(() => {});
       return send(res, 200, { edl: newEdl, proposal: appliedProposal });
     }
 
@@ -719,6 +879,21 @@ const server = http.createServer(async (req, res) => {
 
     const startOrchestratedExecution = async body => {
       if (executionStarting || isActiveExecution(activeRender)) {
+        await appendAuditEvent(workspace, {
+          eventType: 'execution.duplicate_rejected',
+          projectId: project.id,
+          actor: { type: 'human', id: null },
+          requestId: incomingReqId,
+          source: url.pathname,
+          targetId: activeRender?.id ?? null,
+          edlVersion: project.edl?.version ?? null,
+          edlHash: project.edl?.edlHash ?? null,
+          previousState: activeRender?.status ?? 'running',
+          newState: activeRender?.status ?? 'running',
+          outcome: 'rejected',
+          errorCode: 'JOB_ALREADY_RUNNING',
+          reason: 'Rejected duplicate execution while another job is active.'
+        }).catch(() => {});
         const conflict = new ExecutionError(
           `An execution job is already in progress (${activeRender?.stage ?? activeRender?.phase ?? 'starting'}, ${activeRender?.percent ?? 0}% complete). Cancel or wait for it to finish.`,
           409,
@@ -735,7 +910,26 @@ const server = http.createServer(async (req, res) => {
           edlVersion: body?.edlVersion,
           edlHash: body?.edlHash
         };
-        await validateExecutionRequest(project, binding);
+        try {
+          await validateExecutionRequest(project, binding);
+        } catch (valErr) {
+          await appendAuditEvent(workspace, {
+            eventType: 'execution.rejected',
+            projectId: project.id,
+            actor: { type: 'human', id: null },
+            requestId: incomingReqId,
+            source: url.pathname,
+            targetId: project.edl?.planId ?? null,
+            edlVersion: project.edl?.version ?? null,
+            edlHash: project.edl?.edlHash ?? null,
+            previousState: project.edl?.approval?.status ?? null,
+            newState: project.edl?.approval?.status ?? null,
+            outcome: 'rejected',
+            errorCode: valErr?.code ?? 'VALIDATION_FAILED',
+            reason: valErr.message
+          }).catch(() => {});
+          throw valErr;
+        }
 
         const jobId = randomUUID();
         const targetProjectId = project.id;
@@ -776,6 +970,8 @@ const server = http.createServer(async (req, res) => {
           rawOptions: options,
           binding,
           jobId,
+          requestId: incomingReqId,
+          source: url.pathname,
           signal: abortController.signal,
           onUpdate: updatedJob => {
             if (!activeRender || activeRender.id !== jobId) return;
@@ -844,6 +1040,52 @@ const server = http.createServer(async (req, res) => {
         phase: 'cancelling'
       };
       return send(res, 200, { activeRender: getPublicRenderState() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/executions/reconcile') {
+      const result = await reconcileInterruptedExecutions(workspace, project.id, {
+        activeJobId: activeRender && activeRender.projectId === project.id && isActiveExecution(activeRender)
+          ? activeRender.id
+          : null,
+        requestId: incomingReqId,
+        source: 'POST /api/executions/reconcile'
+      });
+      return send(res, 200, { projectId: project.id, ...result });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/audit/verify') {
+      const verification = await verifyAuditChain(workspace, project.id);
+      return send(res, 200, verification);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/audit/approvals') {
+      const result = await readAuditEvents(workspace, project.id, {
+        limit: Number(url.searchParams.get('limit')) || 100,
+        eventTypes: [
+          'edl.approval_requested',
+          'edl.approval_accepted',
+          'edl.approval_rejected',
+          'edl.approval_invalidated',
+          'edl.approval_failed',
+          'proposal.approved',
+          'proposal.rejected',
+          'proposal.applied',
+          'qa.approval_requested',
+          'qa.approval_accepted',
+          'qa.approval_rejected'
+        ]
+      });
+      return send(res, 200, result);
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/audit') {
+      const result = await readAuditEvents(workspace, project.id, {
+        limit: Number(url.searchParams.get('limit')) || 100,
+        eventType: url.searchParams.get('eventType'),
+        targetId: url.searchParams.get('targetId'),
+        outcome: url.searchParams.get('outcome')
+      });
+      return send(res, 200, result);
     }
 
     if (req.method === 'POST' && url.pathname === '/api/executions/plan') {
@@ -1021,16 +1263,59 @@ const server = http.createServer(async (req, res) => {
       const targetOutput = execRecord.outputPath || deliv?.outputPath;
       const safeOut = resolveSafeWorkspacePath(path.join(workspace, project.id), targetOutput);
       if (!safeOut) return send(res, 404, { error: 'Execution output file path is unavailable.' });
-      const report = await runQualityAssurance({
-        project,
-        execution: {
-          ...execRecord,
-          compositionMetadata: execRecord.compositionMetadata ?? deliv?.compositionMetadata ?? null
-        },
-        outputPath: safeOut,
-        workspaceDir: workspace,
-        samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
-      });
+      await appendAuditEvent(workspace, {
+        eventType: 'qa.run_requested',
+        projectId: project.id,
+        actor: { type: 'human', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/qa/run',
+        targetId: execId,
+        edlVersion: execRecord.edlVersion ?? project.edl?.version ?? null,
+        edlHash: execRecord.edlHash ?? project.edl?.edlHash ?? null,
+        outcome: 'requested',
+        reason: 'Independent QA run requested.'
+      }).catch(() => {});
+      let report;
+      try {
+        report = await runQualityAssurance({
+          project,
+          execution: {
+            ...execRecord,
+            compositionMetadata: execRecord.compositionMetadata ?? deliv?.compositionMetadata ?? null
+          },
+          outputPath: safeOut,
+          workspaceDir: workspace,
+          samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
+        });
+      } catch (qaErr) {
+        await appendAuditEvent(workspace, {
+          eventType: 'qa.failed',
+          projectId: project.id,
+          actor: { type: 'system', id: null },
+          requestId: incomingReqId,
+          source: 'POST /api/qa/run',
+          targetId: execId,
+          edlVersion: execRecord.edlVersion ?? null,
+          edlHash: execRecord.edlHash ?? null,
+          outcome: 'failed',
+          errorCode: qaErr?.code ?? 'QA_FAILED',
+          reason: qaErr.message
+        }).catch(() => {});
+        throw qaErr;
+      }
+      await appendAuditEvent(workspace, {
+        eventType: 'qa.completed',
+        projectId: project.id,
+        actor: { type: 'system', id: null },
+        requestId: incomingReqId,
+        source: 'POST /api/qa/run',
+        targetId: report.qaId,
+        edlVersion: report.edlVersion,
+        edlHash: report.edlHash,
+        newState: report.overallStatus,
+        outcome: 'completed',
+        reason: `QA classification: ${report.classification} (qualityApproved: false).`
+      }).catch(() => {});
       return send(res, 201, { report });
     }
 
@@ -1040,7 +1325,9 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       const report = await decideQaApproval(workspace, project.id, qaId, {
         decision: body?.decision,
-        note: body?.note ?? null
+        note: body?.note ?? null,
+        requestId: incomingReqId,
+        source: 'POST /api/qa/:id/approve'
       });
       return send(res, 200, { report });
     }
@@ -1490,7 +1777,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof AuditError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

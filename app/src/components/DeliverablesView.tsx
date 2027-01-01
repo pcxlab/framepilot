@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type {
   AgentPlan,
+  AuditLogResponse,
   Deliverable,
   ExecutionJobRecord,
   HealthStatus,
@@ -62,6 +63,9 @@ export function DeliverablesView({
   const [qaReports, setQaReports] = useState<QaReport[]>([]);
   const [qaBusyId, setQaBusyId] = useState<string | null>(null);
   const [qaError, setQaError] = useState<string | null>(null);
+  const [auditLog, setAuditLog] = useState<AuditLogResponse | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [reconciling, setReconciling] = useState(false);
 
   const deliverables: Deliverable[] = project.deliverables ?? [];
   const stats = computeInventoryStats(project);
@@ -96,10 +100,35 @@ export function DeliverablesView({
       .catch(err => {
         if (!cancelled) setQaError((err as Error).message);
       });
+    api
+      .getAuditEvents(30)
+      .then(data => {
+        if (!cancelled) {
+          setAuditLog(data);
+          setAuditError(null);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) setAuditError((err as Error).message);
+      });
     return () => {
       cancelled = true;
     };
   }, [project.id, renderJob?.status, renderJob?.stage, deliverables.length]);
+
+  async function handleReconcile() {
+    setReconciling(true);
+    try {
+      await api.reconcileExecutions();
+      const [execData, nextAudit] = await Promise.all([api.getExecutions(), api.getAuditEvents(30)]);
+      setHistory(execData.jobs ?? []);
+      setAuditLog(nextAudit);
+    } catch (err) {
+      setAuditError((err as Error).message);
+    } finally {
+      setReconciling(false);
+    }
+  }
 
   const latestQaByExecution = new Map<string, QaReport>();
   for (const r of qaReports) {
@@ -680,6 +709,72 @@ export function DeliverablesView({
                     </article>
                   );
                 })}
+              </div>
+            )}
+          </div>
+
+          {/* Audit & Approval History */}
+          <div className="exec-history-section">
+            <div className="panel-head-inline">
+              <div className="panel-head-title">
+                <ShieldCheckIcon size={16} />
+                <h2>Audit &amp; approval history</h2>
+                {auditLog && (
+                  <span className={`mini-pill ${auditLog.chainValid ? 'pill-ready' : 'pill-warn'}`}>
+                    {auditLog.chainValid ? 'CHAIN INTACT' : 'INTEGRITY ANOMALY'}
+                  </span>
+                )}
+              </div>
+              <div className="output-head-actions">
+                <span className="mono-meta">{auditLog?.totalEvents ?? 0} event(s)</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={reconciling}
+                  onClick={() => void handleReconcile()}
+                >
+                  {reconciling ? 'Reconciling…' : 'Reconcile interrupted'}
+                </button>
+              </div>
+            </div>
+
+            {auditError && (
+              <p className="render-error-line">Audit log error: {auditError}</p>
+            )}
+
+            {auditLog && !auditLog.chainValid && (
+              <p className="render-error-line">{auditLog.integrityNote}</p>
+            )}
+
+            {!auditLog || auditLog.events.length === 0 ? (
+              <p className="mono-meta">No audit events recorded for this project yet.</p>
+            ) : (
+              <div className="exec-history-list">
+                {auditLog.events.slice(0, 15).map(ev => (
+                  <article key={ev.eventId} className="exec-history-row">
+                    <div className="exec-history-head">
+                      <div>
+                        <strong>#{ev.sequence} · {ev.eventType}</strong>
+                        <span className="mono-meta">
+                          {' · '}
+                          {ev.timestamp}
+                          {ev.edlVersion != null ? ` · EDL v${ev.edlVersion}` : ''}
+                          {ev.edlHash ? ` (#${ev.edlHash})` : ''}
+                          {ev.source ? ` · ${ev.source}` : ''}
+                        </span>
+                      </div>
+                      <span className={`mini-pill ${ev.outcome === 'accepted' || ev.outcome === 'completed' ? 'pill-ready' : ev.outcome === 'failed' || ev.outcome === 'rejected' || ev.outcome === 'interrupted' ? 'pill-warn' : ''}`}>
+                        {ev.outcome.toUpperCase()}
+                      </span>
+                    </div>
+                    {(ev.reason || ev.errorCode) && (
+                      <span className="mono-meta">
+                        {ev.errorCode ? `[${ev.errorCode}] ` : ''}
+                        {ev.reason ?? ''}
+                      </span>
+                    )}
+                  </article>
+                ))}
               </div>
             )}
           </div>

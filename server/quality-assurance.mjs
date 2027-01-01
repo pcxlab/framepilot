@@ -13,6 +13,7 @@ import {
   validateCaptions,
   wrapCaptionText
 } from './captions.mjs';
+import { appendAuditEvent } from './audit.mjs';
 
 export const QA_SCHEMA_VERSION = '1.0.0';
 
@@ -75,14 +76,28 @@ function resolveQaFramesDir(workspaceDir, projectId, qaId) {
 
 /**
  * Loads persisted QA reports for a project without modifying project.json, EDL, sync, or executions.
+ * Refuses to silently replace corrupt/malformed files with empty state.
  */
 export async function loadQaReports(workspaceDir, projectId) {
   const filePath = resolveQaFile(workspaceDir, projectId);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.reports)) {
-      return { schemaVersion: QA_SCHEMA_VERSION, projectId, reports: [] };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (parseErr) {
+      throw new QaError(
+        `QA reports file is corrupted JSON: ${parseErr.message}. Refusing to overwrite.`,
+        500,
+        'QA_CORRUPT'
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.reports)) {
+      throw new QaError(
+        'QA reports file has invalid structure (expected { reports: [] }). Refusing to overwrite.',
+        500,
+        'QA_CORRUPT'
+      );
     }
     return {
       schemaVersion: parsed.schemaVersion || QA_SCHEMA_VERSION,
@@ -93,6 +108,7 @@ export async function loadQaReports(workspaceDir, projectId) {
     if (err?.code === 'ENOENT') {
       return { schemaVersion: QA_SCHEMA_VERSION, projectId, reports: [] };
     }
+    if (err instanceof QaError) throw err;
     throw new QaError(`Failed to load QA reports: ${err.message}`, 500, 'QA_READ_FAILED');
   }
 }
@@ -131,7 +147,12 @@ export async function appendQaReport(workspaceDir, projectId, report, maxEntries
  * Records explicit human QA approval or rejection on a persisted QA report.
  * Never auto-approves and never allows approving a failed report.
  */
-export async function decideQaApproval(workspaceDir, projectId, qaId, { decision, note = null }) {
+export async function decideQaApproval(
+  workspaceDir,
+  projectId,
+  qaId,
+  { decision, note = null, requestId = null, source = 'POST /api/qa/:id/approve', auditWriter = appendAuditEvent }
+) {
   if (decision !== 'approved' && decision !== 'rejected') {
     throw new QaError('QA decision must be "approved" or "rejected".', 400, 'INVALID_DECISION');
   }
@@ -142,12 +163,43 @@ export async function decideQaApproval(workspaceDir, projectId, qaId, { decision
   }
   const report = store.reports[idx];
   if (decision === 'approved' && report.overallStatus === 'fail') {
+    await auditWriter(workspaceDir, {
+      eventType: 'qa.approval_rejected',
+      projectId,
+      actor: { type: 'human', id: null },
+      requestId,
+      source,
+      targetId: qaId,
+      edlVersion: report.edlVersion ?? null,
+      edlHash: report.edlHash ?? null,
+      previousState: report.humanApproval?.status ?? 'pending',
+      newState: report.humanApproval?.status ?? 'pending',
+      outcome: 'rejected',
+      errorCode: 'QA_APPROVAL_BLOCKED',
+      reason: 'Blocked approval of failed QA report.'
+    }).catch(() => {});
     throw new QaError(
       'Cannot quality-approve a report whose overall status is "fail". Resolve defects and rerun QA first.',
       409,
       'QA_APPROVAL_BLOCKED'
     );
   }
+  // Fail-safe: require durable audit write BEFORE persisting quality approval
+  await auditWriter(workspaceDir, {
+    eventType: 'qa.approval_requested',
+    projectId,
+    actor: { type: 'human', id: null },
+    requestId,
+    source,
+    targetId: qaId,
+    edlVersion: report.edlVersion ?? null,
+    edlHash: report.edlHash ?? null,
+    previousState: report.humanApproval?.status ?? 'pending',
+    newState: decision,
+    outcome: 'requested',
+    reason: typeof note === 'string' && note.trim() ? note.trim() : null
+  });
+
   const updated = {
     ...report,
     humanApproval: {
@@ -159,6 +211,21 @@ export async function decideQaApproval(workspaceDir, projectId, qaId, { decision
   };
   store.reports[idx] = updated;
   await saveQaReports(workspaceDir, projectId, store);
+
+  await auditWriter(workspaceDir, {
+    eventType: decision === 'approved' ? 'qa.approval_accepted' : 'qa.approval_rejected',
+    projectId,
+    actor: { type: 'human', id: null },
+    requestId,
+    source,
+    targetId: qaId,
+    edlVersion: report.edlVersion ?? null,
+    edlHash: report.edlHash ?? null,
+    previousState: report.humanApproval?.status ?? 'pending',
+    newState: decision,
+    outcome: decision === 'approved' ? 'accepted' : 'rejected',
+    reason: updated.humanApproval.note
+  });
   return updated;
 }
 

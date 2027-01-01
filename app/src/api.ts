@@ -1,5 +1,6 @@
 import type {
   AgentPlan,
+  AuditLogResponse,
   CaptionCollision,
   CaptionCue,
   CaptionStyle,
@@ -328,6 +329,18 @@ export const api = {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ captions, format })
     }),
+
+  getAuditEvents: (limit = 40) =>
+    request<AuditLogResponse>(`/api/audit?limit=${encodeURIComponent(String(limit))}`),
+
+  getApprovalAudit: (limit = 40) =>
+    request<AuditLogResponse>(`/api/audit/approvals?limit=${encodeURIComponent(String(limit))}`),
+
+  reconcileExecutions: () =>
+    request<{ projectId: string; reconciled: number; interruptedIds: string[]; corrupt: boolean; diagnostic: string | null }>(
+      '/api/executions/reconcile',
+      { method: 'POST' }
+    ),
 
   suggestGraphics: () =>
     request<GraphicSuggestResponse>('/api/graphics/suggest', {

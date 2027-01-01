@@ -12,6 +12,7 @@ import {
 import { GRAPHIC_TYPES, validateGraphics } from './graphics.mjs';
 import { resolveGraphicPixelCoords } from './graphics-author.mjs';
 import { detectCaptionCollisions, validateCaptions } from './captions.mjs';
+import { appendAuditEvent } from './audit.mjs';
 
 export const EXECUTION_SCHEMA_VERSION = '1.0.0';
 export const EXECUTION_STAGES = [
@@ -72,14 +73,28 @@ function resolveExecutionsFile(workspaceDir, projectId) {
 
 /**
  * Loads persisted execution history for a project without modifying project.json.
+ * Refuses to silently replace corrupt/malformed files with empty state.
  */
 export async function loadExecutionHistory(workspaceDir, projectId) {
   const filePath = resolveExecutionsFile(workspaceDir, projectId);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.jobs)) {
-      return { schemaVersion: EXECUTION_SCHEMA_VERSION, projectId, jobs: [] };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (parseErr) {
+      throw new ExecutionError(
+        `Execution history file is corrupted JSON: ${parseErr.message}. Refusing to overwrite.`,
+        500,
+        'HISTORY_CORRUPT'
+      );
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.jobs)) {
+      throw new ExecutionError(
+        'Execution history file has invalid structure (expected { jobs: [] }). Refusing to overwrite.',
+        500,
+        'HISTORY_CORRUPT'
+      );
     }
     return {
       schemaVersion: parsed.schemaVersion || EXECUTION_SCHEMA_VERSION,
@@ -90,8 +105,97 @@ export async function loadExecutionHistory(workspaceDir, projectId) {
     if (err?.code === 'ENOENT') {
       return { schemaVersion: EXECUTION_SCHEMA_VERSION, projectId, jobs: [] };
     }
+    if (err instanceof ExecutionError) throw err;
     throw new ExecutionError(`Failed to load execution history: ${err.message}`, 500, 'HISTORY_READ_FAILED');
   }
+}
+
+/**
+ * Deterministically and idempotently reconciles persisted executions left in `queued`
+ * or `running` states after an unclean shutdown/restart.
+ * Never marks an execution completed and never modifies deliverables or EDL/sync data.
+ */
+export async function reconcileInterruptedExecutions(
+  workspaceDir,
+  projectId,
+  { activeJobId = null, requestId = null, source = 'startup-recovery' } = {}
+) {
+  let history;
+  try {
+    history = await loadExecutionHistory(workspaceDir, projectId);
+  } catch (err) {
+    if (err?.code === 'HISTORY_CORRUPT') {
+      await appendAuditEvent(workspaceDir, {
+        eventType: 'recovery.state_corrupt',
+        projectId,
+        actor: { type: 'system', id: null },
+        requestId,
+        source,
+        targetId: 'executions.json',
+        outcome: 'failed',
+        errorCode: 'HISTORY_CORRUPT',
+        reason: err.message
+      }).catch(() => {});
+      return { reconciled: 0, interruptedIds: [], corrupt: true, diagnostic: err.message };
+    }
+    throw err;
+  }
+
+  if (history.jobs.length === 0) {
+    return { reconciled: 0, interruptedIds: [], corrupt: false, diagnostic: null };
+  }
+
+  const interruptedIds = [];
+  const now = new Date().toISOString();
+  const nextJobs = history.jobs.map(job => {
+    const stale = (job.status === 'queued' || job.status === 'running') && job.id !== activeJobId;
+    if (!stale) return job;
+    interruptedIds.push(job.id);
+    return {
+      ...job,
+      previousStatusBeforeRecovery: job.status,
+      status: 'interrupted',
+      stage: 'interrupted',
+      phase: 'interrupted',
+      deliverableId: null,
+      error: 'Execution interrupted by server restart or unclean shutdown; manual rerun required.',
+      errors: ['Execution interrupted by server restart or unclean shutdown; manual rerun required.'],
+      interruptedAt: now,
+      updatedAt: now,
+      finishedAt: now
+    };
+  });
+
+  if (interruptedIds.length === 0) {
+    return { reconciled: 0, interruptedIds: [], corrupt: false, diagnostic: null };
+  }
+
+  await saveExecutionHistory(workspaceDir, projectId, { ...history, jobs: nextJobs });
+
+  for (const jobId of interruptedIds) {
+    const job = nextJobs.find(j => j.id === jobId);
+    await appendAuditEvent(workspaceDir, {
+      eventType: 'recovery.execution_interrupted',
+      projectId,
+      actor: { type: 'system', id: null },
+      requestId,
+      source,
+      targetId: jobId,
+      edlVersion: job?.edlVersion ?? null,
+      edlHash: job?.edlHash ?? null,
+      previousState: job?.previousStatusBeforeRecovery ?? 'running',
+      newState: 'interrupted',
+      outcome: 'interrupted',
+      reason: 'Reconciled stale in-progress execution after restart; deliverable not registered.'
+    }).catch(() => {});
+  }
+
+  return {
+    reconciled: interruptedIds.length,
+    interruptedIds,
+    corrupt: false,
+    diagnostic: `Marked ${interruptedIds.length} interrupted execution(s) after restart.`
+  };
 }
 
 /**
@@ -933,6 +1037,8 @@ export async function executeOrchestratedRender({
   rawOptions = {},
   binding = {},
   jobId = randomUUID(),
+  requestId = null,
+  source = 'execution-orchestrator',
   signal = null,
   onUpdate = null,
   renderRunner = executeRenderJob,
@@ -996,6 +1102,20 @@ export async function executeOrchestratedRender({
   };
 
   await emit({}, { forcePersist: true });
+  await appendAuditEvent(workspaceDir, {
+    eventType: 'execution.queued',
+    projectId: targetProjectId,
+    actor: { type: 'system', id: null },
+    requestId,
+    source,
+    targetId: jobId,
+    edlVersion: baseJob.edlVersion,
+    edlHash: baseJob.edlHash,
+    previousState: null,
+    newState: 'queued',
+    outcome: 'accepted',
+    reason: 'Execution job queued.'
+  }).catch(() => {});
 
   try {
     if (signal?.aborted) {
@@ -1003,6 +1123,20 @@ export async function executeOrchestratedRender({
     }
 
     await emit({ status: 'running', stage: 'validating', phase: 'validating', percent: 0 }, { forcePersist: true });
+    await appendAuditEvent(workspaceDir, {
+      eventType: 'execution.started',
+      projectId: targetProjectId,
+      actor: { type: 'system', id: null },
+      requestId,
+      source,
+      targetId: jobId,
+      edlVersion: currentJob.edlVersion,
+      edlHash: currentJob.edlHash,
+      previousState: 'queued',
+      newState: 'running',
+      outcome: 'accepted',
+      reason: 'Execution validation and rendering started.'
+    }).catch(() => {});
     await validateExecutionRequest(project, binding);
 
     const plan = buildExecutionPlan(project, options);
@@ -1115,6 +1249,21 @@ export async function executeOrchestratedRender({
         },
         { forcePersist: true }
       );
+      await appendAuditEvent(workspaceDir, {
+        eventType: 'execution.failed',
+        projectId: targetProjectId,
+        actor: { type: 'system', id: null },
+        requestId,
+        source,
+        targetId: jobId,
+        edlVersion: currentJob.edlVersion,
+        edlHash: currentJob.edlHash,
+        previousState: 'running',
+        newState: 'failed',
+        outcome: 'failed',
+        errorCode: 'OUTPUT_VALIDATION_FAILED',
+        reason: message
+      }).catch(() => {});
       throw new ExecutionError(message, 422, 'OUTPUT_VALIDATION_FAILED', { validation, job: currentJob });
     }
 
@@ -1155,6 +1304,20 @@ export async function executeOrchestratedRender({
       },
       { forcePersist: true }
     );
+    await appendAuditEvent(workspaceDir, {
+      eventType: 'execution.completed',
+      projectId: targetProjectId,
+      actor: { type: 'system', id: null },
+      requestId,
+      source,
+      targetId: jobId,
+      edlVersion: currentJob.edlVersion,
+      edlHash: currentJob.edlHash,
+      previousState: 'running',
+      newState: 'completed',
+      outcome: 'completed',
+      reason: `Deliverable ${decoratedDeliverable.id} rendered (validation: ${validation.status}; quality approval still pending).`
+    }).catch(() => {});
 
     return {
       job: structuredClone(currentJob),
@@ -1181,6 +1344,21 @@ export async function executeOrchestratedRender({
       },
       { forcePersist: true }
     );
+    await appendAuditEvent(workspaceDir, {
+      eventType: cancelled ? 'execution.cancelled' : 'execution.failed',
+      projectId: targetProjectId,
+      actor: { type: 'system', id: null },
+      requestId,
+      source,
+      targetId: jobId,
+      edlVersion: currentJob.edlVersion,
+      edlHash: currentJob.edlHash,
+      previousState: 'running',
+      newState: cancelled ? 'cancelled' : 'failed',
+      outcome: cancelled ? 'cancelled' : 'failed',
+      errorCode: err?.code ?? null,
+      reason: message
+    }).catch(() => {});
     throw err;
   }
 }

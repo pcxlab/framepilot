@@ -213,7 +213,41 @@ export type ExecutionStage =
   | 'validating_output'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  | 'interrupted';
+
+export type AuditEventRecord = {
+  schemaVersion: string;
+  eventId: string;
+  sequence: number;
+  previousHash: string | null;
+  eventHash: string;
+  eventType: string;
+  timestamp: string;
+  projectId: string;
+  actor: { type: 'human' | 'system' | 'service'; id: string | null };
+  requestId: string | null;
+  source: string;
+  targetId: string | null;
+  edlVersion: number | null;
+  edlHash: string | null;
+  previousState: string | null;
+  newState: string | null;
+  outcome: string;
+  reason: string | null;
+  errorCode: string | null;
+};
+
+export type AuditLogResponse = {
+  schemaVersion: string;
+  projectId: string;
+  events: AuditEventRecord[];
+  totalEvents: number;
+  corruptLines: number;
+  chainValid: boolean;
+  brokenAtSequence: number | null;
+  integrityNote: string;
+};
 
 export type ExecutionValidationCheck = {
   id: string;
