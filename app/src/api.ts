@@ -11,6 +11,8 @@ import type {
   ExecutionJobRecord,
   ExecutionPlan,
   ExecutionValidationReport,
+  FeatureRegistryEntry,
+  FeatureRegistryResponse,
   GraphicItem,
   QaReport,
   GraphicPreviewResponse,
@@ -363,6 +365,16 @@ export const api = {
 
   getIntelligenceStatus: () =>
     request<{ activeJob: IntelligenceJobStatus | null; modelAvailable: boolean; defaultModelFile: string }>('/api/intelligence/status'),
+
+  getFeatures: () =>
+    request<FeatureRegistryResponse>('/api/features'),
+
+  setSilenceDetectionEnabled: (enabled: boolean) =>
+    request<FeatureRegistryResponse & { feature: FeatureRegistryEntry | null }>('/api/features/silence-detection', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    }),
 
   runAudioIntelligence: (payload: Record<string, unknown> = {}) =>
     request<{ job: IntelligenceJobStatus }>('/api/intelligence/audio/run', {

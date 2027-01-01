@@ -56,6 +56,8 @@ import {
 import {
   AudioIntelError,
   DEFAULT_WHISPER_MODEL_FILE,
+  SILENCE_DETECTION_FEATURE_ID,
+  isSilenceDetectionEnabled,
   loadProjectIntelligence,
   resolveDefaultModelsDir,
   resolveWhisperModelPath,
@@ -248,6 +250,36 @@ const server = http.createServer(async (req, res) => {
         ffprobeAvailable: ffprobe
       });
       return send(res, 200, report);
+    }
+
+    if (req.method === 'PATCH' && url.pathname === '/api/features/silence-detection') {
+      const body = await readJson(req);
+      if (typeof body?.enabled !== 'boolean') {
+        return send(res, 400, {
+          error: 'Field "enabled" must be a boolean.',
+          code: 'INVALID_FEATURE_CONFIG',
+          requestId: incomingReqId
+        });
+      }
+      const nextFeatures = {
+        ...(project.features && typeof project.features === 'object' && !Array.isArray(project.features) ? project.features : {}),
+        [SILENCE_DETECTION_FEATURE_ID]: body.enabled
+      };
+      project.features = nextFeatures;
+      project.updatedAt = new Date().toISOString();
+      await persistProject();
+
+      const [ffprobe, ffmpeg] = await Promise.all([
+        commandExists('ffprobe'),
+        commandExists('ffmpeg')
+      ]);
+      const report = buildFeatureRegistryReport({
+        project,
+        ffmpegAvailable: ffmpeg,
+        ffprobeAvailable: ffprobe
+      });
+      const feature = report.features.find(f => f.id === SILENCE_DETECTION_FEATURE_ID) ?? null;
+      return send(res, 200, { feature, ...report });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
@@ -1597,6 +1629,19 @@ const server = http.createServer(async (req, res) => {
       }
 
       const body = await readJson(req);
+      const silenceEnabled = isSilenceDetectionEnabled(project);
+      const skipTranscription = body.skipTranscription === true;
+      const skipSilence = body.skipSilence === true || !silenceEnabled;
+
+      if (!silenceEnabled && skipTranscription) {
+        return send(res, 403, {
+          error: 'Silence detection is disabled for this project.',
+          code: 'FEATURE_DISABLED',
+          featureId: SILENCE_DETECTION_FEATURE_ID,
+          requestId: incomingReqId
+        });
+      }
+
       const jobId = randomUUID();
       const targetProjectId = project.id;
       const working = structuredClone(project);
@@ -1629,7 +1674,8 @@ const server = http.createServer(async (req, res) => {
         maxLen: body.maxLen != null ? Number(body.maxLen) : 0,
         silenceNoiseDb: body.silenceNoiseDb != null ? Number(body.silenceNoiseDb) : -35,
         silenceMinDuration: body.silenceMinDuration != null ? Number(body.silenceMinDuration) : 0.35,
-        skipTranscription: body.skipTranscription === true,
+        skipTranscription,
+        skipSilence,
         signal: abortController.signal,
         onProgress: progress => {
           if (!activeIntelJob || activeIntelJob.id !== jobId) return;
@@ -1952,6 +1998,7 @@ function normalizeProject(raw) {
     updatedAt: raw.updatedAt || raw.createdAt || now,
     media: Array.isArray(raw.media) ? raw.media : [],
     deliverables: Array.isArray(raw.deliverables) ? raw.deliverables : [],
+    ...(raw.features && typeof raw.features === 'object' && !Array.isArray(raw.features) ? { features: raw.features } : {}),
     sync: raw.sync && typeof raw.sync === 'object' ? raw.sync : createEmptySyncState(null),
     edl: raw.edl && typeof raw.edl === 'object' ? raw.edl : null,
     agentState: {

@@ -1138,6 +1138,33 @@ export type VisualKeyframe = {
   score: number | null;
 };
 
+export type FeatureRegistryEntry = {
+  id: string;
+  name: string;
+  description: string;
+  category: 'core' | 'editorial' | 'intelligence';
+  core: boolean;
+  costTier: 'none-local' | 'external-api';
+  defaultEnabled: boolean;
+  envFlag: string | null;
+  removable: boolean;
+  available: boolean;
+  enabled: boolean;
+  ready: boolean;
+  status: 'ready' | 'disabled' | 'unavailable' | 'disabled_and_unavailable';
+  enabledSource: 'core' | 'env' | 'project' | 'default';
+  reason: string;
+  dependencies: Array<{ id: string; label: string; kind: string; satisfied: boolean }>;
+};
+
+export type FeatureRegistryResponse = {
+  schemaVersion: string;
+  readOnly: boolean;
+  projectId: string | null;
+  summary: { total: number; core: number; optional: number; available: number; enabled: number; ready: number };
+  features: FeatureRegistryEntry[];
+};
+
 export type IntelligenceDocument = {
   schemaVersion: string;
   projectId: string;

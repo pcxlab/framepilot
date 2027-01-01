@@ -5,6 +5,7 @@ import { atomicWriteJson } from './process-utils.mjs';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
 import { buildProposedEdl } from './proposed-edl.mjs';
 import { classifySyncVerification } from './sync.mjs';
+import { isSilenceDetectionEnabled } from './audio-intel.mjs';
 import {
   EDITING_QUALITY_DIMENSIONS,
   EDITING_QUALITY_MODEL_VERSION,
@@ -910,7 +911,11 @@ export async function runRecommendationEngine({
 
   const noRecommendationReasons =
     mergedRecommendations.length === 0
-      ? buildNoRecommendationReasons({ understanding: inputUnderstanding, project })
+      ? buildNoRecommendationReasons({
+          understanding: inputUnderstanding,
+          project,
+          silenceEnabled: isSilenceDetectionEnabled(project)
+        })
       : [];
 
   const conflictCount = mergedRecommendations.filter(r => (r.conflictsWith?.length ?? 0) > 0).length;

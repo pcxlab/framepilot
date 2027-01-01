@@ -11,6 +11,20 @@ const AUDIO_INTEL_LIMITS = resolveResourceLimits();
 
 export const INTELLIGENCE_SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_WHISPER_MODEL_FILE = 'ggml-base.en.bin';
+export const SILENCE_DETECTION_FEATURE_ID = 'silence-detection';
+
+/**
+ * Backward-compatible project-level enablement check for optional editorial silence detection.
+ * Missing `project.features` or missing key defaults to `true` (preserves legacy behavior).
+ * Does NOT affect the core post-render FFmpeg silence-integrity scan in `execution-orchestrator.mjs`.
+ */
+export function isSilenceDetectionEnabled(project) {
+  if (!project || typeof project !== 'object') return true;
+  if (project.features && typeof project.features === 'object' && typeof project.features[SILENCE_DETECTION_FEATURE_ID] === 'boolean') {
+    return project.features[SILENCE_DETECTION_FEATURE_ID];
+  }
+  return true;
+}
 
 export class AudioIntelError extends Error {
   constructor(message, statusCode = 400, code = 'AUDIO_INTEL_ERROR') {
@@ -435,14 +449,32 @@ export async function runAudioIntelligence({
   signal = null,
   onProgress = null,
   ffmpegBin = 'ffmpeg',
-  skipTranscription = false
+  skipTranscription = false,
+  skipSilence = false
 }) {
   if (!project?.id) {
     throw new AudioIntelError('Project ID is required.', 400, 'NO_PROJECT');
   }
 
+  const silenceEnabled = isSilenceDetectionEnabled(project);
+  const shouldSkipSilence = Boolean(skipSilence) || !silenceEnabled;
+
+  // Enforce disabled state at the backend/service boundary when only silence detection is requested.
+  if (!silenceEnabled && skipTranscription) {
+    throw new AudioIntelError(
+      'Silence detection is disabled for this project.',
+      403,
+      'FEATURE_DISABLED'
+    );
+  }
+
   const startedAt = new Date().toISOString();
   const selection = selectAnalysisAudioSource(project);
+  const existingIntel = workspaceDir ? await loadProjectIntelligence(workspaceDir, project) : null;
+  const preservedSilence =
+    shouldSkipSilence && existingIntel?.silence && Array.isArray(existingIntel.silence.pauses) && existingIntel.silence.status === 'ok'
+      ? existingIntel.silence
+      : null;
 
   // Gracefully handle video-only projects
   if (!selection) {
@@ -461,7 +493,7 @@ export async function runAudioIntelligence({
         timestampPrecision: null,
         segments: []
       },
-      silence: {
+      silence: preservedSilence ?? {
         status: 'skipped',
         error: null,
         noiseThresholdDb: silenceNoiseDb,
@@ -507,14 +539,16 @@ export async function runAudioIntelligence({
     signal.addEventListener('abort', onAbort, { once: true });
   }
 
-  const silenceResult = {
-    status: 'pending',
-    error: null,
-    noiseThresholdDb: silenceNoiseDb,
-    minDurationSeconds: silenceMinDuration,
-    pauses: [],
-    speechIntervals: []
-  };
+  const silenceResult = preservedSilence
+    ? structuredClone(preservedSilence)
+    : {
+        status: shouldSkipSilence ? 'skipped' : 'pending',
+        error: null,
+        noiseThresholdDb: silenceNoiseDb,
+        minDurationSeconds: silenceMinDuration,
+        pauses: [],
+        speechIntervals: []
+      };
 
   const transcriptionResult = {
     status: skipTranscription ? 'skipped' : 'pending',
@@ -527,47 +561,49 @@ export async function runAudioIntelligence({
   try {
     await fs.mkdir(path.join(workspaceDir, project.id), { recursive: true });
 
-    // Phase 1: Silence & pause detection (fast, deterministic, independent)
-    onProgress?.({ phase: 'silence', percent: 5, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
-    try {
-      const silenceRes = await runFfmpegCapture({
-        ffmpegBin,
-        args: [
-          '-hide_banner',
-          '-i', media.path,
-          '-map', `0:${stream.streamIndex}`,
-          '-vn',
-          '-af', `silencedetect=n=${silenceNoiseDb}dB:d=${silenceMinDuration}`,
-          '-f', 'null', '-'
-        ],
-        onChild: c => { activeChild = c; },
-        onStderrTime: sec => {
-          if (totalDur && totalDur > 0) {
-            const pct = Math.min(20, Math.max(5, Math.round(5 + (sec / totalDur) * 15)));
-            onProgress?.({ phase: 'silence', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+    // Phase 1: Silence & pause detection (fast, deterministic, independent; skipped when disabled)
+    if (!shouldSkipSilence) {
+      onProgress?.({ phase: 'silence', percent: 5, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
+      try {
+        const silenceRes = await runFfmpegCapture({
+          ffmpegBin,
+          args: [
+            '-hide_banner',
+            '-i', media.path,
+            '-map', `0:${stream.streamIndex}`,
+            '-vn',
+            '-af', `silencedetect=n=${silenceNoiseDb}dB:d=${silenceMinDuration}`,
+            '-f', 'null', '-'
+          ],
+          onChild: c => { activeChild = c; },
+          onStderrTime: sec => {
+            if (totalDur && totalDur > 0) {
+              const pct = Math.min(20, Math.max(5, Math.round(5 + (sec / totalDur) * 15)));
+              onProgress?.({ phase: 'silence', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+            }
           }
-        }
-      });
-      if (aborted) throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
-      if (silenceRes.exitCode !== 0) {
-        silenceResult.status = 'failed';
-        silenceResult.error = `FFmpeg silencedetect exited with code ${silenceRes.exitCode}.`;
-      } else {
-        const parsed = parseSilenceDetectOutput(silenceRes.stderr, {
-          sourceId: media.id,
-          streamId: stream.id,
-          totalDurationSeconds: totalDur,
-          syncMapping,
-          minPauseSeconds: silenceMinDuration
         });
-        silenceResult.status = 'ok';
-        silenceResult.pauses = parsed.pauses;
-        silenceResult.speechIntervals = parsed.speechIntervals;
+        if (aborted) throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+        if (silenceRes.exitCode !== 0) {
+          silenceResult.status = 'failed';
+          silenceResult.error = `FFmpeg silencedetect exited with code ${silenceRes.exitCode}.`;
+        } else {
+          const parsed = parseSilenceDetectOutput(silenceRes.stderr, {
+            sourceId: media.id,
+            streamId: stream.id,
+            totalDurationSeconds: totalDur,
+            syncMapping,
+            minPauseSeconds: silenceMinDuration
+          });
+          silenceResult.status = 'ok';
+          silenceResult.pauses = parsed.pauses;
+          silenceResult.speechIntervals = parsed.speechIntervals;
+        }
+      } catch (err) {
+        if (aborted || err?.code === 'ABORTED') throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+        silenceResult.status = 'failed';
+        silenceResult.error = err.message;
       }
-    } catch (err) {
-      if (aborted || err?.code === 'ABORTED') throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
-      silenceResult.status = 'failed';
-      silenceResult.error = err.message;
     }
 
     // Phase 2: Built-in FFmpeg whisper.cpp transcription (independent — does not erase silence results on failure)
@@ -632,7 +668,9 @@ export async function runAudioIntelligence({
         ? 'failed'
         : transcriptionResult.status === 'failed' || silenceResult.status === 'failed'
           ? 'partial'
-          : 'complete';
+          : transcriptionResult.status === 'skipped' && (silenceResult.status === 'skipped' || preservedSilence)
+            ? 'skipped'
+            : 'complete';
 
     const doc = {
       schemaVersion: INTELLIGENCE_SCHEMA_VERSION,

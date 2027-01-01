@@ -118,13 +118,12 @@ test('missing optional project configuration is backward compatible and never mu
   assert.equal(report.readOnly, true);
   assert.equal(JSON.stringify(oldProject), snap);
 
-  // Unsupported project.features entries MUST NOT cause the registry to falsely report disabled
-  // while existing runtime code does not read project.features.
+  // Unsupported project.features entries (all except Milestone B's `silence-detection`)
+  // MUST NOT cause the registry to falsely report disabled while runtime does not read them.
   const unsupportedProject = {
     id: 'legacy-with-unused-features',
     name: 'Ignored project.features',
     features: {
-      'silence-detection': false,
       'whisper-transcription': false,
       'visual-analysis': false,
       captions: false,

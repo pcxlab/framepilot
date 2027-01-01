@@ -1,5 +1,10 @@
 import { existsSync } from 'node:fs';
-import { resolveWhisperModelPath } from './audio-intel.mjs';
+import {
+  SILENCE_DETECTION_FEATURE_ID,
+  isSilenceDetectionEnabled,
+  resolveWhisperModelPath
+} from './audio-intel.mjs';
+export { SILENCE_DETECTION_FEATURE_ID, isSilenceDetectionEnabled };
 import {
   CONTENT_UNDERSTANDING_FLAG_ENV,
   isContentUnderstandingEnabled
@@ -282,8 +287,20 @@ function resolveEnabledState(def, { project = null, env = process.env } = {}) {
     return { enabled: false, enabledSource: 'default' };
   }
 
-  // Note: optional features without an active env flag or EDL field do NOT currently read `project.features`
-  // at runtime, so Milestone A intentionally reports only their actual runtime default.
+  // Milestone B pilot: `silence-detection` supports explicit per-project enable/disable via `project.features['silence-detection']`.
+  if (def.id === SILENCE_DETECTION_FEATURE_ID) {
+    const hasExplicit =
+      project?.features &&
+      typeof project.features === 'object' &&
+      typeof project.features[SILENCE_DETECTION_FEATURE_ID] === 'boolean';
+    return {
+      enabled: isSilenceDetectionEnabled(project),
+      enabledSource: hasExplicit ? 'project' : 'default'
+    };
+  }
+
+  // Note: other optional features without an active env flag or EDL field do NOT currently read `project.features`
+  // at runtime, so the registry intentionally reports only their actual runtime default.
   return { enabled: def.defaultEnabled, enabledSource: 'default' };
 }
 
@@ -323,8 +340,10 @@ export function evaluateFeatureEntry(def, { deps, project = null, env = process.
         ? `Disabled by environment flag ${def.envFlag}.`
         : def.envFlag
           ? `Disabled by default (set ${def.envFlag}=1 to enable).`
-          : def.id === 'circular-presenter-border'
-            ? 'Disabled by default in the active EDL.'
+        : def.id === 'circular-presenter-border'
+          ? 'Disabled by default in the active EDL.'
+          : def.id === SILENCE_DETECTION_FEATURE_ID
+            ? 'Disabled for this project. Previously generated results are preserved.'
             : 'Disabled in project configuration.';
   } else {
     status = 'unavailable';

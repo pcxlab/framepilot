@@ -795,14 +795,16 @@ export function computePriorityRanking(rec) {
 /**
  * Generates clear, honest reasons when a recommendation run produces zero suggestions.
  */
-export function buildNoRecommendationReasons({ understanding, project, thresholds }) {
+export function buildNoRecommendationReasons({ understanding, project, thresholds, silenceEnabled = true }) {
   const reasons = [];
   const pauses = (understanding?.audioEvents ?? []).filter(e => e.eventType === 'pause');
   const freezes = understanding?.freezes ?? [];
   const blacks = understanding?.blacks ?? [];
   const captions = understanding?.captions ?? [];
 
-  if (pauses.length === 0) {
+  if (!silenceEnabled && pauses.length === 0) {
+    reasons.push('Silence detection is disabled for this project.');
+  } else if (pauses.length === 0) {
     reasons.push('No pauses exceeded the silence detection threshold.');
   } else {
     const maxPause = Math.max(...pauses.map(p => Number(p.durationSeconds ?? 0)));

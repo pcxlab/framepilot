@@ -3,6 +3,7 @@ import { api } from '../api';
 import type {
   EdlDocument,
   EngineRecommendation,
+  FeatureRegistryEntry,
   IntelligenceDocument,
   IntelligenceJobStatus,
   Project,
@@ -55,6 +56,7 @@ export function IntelligenceView({
   const [notice, setNotice] = useState<string | null>(null);
 
   const [intelligence, setIntelligence] = useState<IntelligenceDocument | null>(null);
+  const [silenceFeature, setSilenceFeature] = useState<FeatureRegistryEntry | null>(null);
   const [job, setJob] = useState<IntelligenceJobStatus | null>(null);
   const [modelAvailable, setModelAvailable] = useState<boolean>(false);
   const [recStatus, setRecStatus] = useState<RecommendationStatusResponse | null>(null);
@@ -85,15 +87,17 @@ export function IntelligenceView({
   const refreshAll = useCallback(async () => {
     setError(null);
     try {
-      const [intelRes, statusRes, rStatusRes, propRes] = await Promise.all([
+      const [intelRes, statusRes, featRes, rStatusRes, propRes] = await Promise.all([
         api.getIntelligence(),
         api.getIntelligenceStatus(),
+        api.getFeatures().catch(() => null),
         api.getRecommendStatus(),
         api.getProposals()
       ]);
       setIntelligence(intelRes.intelligence);
       setJob(statusRes.activeJob);
       setModelAvailable(statusRes.modelAvailable);
+      setSilenceFeature(featRes?.features.find(f => f.id === 'silence-detection') ?? null);
       setRecStatus(rStatusRes);
       setProposals(propRes.proposals ?? []);
 
@@ -158,12 +162,37 @@ export function IntelligenceView({
     }
   }
 
+  async function handleToggleSilenceDetection(enabled: boolean) {
+    setBusyAction(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.setSilenceDetectionEnabled(enabled);
+      setSilenceFeature(res.feature ?? res.features.find(f => f.id === 'silence-detection') ?? null);
+      setNotice(
+        enabled
+          ? 'Silence detection enabled. Previously generated results remain intact.'
+          : 'Silence detection disabled. Previously generated results remain preserved and read-only.'
+      );
+      await onProjectUpdated();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyAction(false);
+    }
+  }
+
   async function handleRunAudio() {
     setBusyAction(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.runAudioIntelligence();
+      const silenceEnabled = silenceFeature ? silenceFeature.enabled : true;
+      const payload: Record<string, unknown> = {};
+      if (!modelAvailable && silenceEnabled) {
+        payload.skipTranscription = true;
+      }
+      const res = await api.runAudioIntelligence(payload);
       setJob(res.job);
     } catch (err) {
       setError((err as Error).message);
@@ -401,8 +430,19 @@ export function IntelligenceView({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={busyAction || isJobRunning || !project.media.length || !modelAvailable}
-                title={modelAvailable ? 'Run local FFmpeg whisper.cpp + silence analysis' : 'Whisper model not found on disk'}
+                disabled={
+                  busyAction ||
+                  isJobRunning ||
+                  !project.media.length ||
+                  (!modelAvailable && !(silenceFeature?.ready ?? true))
+                }
+                title={
+                  !modelAvailable && !(silenceFeature?.ready ?? true)
+                    ? 'Enable silence detection or install Whisper model to run audio analysis'
+                    : modelAvailable
+                      ? 'Run local audio analysis'
+                      : 'Run silence detection (Whisper model not installed)'
+                }
                 onClick={() => void handleRunAudio()}
               >
                 <AudioIcon size={14} />
@@ -634,13 +674,50 @@ export function IntelligenceView({
                 Measured silence/speech intervals · Sync: {intelligence?.syncMapping?.verificationState ?? 'unavailable'}
               </span>
             </div>
+            {silenceFeature && (
+              <div className="intel-actions-row">
+                <span className={`mini-pill ${silenceFeature.ready ? 'pill-selected' : 'pill-muted'}`}>
+                  Silence detection: {silenceFeature.status.replace(/_/g, ' ')}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={busyAction || isJobRunning}
+                  onClick={() => void handleToggleSilenceDetection(!silenceFeature.enabled)}
+                >
+                  {silenceFeature.enabled ? 'Disable silence detection' : 'Enable silence detection'}
+                </button>
+              </div>
+            )}
           </div>
+
+          {silenceFeature && !silenceFeature.enabled && (
+            <div className="intel-notice-banner">
+              <AlertIcon size={14} />
+              <span>
+                Silence detection is disabled for this project. New silence scans will be skipped.
+                {(intelligence?.silence?.pauses?.length ?? 0) > 0
+                  ? ' Showing previously generated results (read-only).'
+                  : ' No previously generated silence results exist.'}
+              </span>
+            </div>
+          )}
+          {silenceFeature && silenceFeature.enabled && !silenceFeature.available && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>{silenceFeature.reason}</span>
+            </div>
+          )}
 
           {!overview.audioAvailable ? (
             <div className="empty-state">
               <AudioIcon size={24} className="empty-icon-svg" />
-              <h3>No audio analysis available</h3>
-              <p>Run audio analysis from the Overview tab to inspect pauses, speech activity, and audio discontinuities.</p>
+              <h3>{silenceFeature && !silenceFeature.enabled ? 'Silence detection disabled' : 'No audio analysis available'}</h3>
+              <p>
+                {silenceFeature && !silenceFeature.enabled
+                  ? 'Re-enable silence detection to run a new FFmpeg silencedetect scan.'
+                  : 'Run audio analysis from the Overview tab to inspect pauses, speech activity, and audio discontinuities.'}
+              </p>
             </div>
           ) : (
             <div className="intel-list">
