@@ -273,9 +273,23 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     return idx;
   };
 
+  // Honor segment scaleMode ('cover' crops cleanly without letterboxing; 'contain' preserves full frame with pad)
+  const baseSrcIn = roundSec(baseVideoSeg.video.sourceIn ?? 0);
+  const baseSrcOut = roundSec(
+    baseVideoSeg.video.sourceOut != null && baseVideoSeg.video.sourceOut > baseSrcIn
+      ? baseVideoSeg.video.sourceOut
+      : baseSrcIn + totalDur
+  );
+  const baseScaleFilter =
+    baseVideoSeg.video.scaleMode === 'cover'
+      ? `scale=${outW}:${outH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${outW}:${outH}`
+      : `scale=${outW}:${outH}:force_original_aspect_ratio=decrease:out_range=tv:out_color_matrix=bt709,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`;
+  const baseTrimFilter = baseSrcIn > 0 ? `trim=${baseSrcIn}:${baseSrcOut},setpts=PTS-STARTPTS,` : '';
+  const baseEndTrim = baseSrcIn > 0 ? `,trim=0:${totalDur},setpts=PTS-STARTPTS` : `,trim=0:${totalDur},setpts=PTS-STARTPTS`;
+
   // Standard tv-range BT.709 yuv420p output normalization for universal compatibility
   const filterParts = [
-    `[0:${baseVideoSeg.video.streamIndex}]scale=${outW}:${outH}:force_original_aspect_ratio=decrease:out_range=tv:out_color_matrix=bt709,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=0.25,trim=0:${totalDur},setpts=PTS-STARTPTS[base0]`
+    `[0:${baseVideoSeg.video.streamIndex}]${baseTrimFilter}${baseScaleFilter},setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=0.25${baseEndTrim}[base0]`
   ];
 
   const {
@@ -314,6 +328,12 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
   let hasAudio = false;
   if (baseAudioSeg) {
     const aIdx = getInputIndex(baseAudioSeg.audio.mediaId);
+    const aSrcIn = roundSec(baseAudioSeg.audio.sourceIn ?? 0);
+    const aSrcOut = roundSec(
+      baseAudioSeg.audio.sourceOut != null && baseAudioSeg.audio.sourceOut > aSrcIn
+        ? baseAudioSeg.audio.sourceOut
+        : aSrcIn + totalDur
+    );
     const loudnorm = options.normalizeAudio
       ? `,loudnorm=I=${options.targetLufs}:TP=${options.targetTruePeak}:LRA=${options.targetLra},aresample=${audioRate}`
       : '';
@@ -321,8 +341,9 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
       typeof baseAudioSeg.audio.gainDb === 'number' && baseAudioSeg.audio.gainDb !== 0
         ? `,volume=${baseAudioSeg.audio.gainDb}dB`
         : '';
+    const aTrimExpr = aSrcIn > 0 ? `atrim=${aSrcIn}:${aSrcOut}` : `atrim=0:${totalDur}`;
     filterParts.push(
-      `[${aIdx}:${baseAudioSeg.audio.streamIndex}]atrim=0:${totalDur},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter}${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+      `[${aIdx}:${baseAudioSeg.audio.streamIndex}]${aTrimExpr},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter}${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
     );
     hasAudio = true;
   }

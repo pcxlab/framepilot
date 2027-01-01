@@ -730,3 +730,42 @@ test('executeRenderJob handles explicit gap segments and muted audio sections wi
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('continuous-base honours scaleMode cover and non-zero sourceIn/sourceOut trims', () => {
+  const project = {
+    id: 'p-cover',
+    name: 'Cover Trim Test',
+    media: [
+      { id: 'm1', name: 'src.mp4', path: '/tmp/src.mp4', durationSeconds: 20, streams: [{ id: 'v0', streamIndex: 0, type: 'video', enabled: true }, { id: 'a1', streamIndex: 1, type: 'audio', enabled: true }] }
+    ],
+    edl: {
+      version: 1,
+      edlHash: 'cover123',
+      totalDurationSeconds: 5,
+      output: { width: 720, height: 1280, frameRate: 30, videoCodec: 'libx264', audioCodec: 'aac', audioSampleRate: 48000, audioChannels: 1, audioChannelLayout: 'mono' },
+      segments: [
+        {
+          id: 's1',
+          timelineIn: 0,
+          timelineOut: 5,
+          video: { mediaId: 'm1', streamId: 'v0', streamIndex: 0, sourceIn: 6, sourceOut: 11, scaleMode: 'cover' },
+          presenter: null,
+          audio: { mediaId: 'm1', streamId: 'a1', streamIndex: 1, sourceIn: 6, sourceOut: 11, muted: false },
+          transitionIn: { type: 'none', durationSeconds: 0 }
+        }
+      ]
+    }
+  };
+  const coverPlan = buildRenderPlan(project, { normalizeAudio: false });
+  assert.equal(coverPlan.compositionMode, 'continuous-base');
+  assert.ok(coverPlan.filterGraph.includes('force_original_aspect_ratio=increase'), 'cover must scale with increase');
+  assert.ok(coverPlan.filterGraph.includes('crop=720:1280'), 'cover must crop to target frame');
+  assert.ok(coverPlan.filterGraph.includes('trim=6:11'), 'must honour video sourceIn/sourceOut');
+  assert.ok(coverPlan.filterGraph.includes('atrim=6:11'), 'must honour audio sourceIn/sourceOut');
+
+  const containProj = structuredClone(project);
+  containProj.edl.segments[0].video.scaleMode = 'contain';
+  const containPlan = buildRenderPlan(containProj, { normalizeAudio: false });
+  assert.ok(containPlan.filterGraph.includes('force_original_aspect_ratio=decrease'), 'contain must preserve full frame');
+  assert.ok(containPlan.filterGraph.includes('pad=720:1280'), 'contain must pad cleanly');
+});
