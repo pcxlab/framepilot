@@ -1,0 +1,737 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { classifySyncVerification } from './sync.mjs';
+
+export const INTELLIGENCE_SCHEMA_VERSION = '1.0.0';
+export const DEFAULT_WHISPER_MODEL_FILE = 'ggml-base.en.bin';
+
+export class AudioIntelError extends Error {
+  constructor(message, statusCode = 400, code = 'AUDIO_INTEL_ERROR') {
+    super(message);
+    this.name = 'AudioIntelError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export function resolveDefaultModelsDir() {
+  if (process.env.FRAMEPILOT_MODELS_DIR) {
+    return path.resolve(process.env.FRAMEPILOT_MODELS_DIR);
+  }
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    return path.join(process.env.LOCALAPPDATA, 'FramePilot', 'models');
+  }
+  return path.join(os.homedir(), '.local', 'share', 'FramePilot', 'models');
+}
+
+export function resolveWhisperModelPath(customPath = null) {
+  if (typeof customPath === 'string' && customPath.trim()) {
+    return path.resolve(customPath.trim());
+  }
+  if (typeof process.env.WHISPER_MODEL_PATH === 'string' && process.env.WHISPER_MODEL_PATH.trim()) {
+    return path.resolve(process.env.WHISPER_MODEL_PATH.trim());
+  }
+  return path.join(resolveDefaultModelsDir(), DEFAULT_WHISPER_MODEL_FILE);
+}
+
+export function intelligenceFilePath(workspaceDir, projectId) {
+  return path.join(workspaceDir, projectId, 'intelligence.json');
+}
+
+/**
+ * Selects the best enabled audio stream for transcription/silence analysis:
+ * 1. Explicit sync reference, if enabled and audio.
+ * 2. Primary enabled Audio source.
+ * 3. Any other enabled audio stream (preferring category === 'audio').
+ * Returns null cleanly for video-only projects.
+ */
+export function selectAnalysisAudioSource(project) {
+  const candidates = [];
+  for (const media of project?.media ?? []) {
+    for (const stream of media.streams ?? []) {
+      if (stream.enabled !== false && stream.type === 'audio') {
+        candidates.push({ media, stream });
+      }
+    }
+  }
+  if (candidates.length === 0) return null;
+
+  const explicitRef = candidates.find(c => c.stream.syncReference === true);
+  if (explicitRef) return { ...explicitRef, selectionReason: 'explicit-sync-reference' };
+
+  const primaryAudio = candidates.find(c => c.stream.category === 'audio' && c.stream.priority === 'primary');
+  if (primaryAudio) return { ...primaryAudio, selectionReason: 'primary-audio' };
+
+  const categorizedAudio = candidates.find(c => c.stream.category === 'audio');
+  if (categorizedAudio) return { ...categorizedAudio, selectionReason: 'categorized-audio-fallback' };
+
+  return { ...candidates[0], selectionReason: 'first-enabled-audio-fallback' };
+}
+
+export function computeAudioSourceFingerprint(media, stream) {
+  const payload = {
+    mediaId: media.id,
+    mediaPath: media.path ?? null,
+    sizeBytes: media.sizeBytes ?? null,
+    streamId: stream.id,
+    streamIndex: stream.streamIndex,
+    durationSeconds: stream.durationSeconds ?? media.durationSeconds ?? null,
+    enabled: stream.enabled !== false,
+    category: stream.category ?? null,
+    priority: stream.priority ?? null,
+    syncReference: Boolean(stream.syncReference)
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
+}
+
+/**
+ * Builds sync projection metadata from the current project sync state WITHOUT modifying sync records.
+ */
+export function extractStreamSyncMapping(project, streamId) {
+  const syncState = project?.sync;
+  const res = streamId ? syncState?.results?.[streamId] ?? null : null;
+  if (!res || typeof res.offsetSeconds !== 'number' || !Number.isFinite(res.offsetSeconds)) {
+    return {
+      aligned: false,
+      offsetSeconds: null,
+      status: res?.status ?? 'missing',
+      verificationState: classifySyncVerification(res),
+      manual: Boolean(res?.manual),
+      confidence: res?.confidence ?? 0,
+      referenceStreamId: syncState?.referenceStreamId ?? null,
+      note: 'No verified synchronization offset saved; timeline timestamps remain null until synchronized.'
+    };
+  }
+  return {
+    aligned: true,
+    offsetSeconds: res.offsetSeconds,
+    status: res.status,
+    verificationState: classifySyncVerification(res),
+    manual: Boolean(res.manual),
+    confidence: res.confidence ?? 0,
+    referenceStreamId: res.referenceStreamId ?? syncState?.referenceStreamId ?? null,
+    note:
+      classifySyncVerification(res) === 'manual_unverified'
+        ? 'Timeline timestamps projected from a manually entered, unverified offset.'
+        : null
+  };
+}
+
+/**
+ * Parses FFmpeg 9.0.2 whisper filter NDJSON output (one JSON object per line with `start`/`end` in ms).
+ * Preserves immutable source timestamps and projects timeline timestamps using syncMapping.
+ * Note: FFmpeg 9.0.2 whisper filter emits segment-level timestamps only (word-level arrays are not produced).
+ */
+export function parseWhisperNdjson(rawText, { sourceId, streamId, syncMapping = null, maxDurationSeconds = null } = {}) {
+  if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
+    return { segments: [], wordTimestampsSupported: false };
+  }
+
+  let rawEntries = [];
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) rawEntries = parsed;
+    } catch {
+      rawEntries = [];
+    }
+  } else {
+    for (const line of trimmed.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (!clean) continue;
+      try {
+        const obj = JSON.parse(clean);
+        if (obj && typeof obj === 'object') rawEntries.push(obj);
+      } catch {
+        // Ignore malformed partial line safely
+      }
+    }
+  }
+
+  const offset = syncMapping?.aligned ? syncMapping.offsetSeconds : null;
+  const hasWordArray = rawEntries.some(e => Array.isArray(e.words) && e.words.length > 0);
+  const segments = [];
+
+  for (const entry of rawEntries) {
+    const text = typeof entry.text === 'string' ? entry.text.trim() : '';
+    if (!text) continue;
+    const startMs = Number(entry.start);
+    const endMs = Number(entry.end);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
+
+    let srcStart = roundSec(Math.max(0, startMs / 1000));
+    let srcEnd = roundSec(Math.max(srcStart, endMs / 1000));
+    if (typeof maxDurationSeconds === 'number' && maxDurationSeconds > 0) {
+      srcStart = Math.min(srcStart, roundSec(maxDurationSeconds));
+      srcEnd = Math.min(srcEnd, roundSec(maxDurationSeconds));
+    }
+
+    const seg = {
+      id: `tr-${String(segments.length + 1).padStart(4, '0')}`,
+      sourceId,
+      streamId,
+      text,
+      sourceStartSeconds: srcStart,
+      sourceEndSeconds: srcEnd,
+      durationSeconds: roundSec(Math.max(0, srcEnd - srcStart)),
+      timelineStartSeconds: offset !== null ? roundSec(srcStart + offset) : null,
+      timelineEndSeconds: offset !== null ? roundSec(srcEnd + offset) : null
+    };
+    if (Array.isArray(entry.words) && entry.words.length > 0) {
+      seg.words = entry.words
+        .map(w => {
+          const wStart = Number(w.start);
+          const wEnd = Number(w.end);
+          if (!Number.isFinite(wStart) || !Number.isFinite(wEnd)) return null;
+          const ws = roundSec(Math.max(0, wStart / 1000));
+          const we = roundSec(Math.max(ws, wEnd / 1000));
+          return {
+            text: String(w.text ?? w.word ?? '').trim(),
+            sourceStartSeconds: ws,
+            sourceEndSeconds: we,
+            timelineStartSeconds: offset !== null ? roundSec(ws + offset) : null,
+            timelineEndSeconds: offset !== null ? roundSec(we + offset) : null
+          };
+        })
+        .filter(Boolean);
+    }
+    segments.push(seg);
+  }
+
+  return { segments, wordTimestampsSupported: hasWordArray };
+}
+
+/**
+ * Parses FFmpeg `silencedetect` stderr output into normalized pause and complementary speech intervals.
+ */
+export function parseSilenceDetectOutput(
+  stderr,
+  { sourceId, streamId, totalDurationSeconds = null, syncMapping = null, minPauseSeconds = 0.25 } = {}
+) {
+  const offset = syncMapping?.aligned ? syncMapping.offsetSeconds : null;
+  const pauses = [];
+  let pendingStart = null;
+
+  for (const rawLine of String(stderr ?? '').split(/\r?\n/)) {
+    const startMatch = rawLine.match(/silence_start:\s*(-?\d+(?:\.\d+)?)/);
+    if (startMatch) {
+      pendingStart = Math.max(0, Number(startMatch[1]));
+      continue;
+    }
+    const endMatch = rawLine.match(/silence_end:\s*(-?\d+(?:\.\d+)?)/);
+    if (endMatch) {
+      const endSec = Math.max(0, Number(endMatch[1]));
+      const startSec = pendingStart !== null ? pendingStart : Math.max(0, endSec - 0);
+      pendingStart = null;
+      const dur = roundSec(Math.max(0, endSec - startSec));
+      if (dur >= minPauseSeconds) {
+        pauses.push({
+          id: `pause-${String(pauses.length + 1).padStart(4, '0')}`,
+          sourceId,
+          streamId,
+          sourceStartSeconds: roundSec(startSec),
+          sourceEndSeconds: roundSec(endSec),
+          durationSeconds: dur,
+          timelineStartSeconds: offset !== null ? roundSec(startSec + offset) : null,
+          timelineEndSeconds: offset !== null ? roundSec(endSec + offset) : null
+        });
+      }
+    }
+  }
+
+  // Handle trailing silence running through end of recording
+  if (pendingStart !== null && typeof totalDurationSeconds === 'number' && totalDurationSeconds > pendingStart) {
+    const dur = roundSec(totalDurationSeconds - pendingStart);
+    if (dur >= minPauseSeconds) {
+      pauses.push({
+        id: `pause-${String(pauses.length + 1).padStart(4, '0')}`,
+        sourceId,
+        streamId,
+        sourceStartSeconds: roundSec(pendingStart),
+        sourceEndSeconds: roundSec(totalDurationSeconds),
+        durationSeconds: dur,
+        timelineStartSeconds: offset !== null ? roundSec(pendingStart + offset) : null,
+        timelineEndSeconds: offset !== null ? roundSec(totalDurationSeconds + offset) : null
+      });
+    }
+  }
+
+  // Derive complementary speech intervals inside [0, totalDurationSeconds]
+  const speechIntervals = [];
+  if (typeof totalDurationSeconds === 'number' && totalDurationSeconds > 0) {
+    let cursor = 0;
+    for (const p of pauses) {
+      if (p.sourceStartSeconds > cursor + 0.05) {
+        const sStart = roundSec(cursor);
+        const sEnd = roundSec(p.sourceStartSeconds);
+        speechIntervals.push({
+          id: `speech-${String(speechIntervals.length + 1).padStart(4, '0')}`,
+          sourceId,
+          streamId,
+          sourceStartSeconds: sStart,
+          sourceEndSeconds: sEnd,
+          durationSeconds: roundSec(sEnd - sStart),
+          timelineStartSeconds: offset !== null ? roundSec(sStart + offset) : null,
+          timelineEndSeconds: offset !== null ? roundSec(sEnd + offset) : null
+        });
+      }
+      cursor = Math.max(cursor, p.sourceEndSeconds);
+    }
+    if (cursor < totalDurationSeconds - 0.05) {
+      const sStart = roundSec(cursor);
+      const sEnd = roundSec(totalDurationSeconds);
+      speechIntervals.push({
+        id: `speech-${String(speechIntervals.length + 1).padStart(4, '0')}`,
+        sourceId,
+        streamId,
+        sourceStartSeconds: sStart,
+        sourceEndSeconds: sEnd,
+        durationSeconds: roundSec(sEnd - sStart),
+        timelineStartSeconds: offset !== null ? roundSec(sStart + offset) : null,
+        timelineEndSeconds: offset !== null ? roundSec(sEnd + offset) : null
+      });
+    }
+  }
+
+  return { pauses, speechIntervals };
+}
+
+/**
+ * Re-projects immutable source timestamps onto the current project timeline using live sync offsets
+ * WITHOUT re-running transcription. Never mutates sourceStartSeconds/sourceEndSeconds.
+ */
+export function projectIntelligenceToTimeline(intelligence, project) {
+  if (!intelligence || typeof intelligence !== 'object') return intelligence;
+  const streamId = intelligence.audioSource?.streamId ?? null;
+  if (!streamId) return intelligence;
+
+  const mapping = extractStreamSyncMapping(project, streamId);
+  const offset = mapping.aligned ? mapping.offsetSeconds : null;
+
+  const projectInterval = item => ({
+    ...item,
+    timelineStartSeconds: offset !== null ? roundSec(item.sourceStartSeconds + offset) : null,
+    timelineEndSeconds: offset !== null ? roundSec(item.sourceEndSeconds + offset) : null,
+    ...(Array.isArray(item.words)
+      ? {
+          words: item.words.map(w => ({
+            ...w,
+            timelineStartSeconds: offset !== null ? roundSec(w.sourceStartSeconds + offset) : null,
+            timelineEndSeconds: offset !== null ? roundSec(w.sourceEndSeconds + offset) : null
+          }))
+        }
+      : {})
+  });
+
+  const staleness = evaluateIntelligenceStaleness(intelligence, project);
+
+  return {
+    ...intelligence,
+    syncMapping: mapping,
+    stale: staleness.stale,
+    staleReason: staleness.reason,
+    transcription: intelligence.transcription
+      ? {
+          ...intelligence.transcription,
+          segments: (intelligence.transcription.segments ?? []).map(projectInterval)
+        }
+      : null,
+    silence: intelligence.silence
+      ? {
+          ...intelligence.silence,
+          pauses: (intelligence.silence.pauses ?? []).map(projectInterval),
+          speechIntervals: (intelligence.silence.speechIntervals ?? []).map(projectInterval)
+        }
+      : null
+  };
+}
+
+/**
+ * Detects whether the underlying audio source or relevant stream configuration changed.
+ * Changing sync offsets does NOT mark transcription stale (timeline projection updates live).
+ */
+export function evaluateIntelligenceStaleness(intelligence, project) {
+  if (!intelligence || !intelligence.audioSource) {
+    return { stale: false, reason: null };
+  }
+  if (intelligence.status === 'no_audio') {
+    const current = selectAnalysisAudioSource(project);
+    if (current) {
+      return { stale: true, reason: 'An enabled audio source is now available; run audio intelligence.' };
+    }
+    return { stale: false, reason: null };
+  }
+  const current = selectAnalysisAudioSource(project);
+  if (!current) {
+    return { stale: true, reason: 'Previously analyzed audio source is no longer enabled or present.' };
+  }
+  const currentFp = computeAudioSourceFingerprint(current.media, current.stream);
+  if (currentFp !== intelligence.audioSource.fingerprint) {
+    return {
+      stale: true,
+      reason:
+        current.stream.id !== intelligence.audioSource.streamId
+          ? `Preferred audio source changed from ${intelligence.audioSource.mediaName} #${intelligence.audioSource.streamIndex} to ${current.media.name} #${current.stream.streamIndex}.`
+          : 'Underlying audio source metadata or configuration changed.'
+    };
+  }
+  return { stale: false, reason: null };
+}
+
+export async function loadProjectIntelligence(workspaceDir, project) {
+  if (!project?.id) return null;
+  const fp = intelligenceFilePath(workspaceDir, project.id);
+  try {
+    const raw = await fs.readFile(fp, 'utf8');
+    const parsed = JSON.parse(raw);
+    return projectIntelligenceToTimeline(parsed, project);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveProjectIntelligence(workspaceDir, projectId, data) {
+  const dir = path.join(workspaceDir, projectId);
+  await fs.mkdir(dir, { recursive: true });
+  const fp = intelligenceFilePath(workspaceDir, projectId);
+  // Preserve visualAnalysis when audio-only writers save without passing it
+  let payload = data;
+  if (data && !Object.prototype.hasOwnProperty.call(data, 'visualAnalysis')) {
+    try {
+      const existing = JSON.parse(await fs.readFile(fp, 'utf8'));
+      if (existing?.visualAnalysis !== undefined) {
+        payload = { ...data, visualAnalysis: existing.visualAnalysis };
+      }
+    } catch {
+      // No existing sidecar yet
+    }
+  }
+  const tmp = `${fp}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
+  await fs.rename(tmp, fp);
+  return payload;
+}
+
+/**
+ * Runs local FFmpeg silence detection and built-in whisper.cpp transcription independently,
+ * storing results in `workspace/<projectId>/intelligence.json` without touching `project.json`, `edl`, or `sync`.
+ */
+export async function runAudioIntelligence({
+  project,
+  workspaceDir,
+  modelPath = null,
+  language = 'en',
+  useGpu = false,
+  queueSeconds = 15,
+  maxLen = 0,
+  silenceNoiseDb = -35,
+  silenceMinDuration = 0.35,
+  signal = null,
+  onProgress = null,
+  ffmpegBin = 'ffmpeg',
+  skipTranscription = false
+}) {
+  if (!project?.id) {
+    throw new AudioIntelError('Project ID is required.', 400, 'NO_PROJECT');
+  }
+
+  const startedAt = new Date().toISOString();
+  const selection = selectAnalysisAudioSource(project);
+
+  // Gracefully handle video-only projects
+  if (!selection) {
+    const doc = {
+      schemaVersion: INTELLIGENCE_SCHEMA_VERSION,
+      projectId: project.id,
+      status: 'no_audio',
+      analyzedAt: startedAt,
+      audioSource: null,
+      syncMapping: null,
+      model: null,
+      transcription: {
+        status: 'skipped',
+        error: null,
+        wordTimestampsSupported: false,
+        timestampPrecision: null,
+        segments: []
+      },
+      silence: {
+        status: 'skipped',
+        error: null,
+        noiseThresholdDb: silenceNoiseDb,
+        minDurationSeconds: silenceMinDuration,
+        pauses: [],
+        speechIntervals: []
+      },
+      stale: false,
+      staleReason: null
+    };
+    await saveProjectIntelligence(workspaceDir, project.id, doc);
+    return doc;
+  }
+
+  const { media, stream, selectionReason } = selection;
+  if (!media.path) {
+    throw new AudioIntelError(`Source file path missing for ${media.name}.`, 400, 'MISSING_MEDIA_PATH');
+  }
+  try {
+    const stat = await fs.stat(media.path);
+    if (!stat.isFile() || stat.size <= 0) throw new Error('File is empty or not a regular file.');
+  } catch (err) {
+    throw new AudioIntelError(`Source file unavailable for ${media.name}: ${err.message}`, 400, 'MISSING_SOURCE_FILE');
+  }
+
+  const totalDur = stream.durationSeconds ?? media.durationSeconds ?? null;
+  const syncMapping = extractStreamSyncMapping(project, stream.id);
+  const resolvedModelPath = resolveWhisperModelPath(modelPath);
+  const tempWhisperOut = path.join(workspaceDir, project.id, `.tmp-${randomUUID()}.whisper.json`);
+
+  let activeChild = null;
+  let aborted = false;
+  const onAbort = () => {
+    aborted = true;
+    if (activeChild && !activeChild.killed) {
+      activeChild.kill('SIGKILL');
+    }
+  };
+  if (signal) {
+    if (signal.aborted) {
+      throw new AudioIntelError('Audio intelligence cancelled before start.', 499, 'ABORTED');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  const silenceResult = {
+    status: 'pending',
+    error: null,
+    noiseThresholdDb: silenceNoiseDb,
+    minDurationSeconds: silenceMinDuration,
+    pauses: [],
+    speechIntervals: []
+  };
+
+  const transcriptionResult = {
+    status: skipTranscription ? 'skipped' : 'pending',
+    error: null,
+    wordTimestampsSupported: false,
+    timestampPrecision: 'milliseconds (segment-level)',
+    segments: []
+  };
+
+  try {
+    await fs.mkdir(path.join(workspaceDir, project.id), { recursive: true });
+
+    // Phase 1: Silence & pause detection (fast, deterministic, independent)
+    onProgress?.({ phase: 'silence', percent: 5, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
+    try {
+      const silenceRes = await runFfmpegCapture({
+        ffmpegBin,
+        args: [
+          '-hide_banner',
+          '-i', media.path,
+          '-map', `0:${stream.streamIndex}`,
+          '-vn',
+          '-af', `silencedetect=n=${silenceNoiseDb}dB:d=${silenceMinDuration}`,
+          '-f', 'null', '-'
+        ],
+        onChild: c => { activeChild = c; },
+        onStderrTime: sec => {
+          if (totalDur && totalDur > 0) {
+            const pct = Math.min(20, Math.max(5, Math.round(5 + (sec / totalDur) * 15)));
+            onProgress?.({ phase: 'silence', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+          }
+        }
+      });
+      if (aborted) throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+      if (silenceRes.exitCode !== 0) {
+        silenceResult.status = 'failed';
+        silenceResult.error = `FFmpeg silencedetect exited with code ${silenceRes.exitCode}.`;
+      } else {
+        const parsed = parseSilenceDetectOutput(silenceRes.stderr, {
+          sourceId: media.id,
+          streamId: stream.id,
+          totalDurationSeconds: totalDur,
+          syncMapping,
+          minPauseSeconds: silenceMinDuration
+        });
+        silenceResult.status = 'ok';
+        silenceResult.pauses = parsed.pauses;
+        silenceResult.speechIntervals = parsed.speechIntervals;
+      }
+    } catch (err) {
+      if (aborted || err?.code === 'ABORTED') throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+      silenceResult.status = 'failed';
+      silenceResult.error = err.message;
+    }
+
+    // Phase 2: Built-in FFmpeg whisper.cpp transcription (independent — does not erase silence results on failure)
+    if (!skipTranscription) {
+      onProgress?.({ phase: 'transcribing', percent: 20, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
+      try {
+        await assertValidModelFile(resolvedModelPath);
+
+        const filterParts = [
+          `model='${escapeFilterPath(resolvedModelPath)}'`,
+          `language=${language}`,
+          `use_gpu=${useGpu ? 'true' : 'false'}`,
+          `queue=${Math.max(3, Math.round(Number(queueSeconds) || 15))}`,
+          `format=json`,
+          `destination='${escapeFilterPath(tempWhisperOut)}'`
+        ];
+        if (maxLen > 0) filterParts.push(`max_len=${Math.round(maxLen)}`);
+
+        const whisperRes = await runFfmpegCapture({
+          ffmpegBin,
+          args: [
+            '-y', '-hide_banner',
+            '-i', media.path,
+            '-map', `0:${stream.streamIndex}`,
+            '-vn',
+            '-af', `whisper=${filterParts.join(':')}`,
+            '-f', 'null', '-'
+          ],
+          onChild: c => { activeChild = c; },
+          onStderrTime: sec => {
+            if (totalDur && totalDur > 0) {
+              const pct = Math.min(98, Math.max(20, Math.round(20 + (sec / totalDur) * 78)));
+              onProgress?.({ phase: 'transcribing', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+            }
+          }
+        });
+        if (aborted) throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+        if (whisperRes.exitCode !== 0) {
+          transcriptionResult.status = 'failed';
+          transcriptionResult.error = `FFmpeg whisper exited with code ${whisperRes.exitCode}: ${whisperRes.stderr.trim().slice(-400)}`;
+        } else {
+          const rawJson = await fs.readFile(tempWhisperOut, 'utf8').catch(() => '');
+          const parsed = parseWhisperNdjson(rawJson, {
+            sourceId: media.id,
+            streamId: stream.id,
+            syncMapping,
+            maxDurationSeconds: totalDur
+          });
+          transcriptionResult.status = 'ok';
+          transcriptionResult.segments = parsed.segments;
+          transcriptionResult.wordTimestampsSupported = parsed.wordTimestampsSupported;
+        }
+      } catch (err) {
+        if (aborted || err?.code === 'ABORTED') throw new AudioIntelError('Audio intelligence cancelled by user.', 499, 'ABORTED');
+        transcriptionResult.status = 'failed';
+        transcriptionResult.error = err.message;
+      }
+    }
+
+    const overallStatus =
+      transcriptionResult.status === 'failed' && silenceResult.status === 'failed'
+        ? 'failed'
+        : transcriptionResult.status === 'failed' || silenceResult.status === 'failed'
+          ? 'partial'
+          : 'complete';
+
+    const doc = {
+      schemaVersion: INTELLIGENCE_SCHEMA_VERSION,
+      projectId: project.id,
+      status: overallStatus,
+      analyzedAt: new Date().toISOString(),
+      audioSource: {
+        mediaId: media.id,
+        mediaName: media.name,
+        streamId: stream.id,
+        streamIndex: stream.streamIndex,
+        sourceLabel: stream.sourceLabel ?? null,
+        category: stream.category ?? null,
+        priority: stream.priority ?? null,
+        syncReference: Boolean(stream.syncReference),
+        selectionReason,
+        durationSeconds: totalDur,
+        sampleRate: stream.sampleRate ?? null,
+        channels: stream.channels ?? null,
+        channelLayout: stream.channelLayout ?? null,
+        fingerprint: computeAudioSourceFingerprint(media, stream)
+      },
+      syncMapping,
+      model: skipTranscription
+        ? null
+        : {
+            engine: 'ffmpeg-whisper.cpp',
+            file: path.basename(resolvedModelPath),
+            path: resolvedModelPath,
+            language,
+            useGpu: Boolean(useGpu),
+            queueSeconds: Math.max(3, Math.round(Number(queueSeconds) || 15)),
+            maxLen: maxLen > 0 ? Math.round(maxLen) : 0
+          },
+      transcription: transcriptionResult,
+      silence: silenceResult,
+      stale: false,
+      staleReason: null
+    };
+
+    await saveProjectIntelligence(workspaceDir, project.id, doc);
+    onProgress?.({ phase: 'complete', percent: 100, currentTimeSeconds: totalDur ?? 0, totalDurationSeconds: totalDur });
+    return doc;
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+    activeChild = null;
+    await fs.rm(tempWhisperOut, { force: true }).catch(() => {});
+  }
+}
+
+export async function assertValidModelFile(modelPath) {
+  if (!modelPath || !existsSync(modelPath)) {
+    throw new AudioIntelError(
+      `Whisper model not found at "${modelPath}". Place ${DEFAULT_WHISPER_MODEL_FILE} in ${resolveDefaultModelsDir()} or set FRAMEPILOT_MODELS_DIR / WHISPER_MODEL_PATH.`,
+      400,
+      'MODEL_MISSING'
+    );
+  }
+  const stat = await fs.stat(modelPath);
+  if (!stat.isFile() || stat.size < 1_000_000) {
+    throw new AudioIntelError(
+      `Whisper model file at "${modelPath}" appears invalid or truncated (${stat.size} bytes).`,
+      400,
+      'MODEL_INVALID'
+    );
+  }
+}
+
+function escapeFilterPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/:/g, '\\:');
+}
+
+function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    onChild?.(child);
+    let stderr = '';
+    const MAX_STDERR = 4 * 1024 * 1024;
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => {
+      if (stderr.length < MAX_STDERR) {
+        stderr += chunk;
+      }
+      if (onStderrTime) {
+        const matches = chunk.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g);
+        if (matches && matches.length > 0) {
+          const last = matches[matches.length - 1];
+          const m = last.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (m) {
+            const sec = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+            if (Number.isFinite(sec)) onStderrTime(sec);
+          }
+        }
+      }
+    });
+    child.on('error', err => reject(new AudioIntelError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR')));
+    child.on('close', code => resolve({ exitCode: code, stderr }));
+  });
+}
+
+function roundSec(val) {
+  return Number(Number(val).toFixed(3));
+}

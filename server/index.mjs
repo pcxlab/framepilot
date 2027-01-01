@@ -54,6 +54,21 @@ import {
   resolveGraphicPixelCoords,
   suggestProjectGraphics
 } from './graphics-author.mjs';
+import {
+  AudioIntelError,
+  DEFAULT_WHISPER_MODEL_FILE,
+  loadProjectIntelligence,
+  resolveDefaultModelsDir,
+  resolveWhisperModelPath,
+  runAudioIntelligence
+} from './audio-intel.mjs';
+import {
+  DEFAULT_VISUAL_PARAMS,
+  VisualIntelError,
+  projectVisualAnalysisToTimeline,
+  runVisualIntelligence
+} from './visual-intel.mjs';
+import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workspace = path.join(root, 'workspace');
@@ -72,6 +87,11 @@ await saveProjectSnapshot(project);
 
 let activeRender = null;
 let activeRenderAbort = null;
+
+let activeIntelJob = null;
+let activeIntelAbort = null;
+
+const getPublicIntelState = () => (activeIntelJob ? { ...activeIntelJob } : null);
 
 const getPublicRenderState = () => {
   if (!activeRender) return null;
@@ -680,6 +700,220 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { activeRender: getPublicRenderState() });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/intelligence') {
+      const rawIntel = await loadProjectIntelligence(workspace, project);
+      const intelligence = rawIntel?.visualAnalysis
+        ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
+        : rawIntel;
+      return send(res, 200, { intelligence });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/status') {
+      const modelPath = resolveWhisperModelPath();
+      return send(res, 200, {
+        activeJob: getPublicIntelState(),
+        modelsDir: resolveDefaultModelsDir(),
+        defaultModelFile: DEFAULT_WHISPER_MODEL_FILE,
+        defaultModelPath: modelPath,
+        modelAvailable: existsSync(modelPath)
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/visual/status') {
+      return send(res, 200, {
+        activeJob: getPublicIntelState(),
+        defaults: DEFAULT_VISUAL_PARAMS
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/visual/run') {
+      if (activeIntelJob && activeIntelJob.status === 'running') {
+        return send(res, 409, {
+          error: `An intelligence job (${activeIntelJob.kind ?? 'audio'}) is already running (${activeIntelJob.percent}% complete). Wait or cancel it first.`,
+          activeJob: getPublicIntelState()
+        });
+      }
+      const body = await readJson(req);
+      const jobId = randomUUID();
+      const targetProjectId = project.id;
+      const working = structuredClone(project);
+      const abortController = new AbortController();
+      activeIntelAbort = abortController;
+
+      activeIntelJob = {
+        id: jobId,
+        kind: 'visual',
+        projectId: targetProjectId,
+        status: 'running',
+        phase: 'preparing',
+        percent: 0,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: null,
+        error: null,
+        intelligenceStatus: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+
+      const snapshotJob = getPublicIntelState();
+      void runVisualIntelligence({
+        project: working,
+        workspaceDir: workspace,
+        includeSecondary: body.includeSecondary === true,
+        extractKeyframes: body.extractKeyframes !== false,
+        rawParams: body.params ?? body,
+        signal: abortController.signal,
+        onProgress: progress => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          activeIntelJob = {
+            ...activeIntelJob,
+            phase: progress.phase,
+            percent: progress.percent,
+            currentTimeSeconds: progress.currentTimeSeconds,
+            totalDurationSeconds: progress.totalDurationSeconds
+          };
+        }
+      })
+        .then(doc => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const vStatus = doc.visualAnalysis?.status ?? 'complete';
+          activeIntelJob = {
+            ...activeIntelJob,
+            status: vStatus === 'failed' ? 'failed' : 'completed',
+            phase: vStatus === 'failed' ? 'failed' : 'complete',
+            percent: 100,
+            intelligenceStatus: vStatus,
+            error: doc.visualAnalysis?.error ?? null,
+            finishedAt: new Date().toISOString()
+          };
+        })
+        .catch(err => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const cancelled = err?.code === 'ABORTED';
+          activeIntelJob = {
+            ...activeIntelJob,
+            status: cancelled ? 'cancelled' : 'failed',
+            phase: cancelled ? 'cancelled' : 'failed',
+            error: err?.message ?? 'Visual intelligence failed.',
+            finishedAt: new Date().toISOString()
+          };
+        })
+        .finally(() => {
+          if (activeIntelAbort === abortController) {
+            activeIntelAbort = null;
+          }
+        });
+
+      return send(res, 202, { job: snapshotJob });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/audio/run') {
+      if (activeIntelJob && activeIntelJob.status === 'running' && activeIntelJob.projectId === project.id) {
+        return send(res, 409, {
+          error: `Audio intelligence is already running for this project (${activeIntelJob.percent}% complete).`,
+          activeJob: getPublicIntelState()
+        });
+      }
+      if (activeIntelJob && activeIntelJob.status === 'running') {
+        return send(res, 409, {
+          error: `Another audio intelligence job is currently running (${activeIntelJob.percent}% complete). Wait or cancel it first.`,
+          activeJob: getPublicIntelState()
+        });
+      }
+
+      const body = await readJson(req);
+      const jobId = randomUUID();
+      const targetProjectId = project.id;
+      const working = structuredClone(project);
+      const abortController = new AbortController();
+      activeIntelAbort = abortController;
+
+      activeIntelJob = {
+        id: jobId,
+        kind: 'audio',
+        projectId: targetProjectId,
+        status: 'running',
+        phase: 'preparing',
+        percent: 0,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: null,
+        error: null,
+        intelligenceStatus: null,
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+
+      const snapshotJob = getPublicIntelState();
+      void runAudioIntelligence({
+        project: working,
+        workspaceDir: workspace,
+        modelPath: body.modelPath ?? null,
+        language: typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'en',
+        useGpu: body.useGpu === true,
+        queueSeconds: body.queueSeconds,
+        maxLen: body.maxLen != null ? Number(body.maxLen) : 0,
+        silenceNoiseDb: body.silenceNoiseDb != null ? Number(body.silenceNoiseDb) : -35,
+        silenceMinDuration: body.silenceMinDuration != null ? Number(body.silenceMinDuration) : 0.35,
+        skipTranscription: body.skipTranscription === true,
+        signal: abortController.signal,
+        onProgress: progress => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          activeIntelJob = {
+            ...activeIntelJob,
+            phase: progress.phase,
+            percent: progress.percent,
+            currentTimeSeconds: progress.currentTimeSeconds,
+            totalDurationSeconds: progress.totalDurationSeconds
+          };
+        }
+      })
+        .then(doc => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          activeIntelJob = {
+            ...activeIntelJob,
+            status: doc.status === 'failed' ? 'failed' : 'completed',
+            phase: doc.status === 'failed' ? 'failed' : 'complete',
+            percent: 100,
+            intelligenceStatus: doc.status,
+            error:
+              doc.status === 'failed'
+                ? [doc.transcription?.error, doc.silence?.error].filter(Boolean).join(' | ') || 'Audio intelligence failed.'
+                : null,
+            finishedAt: new Date().toISOString()
+          };
+        })
+        .catch(err => {
+          if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const cancelled = err?.code === 'ABORTED';
+          activeIntelJob = {
+            ...activeIntelJob,
+            status: cancelled ? 'cancelled' : 'failed',
+            phase: cancelled ? 'cancelled' : 'failed',
+            error: err?.message ?? 'Audio intelligence failed.',
+            finishedAt: new Date().toISOString()
+          };
+        })
+        .finally(() => {
+          if (activeIntelAbort === abortController) {
+            activeIntelAbort = null;
+          }
+        });
+
+      return send(res, 202, { job: snapshotJob });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/cancel') {
+      if (!activeIntelJob || activeIntelJob.status !== 'running' || !activeIntelAbort) {
+        return send(res, 409, { error: 'No audio intelligence job is currently running.' });
+      }
+      activeIntelAbort.abort();
+      activeIntelJob = {
+        ...activeIntelJob,
+        phase: 'cancelling'
+      };
+      return send(res, 200, { activeJob: getPublicIntelState() });
+    }
+
     const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/video$/);
     if ((req.method === 'GET' || req.method === 'HEAD') && deliverableVideoMatch) {
       const deliverableId = decodeURIComponent(deliverableVideoMatch[1]);
@@ -715,7 +949,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {
@@ -891,8 +1125,16 @@ async function cleanupStaleTempFiles(dir) {
         const subDir = path.join(dir, entry.name);
         const subEntries = await fs.readdir(subDir, { withFileTypes: true });
         for (const sub of subEntries) {
-          if (sub.isFile() && sub.name.endsWith('.part')) {
+          if (sub.isFile() && (sub.name.endsWith('.part') || sub.name.endsWith('.whisper.json') || sub.name === 'intelligence.json.tmp')) {
             await fs.rm(path.join(subDir, sub.name), { force: true }).catch(() => {});
+          } else if (sub.isDirectory() && sub.name === 'intelligence-frames') {
+            const kfDir = path.join(subDir, 'intelligence-frames');
+            const kfEntries = await fs.readdir(kfDir, { withFileTypes: true }).catch(() => []);
+            for (const item of kfEntries) {
+              if (item.isDirectory() && item.name.startsWith('.tmp-')) {
+                await fs.rm(path.join(kfDir, item.name), { recursive: true, force: true }).catch(() => {});
+              }
+            }
           } else if (sub.isDirectory() && sub.name === 'deliverables') {
             const delivDir = path.join(subDir, 'deliverables');
             const delivEntries = await fs.readdir(delivDir, { withFileTypes: true }).catch(() => []);
