@@ -8,6 +8,7 @@ import type {
   ExecutionPlan,
   ExecutionValidationReport,
   GraphicItem,
+  QaReport,
   GraphicPreviewResponse,
   GraphicSuggestResponse,
   HealthStatus,
@@ -270,6 +271,28 @@ export const api = {
     request<{ jobId: string; status: string; stage: string; validation: ExecutionValidationReport | null }>(
       `/api/executions/${encodeURIComponent(jobId)}/validation`
     ),
+
+  getQaReports: () =>
+    request<{ projectId: string; reports: QaReport[] }>('/api/qa'),
+
+  getExecutionQa: (executionId: string) =>
+    request<{ executionId: string; latest: QaReport | null; reports: QaReport[] }>(
+      `/api/executions/${encodeURIComponent(executionId)}/qa`
+    ),
+
+  runQa: (executionId: string, samplingOptions: Record<string, unknown> = {}) =>
+    request<{ report: QaReport }>('/api/qa/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ executionId, samplingOptions })
+    }),
+
+  decideQaApproval: (qaId: string, decision: 'approved' | 'rejected', note?: string | null) =>
+    request<{ report: QaReport }>(`/api/qa/${encodeURIComponent(qaId)}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision, ...(note ? { note } : {}) })
+    }),
 
   suggestGraphics: () =>
     request<GraphicSuggestResponse>('/api/graphics/suggest', {

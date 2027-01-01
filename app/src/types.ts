@@ -352,6 +352,97 @@ export type RenderJobStatus = {
   finishedAt: string | null;
 };
 
+export type QaCheckStatus =
+  | 'pass'
+  | 'fail'
+  | 'warning'
+  | 'not_verified'
+  | 'needs_review'
+  | 'not_applicable';
+
+export type QaCheckItem = {
+  id: string;
+  category: string;
+  label: string;
+  status: QaCheckStatus;
+  confidence: 'high' | 'medium' | 'low';
+  detail: string;
+};
+
+export type QaFinding = {
+  id: string;
+  category: string;
+  severity: 'high' | 'medium' | 'low';
+  status: QaCheckStatus;
+  confidence: 'high' | 'medium' | 'low';
+  timestampSeconds: number;
+  evidenceFrameId?: string;
+  message: string;
+  recommendedAction: string;
+};
+
+export type QaSampledFrame = {
+  frameId: string;
+  timestampSeconds: number;
+  reasons: string[];
+  decodeOk: boolean;
+  dimensions?: string;
+  aspectRatio?: number | null;
+  madFromPrevious?: number | null;
+  evidenceUrl?: string | null;
+  error?: string;
+};
+
+export type QaReport = {
+  schemaVersion: string;
+  qaId: string;
+  executionId: string | null;
+  projectId: string;
+  edlVersion: number;
+  edlHash: string;
+  inspectedAt: string;
+  overallStatus: QaCheckStatus;
+  classification:
+    | 'technically_valid_quality_verified'
+    | 'technically_valid_needs_visual_review'
+    | 'technically_valid_quality_failed'
+    | 'technically_invalid';
+  technicalStatus: QaCheckStatus;
+  visualStatus: QaCheckStatus;
+  syncStatus: QaCheckStatus;
+  captionStatus: QaCheckStatus;
+  qualityApproved: boolean;
+  humanApproval: {
+    status: 'pending' | 'approved' | 'rejected';
+    decidedAt: string | null;
+    note: string | null;
+  };
+  visualVerification: {
+    automatedPixelInspectionPerformed: boolean;
+    semanticReviewPerformed: boolean;
+    sampledFrameCount: number;
+    note: string;
+  };
+  technicalChecks: QaCheckItem[];
+  visualChecks: QaCheckItem[];
+  audioChecks: QaCheckItem[];
+  syncChecks: QaCheckItem[];
+  captionChecks: QaCheckItem[];
+  presenterMaskResults?: Array<{
+    segmentId: string;
+    timestampSeconds: number;
+    evidenceFrameId?: string;
+    expectedShape: string;
+    rendererShape: string;
+    detectedShape: string;
+    dimensions: string;
+    position: string;
+    status: QaCheckStatus;
+  }>;
+  findings: QaFinding[];
+  sampledFrames: QaSampledFrame[];
+};
+
 export type Deliverable = {
   id: string;
   name: string;
@@ -1013,6 +1104,7 @@ export type IntelligenceJobStatus = {
   startedAt: string;
   finishedAt: string | null;
 };
+
 
 export type EngineRecommendation = {
   id: string;

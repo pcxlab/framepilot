@@ -6,6 +6,7 @@ import {
   buildRenderPlan,
   executeRenderJob,
   normalizeRenderOptions,
+  resolvePresenterPipGeometry,
   validateRenderReadiness
 } from './render.mjs';
 import { GRAPHIC_TYPES, validateGraphics } from './graphics.mjs';
@@ -171,37 +172,7 @@ export function findUnsupportedOperations(edl) {
 }
 
 function resolvePipPixelRect(placement, outW, outH) {
-  const p = placement ?? {
-    position: 'bottom-right',
-    widthRatio: 0.26,
-    marginPx: 28,
-    borderRadiusPx: 12
-  };
-  const width = Math.round((outW * (p.widthRatio ?? 0.26)) / 2) * 2;
-  const height = Math.round((width * (9 / 16)) / 2) * 2;
-  const margin = p.marginPx ?? 28;
-  let x = outW - width - margin;
-  let y = outH - height - margin;
-  switch (p.position ?? 'bottom-right') {
-    case 'top-left':
-      x = margin;
-      y = margin;
-      break;
-    case 'top-right':
-      x = outW - width - margin;
-      y = margin;
-      break;
-    case 'bottom-left':
-      x = margin;
-      y = outH - height - margin;
-      break;
-    case 'bottom-right':
-    default:
-      x = outW - width - margin;
-      y = outH - height - margin;
-      break;
-  }
-  return { x, y, width, height, position: p.position ?? 'bottom-right', borderRadiusPx: p.borderRadiusPx ?? 12 };
+  return resolvePresenterPipGeometry(placement, outW, outH);
 }
 
 function rectsOverlap(a, b) {

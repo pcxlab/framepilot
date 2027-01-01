@@ -105,6 +105,12 @@ import {
   loadExecutionHistory,
   validateExecutionRequest
 } from './execution-orchestrator.mjs';
+import {
+  QaError,
+  decideQaApproval,
+  loadQaReports,
+  runQualityAssurance
+} from './quality-assurance.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -896,6 +902,110 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { job: jobRecord });
     }
 
+    const executionQaMatch = url.pathname.match(/^\/api\/executions\/([^/]+)\/qa$/);
+    if (req.method === 'GET' && executionQaMatch) {
+      const execId = decodeURIComponent(executionQaMatch[1]);
+      const qaStore = await loadQaReports(workspace, project.id);
+      const matching = qaStore.reports.filter(r => r.executionId === execId);
+      return send(res, 200, {
+        executionId: execId,
+        latest: matching[0] ?? null,
+        reports: matching
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/qa') {
+      const qaStore = await loadQaReports(workspace, project.id);
+      return send(res, 200, {
+        projectId: project.id,
+        reports: qaStore.reports
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/qa/run') {
+      const body = await readJson(req);
+      const execId = typeof body?.executionId === 'string' ? body.executionId.trim() : '';
+      if (!execId) return send(res, 400, { error: 'executionId is required to run QA.' });
+      const history = await loadExecutionHistory(workspace, project.id);
+      const execRecord = history.jobs.find(j => j.id === execId);
+      if (!execRecord) return send(res, 404, { error: 'Execution record not found in active project.' });
+      if (execRecord.status !== 'completed' && !execRecord.outputPath) {
+        return send(res, 409, { error: `Cannot run QA on execution in status "${execRecord.status}" with no output file.` });
+      }
+      const deliv = execRecord.deliverableId
+        ? (project.deliverables ?? []).find(d => d.id === execRecord.deliverableId)
+        : null;
+      const targetOutput = execRecord.outputPath || deliv?.outputPath;
+      const safeOut = resolveSafeWorkspacePath(path.join(workspace, project.id), targetOutput);
+      if (!safeOut) return send(res, 404, { error: 'Execution output file path is unavailable.' });
+      const report = await runQualityAssurance({
+        project,
+        execution: execRecord,
+        outputPath: safeOut,
+        workspaceDir: workspace,
+        samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
+      });
+      return send(res, 201, { report });
+    }
+
+    const qaApproveMatch = url.pathname.match(/^\/api\/qa\/([^/]+)\/approve$/);
+    if (req.method === 'POST' && qaApproveMatch) {
+      const qaId = decodeURIComponent(qaApproveMatch[1]);
+      const body = await readJson(req);
+      const report = await decideQaApproval(workspace, project.id, qaId, {
+        decision: body?.decision,
+        note: body?.note ?? null
+      });
+      return send(res, 200, { report });
+    }
+
+    const qaEvidenceMatch = url.pathname.match(/^\/api\/qa\/([^/]+)\/evidence\/([^/]+)$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && qaEvidenceMatch) {
+      const qaId = decodeURIComponent(qaEvidenceMatch[1]);
+      const frameId = decodeURIComponent(qaEvidenceMatch[2]);
+      const qaStore = await loadQaReports(workspace, project.id);
+      const report = qaStore.reports.find(r => r.qaId === qaId);
+      if (!report) return send(res, 404, { error: 'QA report not found.' });
+      const frame = (report.sampledFrames ?? []).find(f => f.frameId === frameId);
+      if (!frame || !frame.evidencePath) return send(res, 404, { error: 'Evidence frame not found.' });
+      const safePath = resolveSafeWorkspacePath(path.join(workspace, project.id), frame.evidencePath);
+      if (!safePath) return send(res, 404, { error: 'Evidence frame path is unavailable.' });
+      try {
+        await streamLocalFileWithRange(req, res, safePath, 'image/jpeg');
+      } catch (streamErr) {
+        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Evidence frame file missing on disk.' });
+        throw streamErr;
+      }
+      return;
+    }
+
+    const qaFindingsMatch = url.pathname.match(/^\/api\/qa\/([^/]+)\/findings$/);
+    if (req.method === 'GET' && qaFindingsMatch) {
+      const qaId = decodeURIComponent(qaFindingsMatch[1]);
+      const qaStore = await loadQaReports(workspace, project.id);
+      const report = qaStore.reports.find(r => r.qaId === qaId);
+      if (!report) return send(res, 404, { error: 'QA report not found.' });
+      const severity = url.searchParams.get('severity');
+      const status = url.searchParams.get('status');
+      const category = url.searchParams.get('category');
+      const filtered = (report.findings ?? []).filter(f => {
+        if (severity && f.severity !== severity) return false;
+        if (status && f.status !== status) return false;
+        if (category && f.category !== category) return false;
+        return true;
+      });
+      return send(res, 200, { qaId, findings: filtered });
+    }
+
+    const qaDetailMatch = url.pathname.match(/^\/api\/qa\/([^/]+)$/);
+    if (req.method === 'GET' && qaDetailMatch) {
+      const qaId = decodeURIComponent(qaDetailMatch[1]);
+      const qaStore = await loadQaReports(workspace, project.id);
+      const report = qaStore.reports.find(r => r.qaId === qaId);
+      if (!report) return send(res, 404, { error: 'QA report not found.' });
+      return send(res, 200, { report });
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/intelligence') {
       const rawIntel = await loadProjectIntelligence(workspace, project);
       const intelligence = rawIntel?.visualAnalysis
@@ -1294,7 +1404,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

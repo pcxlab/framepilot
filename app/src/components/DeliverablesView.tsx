@@ -6,6 +6,7 @@ import type {
   ExecutionJobRecord,
   HealthStatus,
   Project,
+  QaReport,
   RenderJobStatus,
   RenderOptions
 } from '../types';
@@ -58,6 +59,9 @@ export function DeliverablesView({
   const [history, setHistory] = useState<ExecutionJobRecord[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const [qaReports, setQaReports] = useState<QaReport[]>([]);
+  const [qaBusyId, setQaBusyId] = useState<string | null>(null);
+  const [qaError, setQaError] = useState<string | null>(null);
 
   const deliverables: Deliverable[] = project.deliverables ?? [];
   const stats = computeInventoryStats(project);
@@ -81,10 +85,55 @@ export function DeliverablesView({
       .catch(err => {
         if (!cancelled) setHistoryError((err as Error).message);
       });
+    api
+      .getQaReports()
+      .then(data => {
+        if (!cancelled) {
+          setQaReports(data.reports ?? []);
+          setQaError(null);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) setQaError((err as Error).message);
+      });
     return () => {
       cancelled = true;
     };
   }, [project.id, renderJob?.status, renderJob?.stage, deliverables.length]);
+
+  const latestQaByExecution = new Map<string, QaReport>();
+  for (const r of qaReports) {
+    if (r.executionId && !latestQaByExecution.has(r.executionId)) {
+      latestQaByExecution.set(r.executionId, r);
+    }
+  }
+
+  async function handleRunQa(executionId: string) {
+    setQaBusyId(executionId);
+    setQaError(null);
+    try {
+      const { report } = await api.runQa(executionId);
+      setQaReports(prev => [report, ...prev.filter(r => r.qaId !== report.qaId)]);
+      setExpandedJobId(executionId);
+    } catch (err) {
+      setQaError((err as Error).message);
+    } finally {
+      setQaBusyId(null);
+    }
+  }
+
+  async function handleQaDecision(qaId: string, decision: 'approved' | 'rejected') {
+    setQaBusyId(qaId);
+    setQaError(null);
+    try {
+      const { report } = await api.decideQaApproval(qaId, decision);
+      setQaReports(prev => prev.map(r => (r.qaId === report.qaId ? report : r)));
+    } catch (err) {
+      setQaError((err as Error).message);
+    } finally {
+      setQaBusyId(null);
+    }
+  }
 
   const syncState = project.sync;
   const syncStatusLabel = syncState?.status === 'complete' ? 'pass' : 'warn';
@@ -417,6 +466,9 @@ export function DeliverablesView({
             {historyError && (
               <p className="render-error-line">Could not load execution history: {historyError}</p>
             )}
+            {qaError && (
+              <p className="render-error-line">QA error: {qaError}</p>
+            )}
 
             {history.length === 0 ? (
               <p className="mono-meta">No orchestrated execution jobs recorded for this project yet.</p>
@@ -424,6 +476,7 @@ export function DeliverablesView({
               <div className="exec-history-list">
                 {history.map(job => {
                   const expanded = expandedJobId === job.id;
+                  const qa = latestQaByExecution.get(job.id) ?? null;
                   const statusClass =
                     job.status === 'completed'
                       ? 'tag-complete'
@@ -448,13 +501,32 @@ export function DeliverablesView({
                             {job.elapsedSeconds ? ` · ${job.elapsedSeconds.toFixed(1)}s` : ''}
                           </span>
                         </div>
-                        <div className="output-head-actions">
+                        <div className="output-head-actions qa-status-row">
+                          <span className={`state-tag ${statusClass}`}>EXEC: {job.status.toUpperCase()}</span>
                           {job.validation && (
                             <span className={`mini-pill ${job.validation.status === 'pass' ? 'pill-ready' : 'pill-warn'}`}>
-                              VAL: {job.validation.status.toUpperCase()}
+                              TECH: {job.validation.status.toUpperCase()}
                             </span>
                           )}
-                          <span className={`state-tag ${statusClass}`}>{job.status.toUpperCase()}</span>
+                          <span className={`mini-pill ${qa?.visualStatus === 'pass' ? 'pill-ready' : qa ? 'pill-warn' : ''}`}>
+                            VISUAL: {qa ? qa.visualStatus.toUpperCase() : 'NOT RUN'}
+                          </span>
+                          <span className={`mini-pill ${qa?.overallStatus === 'pass' ? 'pill-ready' : qa ? 'pill-warn' : ''}`}>
+                            QA: {qa ? qa.overallStatus.toUpperCase() : 'PENDING'}
+                          </span>
+                          {qa?.qualityApproved && (
+                            <span className="mini-pill pill-ready">QUALITY APPROVED</span>
+                          )}
+                          {job.status === 'completed' && (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              disabled={qaBusyId === job.id}
+                              onClick={() => handleRunQa(job.id)}
+                            >
+                              {qaBusyId === job.id ? 'Running QA…' : qa ? 'Rerun QA' : 'Run QA'}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -496,7 +568,7 @@ export function DeliverablesView({
                           {job.validation && (
                             <div className="exec-validation-summary">
                               <span className="mono-meta">
-                                Technical validation: {job.validation.status.toUpperCase()} · Visual inspection: {job.validation.visualVerification.verified ? 'Verified' : 'Not performed'}
+                                Technical validation: {job.validation.status.toUpperCase()} · Frame-level semantic review: Not performed
                               </span>
                               <div className="output-checks">
                                 {job.validation.checks.map(c => (
@@ -509,6 +581,98 @@ export function DeliverablesView({
                                   </span>
                                 ))}
                               </div>
+                            </div>
+                          )}
+
+                          {qa && (
+                            <div className="qa-report-panel">
+                              <div className="exec-history-head">
+                                <div>
+                                  <strong>QA Report ({qa.classification.replaceAll('_', ' ')})</strong>
+                                  <span className="mono-meta">
+                                    {' · '}
+                                    {qa.sampledFrames.filter(f => f.decodeOk).length} sampled frame(s)
+                                    {' · '}
+                                    sync: {qa.syncStatus}
+                                    {' · '}
+                                    captions: {qa.captionStatus}
+                                    {' · '}
+                                    human approval: {qa.humanApproval.status}
+                                  </span>
+                                </div>
+                                <div className="output-head-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    disabled={qa.overallStatus === 'fail' || qa.qualityApproved || qaBusyId === qa.qaId}
+                                    title={qa.overallStatus === 'fail' ? 'Cannot approve a failed QA report.' : 'Explicitly approve quality after reviewing findings & frames.'}
+                                    onClick={() => handleQaDecision(qa.qaId, 'approved')}
+                                  >
+                                    Approve quality
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    disabled={qaBusyId === qa.qaId}
+                                    onClick={() => handleQaDecision(qa.qaId, 'rejected')}
+                                  >
+                                    Reject
+                                  </button>
+                                </div>
+                              </div>
+
+                              <span className="mono-meta">{qa.visualVerification.note}</span>
+
+                              {qa.presenterMaskResults && qa.presenterMaskResults.length > 0 && (
+                                <div className="output-checks">
+                                  {qa.presenterMaskResults.map(m => (
+                                    <span
+                                      key={`${m.segmentId}-${m.timestampSeconds}`}
+                                      className={`mini-pill ${m.status === 'pass' ? 'pill-ready' : 'pill-warn'}`}
+                                    >
+                                      PiP {m.segmentId} @ {fmtDuration(m.timestampSeconds)}: expected {m.expectedShape}, detected {m.detectedShape} ({m.dimensions}, {m.status})
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {qa.findings.length === 0 ? (
+                                <span className="mono-meta">No automated findings raised. Explicit human quality approval is still required.</span>
+                              ) : (
+                                <div className="qa-finding-list">
+                                  {qa.findings.map(f => (
+                                    <div key={f.id} className={`qa-finding-row is-${f.status}`}>
+                                      <div className="qa-status-row">
+                                        <span className={`mini-pill ${f.status === 'fail' ? 'pill-warn' : ''}`}>
+                                          {f.severity.toUpperCase()} · {f.status.toUpperCase()}
+                                        </span>
+                                        <span className="mono-meta">
+                                          {f.category} · {fmtDuration(f.timestampSeconds)} · confidence: {f.confidence}
+                                          {f.status === 'needs_review' || f.status === 'not_verified' ? ' · HUMAN REVIEW REQUIRED' : ' · AUTOMATED'}
+                                        </span>
+                                      </div>
+                                      <strong>{f.message}</strong>
+                                      <span className="mono-meta">Action: {f.recommendedAction}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {qa.sampledFrames.some(f => f.evidenceUrl) && (
+                                <div className="qa-frames-grid">
+                                  {qa.sampledFrames
+                                    .filter(f => f.evidenceUrl)
+                                    .slice(0, 8)
+                                    .map(f => (
+                                      <figure key={f.frameId} className="qa-frame-card">
+                                        <img src={f.evidenceUrl!} alt={`Sampled frame at ${f.timestampSeconds}s`} loading="lazy" />
+                                        <figcaption className="qa-frame-meta">
+                                          {fmtDuration(f.timestampSeconds)} · {f.reasons[0]}
+                                        </figcaption>
+                                      </figure>
+                                    ))}
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>

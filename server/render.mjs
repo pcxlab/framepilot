@@ -267,7 +267,8 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
   const {
     videoLabel: postPipLabel,
     masks,
-    maskConfig
+    maskConfig,
+    presenterLayouts
   } = appendPresenterPipOverlays({
     orderedSegments,
     baseVideoLabel: 'base0',
@@ -311,6 +312,7 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     filterParts,
     masks,
     maskConfig,
+    presenterLayouts,
     compositionMode: 'continuous-base',
     options,
     hasAudio,
@@ -490,7 +492,8 @@ function buildMultiSegmentRenderPlan({
   const {
     videoLabel: postPipLabel,
     masks,
-    maskConfig
+    maskConfig,
+    presenterLayouts
   } = appendPresenterPipOverlays({
     orderedSegments,
     baseVideoLabel: baseFinalLabel,
@@ -598,6 +601,7 @@ function buildMultiSegmentRenderPlan({
     filterParts,
     masks,
     maskConfig,
+    presenterLayouts,
     compositionMode: 'multi-segment',
     options,
     hasAudio,
@@ -654,6 +658,87 @@ function mergeContiguousAudioSpans(orderedSegments) {
   return spans;
 }
 
+/**
+ * Single source of truth for Presenter PiP pixel geometry and masking mode.
+ * When `placement.shape === 'circle'` (or `expectedShape === 'circle'`), computes an even square
+ * diameter clamped safely inside the output frame so the mask remains a true circle at any
+ * output resolution or aspect ratio. Preserves rounded-rect behaviour for legacy EDLs.
+ */
+export function resolvePresenterPipGeometry(placement, outW, outH) {
+  const p = placement ?? {
+    position: 'bottom-right',
+    widthRatio: 0.26,
+    marginPx: 28,
+    borderRadiusPx: 12
+  };
+  const margin = Math.max(0, Math.round(p.marginPx ?? 28));
+  const position = p.position ?? 'bottom-right';
+  const requestedShape = p.shape ?? p.expectedShape ?? null;
+  const legacyWidth = Math.max(16, Math.round((outW * (p.widthRatio ?? 0.26)) / 2) * 2);
+  const legacyHeight = Math.max(16, Math.round((legacyWidth * (9 / 16)) / 2) * 2);
+  const isCircle =
+    requestedShape === 'circle' ||
+    (requestedShape !== 'rounded-rect' &&
+      requestedShape !== 'rect' &&
+      p.borderRadiusPx != null &&
+      p.borderRadiusPx >= Math.floor(Math.min(legacyWidth, legacyHeight) / 2) - 2 &&
+      Math.abs(legacyWidth - legacyHeight) <= 4);
+
+  let width;
+  let height;
+  let radius;
+  let shape;
+
+  if (isCircle) {
+    const maxAllowed = Math.max(16, Math.floor((Math.min(outW, outH) - margin * 2) / 2) * 2);
+    const desired = Math.max(16, Math.round((outW * (p.widthRatio ?? 0.2)) / 2) * 2);
+    const diameter = Math.min(desired, maxAllowed);
+    width = diameter;
+    height = diameter;
+    radius = diameter / 2;
+    shape = 'circle';
+  } else {
+    width = legacyWidth;
+    height = legacyHeight;
+    radius = Math.max(0, Math.min(Math.floor(Math.min(width, height) / 2), Math.round(p.borderRadiusPx ?? 12)));
+    shape = radius > 0 ? 'rounded-rect' : 'rect';
+  }
+
+  let x;
+  let y;
+  switch (position) {
+    case 'top-left':
+      x = margin;
+      y = margin;
+      break;
+    case 'top-right':
+      x = outW - width - margin;
+      y = margin;
+      break;
+    case 'bottom-left':
+      x = margin;
+      y = outH - height - margin;
+      break;
+    case 'bottom-right':
+    default:
+      x = outW - width - margin;
+      y = outH - height - margin;
+      break;
+  }
+
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width,
+    height,
+    marginPx: margin,
+    position,
+    radius,
+    shape,
+    expectedShape: p.expectedShape ?? shape
+  };
+}
+
 function appendPresenterPipOverlays({
   orderedSegments,
   baseVideoLabel,
@@ -670,6 +755,7 @@ function appendPresenterPipOverlays({
   const pipSegments = orderedSegments.filter(s => s.presenter?.visible);
   const masks = [];
   const maskByKey = new Map();
+  const presenterLayouts = [];
 
   if (pipSegments.length > 0) {
     pipSegments.forEach((seg, idx) => {
@@ -677,16 +763,8 @@ function appendPresenterPipOverlays({
       const pSrcRef = takeVideoInput
         ? takeVideoInput(p.mediaId, p.streamIndex)
         : `${getInputIndex(p.mediaId)}:${p.streamIndex}`;
-      const placement = p.placement ?? {
-        position: 'bottom-right',
-        widthRatio: 0.26,
-        marginPx: 28,
-        borderRadiusPx: 12
-      };
-      const pipW = Math.round((outW * (placement.widthRatio ?? 0.26)) / 2) * 2;
-      const pipH = Math.round((pipW * (9 / 16)) / 2) * 2;
-      const radius = Math.max(0, Math.min(Math.floor(Math.min(pipW, pipH) / 2), placement.borderRadiusPx ?? 12));
-      const margin = placement.marginPx ?? 28;
+      const geom = resolvePresenterPipGeometry(p.placement, outW, outH);
+      const { width: pipW, height: pipH, radius, marginPx: margin, position, shape } = geom;
       const srcIn = roundSec(p.sourceIn ?? 0);
       const segDur = Math.max(0.05, roundSec(seg.timelineOut - seg.timelineIn));
       const srcOut = roundSec(
@@ -698,11 +776,26 @@ function appendPresenterPipOverlays({
           ? roundSec(Math.min(seg.transitionIn.durationSeconds, pipDur / 4))
           : 0;
       const fadeOutStart = Math.max(0, pipDur - fadeDur).toFixed(3);
-      const { x, y } = resolvePipCoords(placement.position ?? 'bottom-right', margin);
+      const { x, y } = resolvePipCoords(position, margin);
+
+      presenterLayouts.push({
+        segmentId: seg.id,
+        timelineIn: seg.timelineIn,
+        timelineOut: seg.timelineOut,
+        position,
+        x: geom.x,
+        y: geom.y,
+        width: pipW,
+        height: pipH,
+        radius,
+        shape,
+        expectedShape: geom.expectedShape,
+        visible: true
+      });
 
       let maskInputIdx = null;
       if (radius > 0 && maskPath) {
-        const key = `${pipW}x${pipH}_r${radius}`;
+        const key = `${shape}_${pipW}x${pipH}_r${radius}`;
         if (maskByKey.has(key)) {
           maskInputIdx = maskByKey.get(key);
         } else {
@@ -711,7 +804,7 @@ function appendPresenterPipOverlays({
           maskInputIdx = inputs.length;
           inputs.push(entryMaskPath);
           maskByKey.set(key, maskInputIdx);
-          masks.push({ width: pipW, height: pipH, radius, maskPath: entryMaskPath });
+          masks.push({ width: pipW, height: pipH, radius, shape, maskPath: entryMaskPath });
         }
       }
 
@@ -719,17 +812,20 @@ function appendPresenterPipOverlays({
       const pipLabel = `pip${idx}`;
       const outLabel = `vstep${idx}`;
 
-      filterParts.push(
-        `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=yuva420p[${rawLabel}]`
-      );
-
       if (maskInputIdx !== null) {
+        // Use RGBA during alpha masking so circular/curved edges avoid YUV420p chroma bleed & dark halos
         const maskLabel = `mask${idx}`;
+        filterParts.push(
+          `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=rgba[${rawLabel}]`
+        );
         filterParts.push(`[${maskInputIdx}:0]loop=-1:size=1:start=0,fps=${fps},format=gray[${maskLabel}]`);
         filterParts.push(
           `[${rawLabel}][${maskLabel}]alphamerge=shortest=1${fadeDur > 0 ? `,fade=t=in:st=0:d=${fadeDur}:alpha=1,fade=t=out:st=${fadeOutStart}:d=${fadeDur}:alpha=1` : ''},setpts=PTS-STARTPTS+${seg.timelineIn}/TB[${pipLabel}]`
         );
       } else {
+        filterParts.push(
+          `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=yuva420p[${rawLabel}]`
+        );
         filterParts.push(
           `[${rawLabel}]${fadeDur > 0 ? `fade=t=in:st=0:d=${fadeDur}:alpha=1,fade=t=out:st=${fadeOutStart}:d=${fadeDur}:alpha=1,` : ''}setpts=PTS-STARTPTS+${seg.timelineIn}/TB[${pipLabel}]`
         );
@@ -742,7 +838,7 @@ function appendPresenterPipOverlays({
     });
   }
 
-  return { videoLabel: currentVideoLabel, masks, maskConfig: masks[0] ?? null };
+  return { videoLabel: currentVideoLabel, masks, maskConfig: masks[0] ?? null, presenterLayouts };
 }
 
 function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inputEntries }) {
@@ -774,6 +870,7 @@ function finalizeRenderPlan({
   filterParts,
   masks,
   maskConfig,
+  presenterLayouts = [],
   compositionMode,
   options,
   hasAudio,
@@ -833,6 +930,7 @@ function finalizeRenderPlan({
     args,
     maskConfig,
     masks,
+    presenterLayouts,
     compositionMode,
     options,
     hasAudio,
@@ -860,10 +958,20 @@ function resolvePipCoords(position, margin) {
 }
 
 /**
- * Generates a single-frame grayscale rounded-rectangle alpha mask PNG.
+ * Generates a single-frame grayscale alpha mask PNG.
+ * Uses a 1px anti-aliased signed distance ramp for crisp, halo-free true circles
+ * and rounded rectangles.
  */
-async function generateRoundedRectMask({ width, height, radius, maskPath }, ffmpegBin = 'ffmpeg') {
-  const expr = `if(lte(hypot(max(0,max(${radius}-X,X-${width - 1 - radius})),max(0,max(${radius}-Y,Y-${height - 1 - radius}))),${radius}),255,0)`;
+async function generateRoundedRectMask({ width, height, radius, shape = 'rounded-rect', maskPath }, ffmpegBin = 'ffmpeg') {
+  let expr;
+  if (shape === 'circle') {
+    const cx = ((width - 1) / 2).toFixed(2);
+    const cy = ((height - 1) / 2).toFixed(2);
+    const r = (Math.min(width, height) / 2 - 1).toFixed(2);
+    expr = `clip(255*(${r}-hypot(X-${cx},Y-${cy})+0.5),0,255)`;
+  } else {
+    expr = `clip(255*(${radius}-hypot(max(0,max(${radius}-X,X-${width - 1 - radius})),max(0,max(${radius}-Y,Y-${height - 1 - radius})))+0.5),0,255)`;
+  }
   await new Promise((resolve, reject) => {
     const child = spawn(
       ffmpegBin,
@@ -1066,6 +1174,10 @@ export async function executeRenderJob({
       edlVersion: edl.version,
       edlHash: edl.edlHash,
       compositionMode: plan.compositionMode,
+      compositionMetadata: {
+        output: plan.expectedOutput,
+        presenterLayouts: plan.presenterLayouts ?? []
+      },
       status: 'ready',
       progress: 100,
       createdAt: new Date().toISOString(),
