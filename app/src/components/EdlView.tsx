@@ -3,7 +3,9 @@ import type {
   EdlDocument,
   EdlGapFallback,
   EdlOverrides,
+  EdlPipBorder,
   EdlPipPosition,
+  EdlPipShape,
   EdlPresenterMode,
   EdlTransitionStyle,
   Project
@@ -58,6 +60,41 @@ export function EdlView({
 }: EdlViewProps) {
   const [showJson, setShowJson] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
+  const [borderError, setBorderError] = useState<string | null>(null);
+  const [borderColorDraft, setBorderColorDraft] = useState<string | null>(null);
+
+  const pipShape: EdlPipShape = edl?.overrides?.pipShape ?? edl?.strategy?.pipShape ?? 'rounded-rect';
+  const pipBorder: EdlPipBorder = edl?.overrides?.pipBorder ?? edl?.strategy?.pipBorder ?? {
+    enabled: false,
+    color: '#FFFFFF',
+    width: 4,
+    opacity: 1
+  };
+  const activeBorderColor = borderColorDraft ?? pipBorder.color;
+
+  async function applyBorderPatch(patch: Partial<EdlPipBorder>) {
+    const next: EdlPipBorder = {
+      enabled: patch.enabled ?? pipBorder.enabled,
+      color: (patch.color ?? pipBorder.color).trim().toUpperCase(),
+      width: Math.round(Number(patch.width ?? pipBorder.width)),
+      opacity: Number((patch.opacity ?? pipBorder.opacity ?? 1).toFixed(2))
+    };
+    if (!/^#[0-9A-F]{6}$/.test(next.color)) {
+      setBorderError('Border color must be a 6-digit hex code (e.g. #FFFFFF).');
+      return;
+    }
+    if (!Number.isFinite(next.width) || next.width < 1 || next.width > 24) {
+      setBorderError('Border thickness must be between 1 and 24 px (1080p baseline).');
+      return;
+    }
+    if (!Number.isFinite(next.opacity!) || next.opacity! < 0.1 || next.opacity! > 1) {
+      setBorderError('Border opacity must be between 0.1 and 1.0.');
+      return;
+    }
+    setBorderError(null);
+    setBorderColorDraft(null);
+    await onUpdateEdl({ pipBorder: next });
+  }
 
   const audioOptions = useMemo(
     () =>
@@ -320,6 +357,97 @@ export function EdlView({
                   <option value="top-left">Top left</option>
                 </select>
               </label>
+
+              <label className="edl-field">
+                <span>PiP shape</span>
+                <select
+                  value={pipShape}
+                  disabled={busy || edl.strategy.presenterMode !== 'pip'}
+                  onChange={e => void onUpdateEdl({ pipShape: e.target.value as EdlPipShape })}
+                >
+                  <option value="rounded-rect">Rounded rectangle</option>
+                  <option value="circle">Circle</option>
+                  <option value="rect">Rectangle</option>
+                </select>
+              </label>
+
+              {pipShape === 'circle' && edl.strategy.presenterMode === 'pip' && (
+                <div className="edl-field pip-border-controls">
+                  <span>Circular PiP border</span>
+                  <div className="pip-border-row">
+                    <label className="pip-border-toggle">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pipBorder.enabled)}
+                        disabled={busy}
+                        onChange={e => void applyBorderPatch({ enabled: e.target.checked })}
+                      />
+                      <span>{pipBorder.enabled ? 'Enabled' : 'Off (default)'}</span>
+                    </label>
+                    {pipBorder.enabled && (
+                      <>
+                        <input
+                          type="color"
+                          aria-label="PiP border color picker"
+                          value={/^#[0-9A-Fa-f]{6}$/.test(activeBorderColor) ? activeBorderColor : '#FFFFFF'}
+                          disabled={busy}
+                          onChange={e => void applyBorderPatch({ color: e.target.value })}
+                        />
+                        <input
+                          type="text"
+                          className="pip-border-hex"
+                          aria-label="PiP border hex color"
+                          value={activeBorderColor}
+                          disabled={busy}
+                          onChange={e => setBorderColorDraft(e.target.value)}
+                          onBlur={() => {
+                            if (borderColorDraft !== null) void applyBorderPatch({ color: borderColorDraft });
+                          }}
+                          placeholder="#FFFFFF"
+                        />
+                        <label className="pip-border-num">
+                          <span>Width</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={24}
+                            step={1}
+                            aria-label="PiP border thickness in baseline pixels"
+                            value={pipBorder.width}
+                            disabled={busy}
+                            onChange={e => void applyBorderPatch({ width: Number(e.target.value) })}
+                          />
+                          <span>px</span>
+                        </label>
+                        <label className="pip-border-num">
+                          <span>Opacity</span>
+                          <input
+                            type="number"
+                            min={0.1}
+                            max={1}
+                            step={0.05}
+                            aria-label="PiP border opacity"
+                            value={pipBorder.opacity ?? 1}
+                            disabled={busy}
+                            onChange={e => void applyBorderPatch({ opacity: Number(e.target.value) })}
+                          />
+                        </label>
+                        <span
+                          className="pip-border-preview"
+                          title="Approximate style preview (final FFmpeg render uses anti-aliased RGBA ring scaling by diameter / 384)."
+                          style={{
+                            borderStyle: 'solid',
+                            borderWidth: `${Math.max(1, Math.min(8, Math.round(pipBorder.width * 0.5)))}px`,
+                            borderColor: /^#[0-9A-Fa-f]{6}$/.test(activeBorderColor) ? activeBorderColor : '#FFFFFF',
+                            opacity: pipBorder.opacity ?? 1
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+                  {borderError && <span className="pip-border-error">{borderError}</span>}
+                </div>
+              )}
 
               <label className="edl-field">
                 <span>Presenter gap fallback</span>

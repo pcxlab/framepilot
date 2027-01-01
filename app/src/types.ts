@@ -593,6 +593,14 @@ export type EffectiveSyncReference = {
 export type EdlApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated';
 export type EdlPresenterMode = 'pip' | 'switch' | 'presenter-only' | 'screen-only';
 export type EdlPipPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+export type EdlPipShape = 'rounded-rect' | 'circle' | 'rect';
+export type EdlPipBorder = {
+  enabled: boolean;
+  color: string;
+  width: number;
+  opacity?: number;
+  renderedWidthPx?: number;
+};
 export type EdlGapFallback = 'secondary-presenter-pip' | 'hold-screen-only' | 'hide-pip';
 export type EdlTransitionStyle = 'cut' | 'crossfade';
 
@@ -777,6 +785,8 @@ export type EdlSegment = {
       widthRatio: number;
       marginPx: number;
       borderRadiusPx: number;
+      shape?: EdlPipShape;
+      border?: EdlPipBorder;
     };
   } | null;
   audio: {
@@ -808,6 +818,8 @@ export type EdlOverrides = {
   presenterMode?: EdlPresenterMode;
   pipPosition?: EdlPipPosition;
   pipScale?: number;
+  pipShape?: EdlPipShape;
+  pipBorder?: EdlPipBorder;
   gapFallback?: EdlGapFallback;
   transitionStyle?: EdlTransitionStyle;
   primaryAudioStreamId?: string | null;
@@ -986,6 +998,8 @@ export type EdlDocument = {
     presenterMode: EdlPresenterMode;
     pipPosition: EdlPipPosition;
     pipScale: number;
+    pipShape?: EdlPipShape;
+    pipBorder?: EdlPipBorder;
     gapFallback: EdlGapFallback;
     transitionStyle: EdlTransitionStyle;
     transitionDurationSeconds: number;

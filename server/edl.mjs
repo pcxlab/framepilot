@@ -58,6 +58,62 @@ export const OUTPUT_PRESETS = {
 
 export const PIP_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
 export const PIP_SHAPES = ['rounded-rect', 'circle', 'rect'];
+export const PIP_BORDER_LIMITS = { minWidthPx: 1, maxWidthPx: 24, minOpacity: 0.1, maxOpacity: 1 };
+export const DEFAULT_PIP_BORDER = { enabled: false, color: '#FFFFFF', width: 4, opacity: 1 };
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+/**
+ * Validates an optional circular Presenter PiP border configuration.
+ * Returns `{ valid, errors, normalized }` where `normalized` is null when disabled/omitted.
+ */
+export function validatePipBorder(raw) {
+  if (raw == null || raw === false) {
+    return { valid: true, errors: [], normalized: null };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { valid: false, errors: ['pipBorder must be an object.'], normalized: null };
+  }
+  const errors = [];
+  const enabled = Boolean(raw.enabled);
+  const rawColor = raw.color ?? DEFAULT_PIP_BORDER.color;
+  const rawWidth = raw.width ?? DEFAULT_PIP_BORDER.width;
+  const rawOpacity = raw.opacity ?? DEFAULT_PIP_BORDER.opacity;
+
+  if (typeof rawColor !== 'string' || !HEX_COLOR_RE.test(rawColor.trim())) {
+    errors.push('pipBorder.color must be a 6-digit hex color (e.g. "#FFFFFF").');
+  }
+  const widthNum = Number(rawWidth);
+  if (!Number.isFinite(widthNum) || widthNum < PIP_BORDER_LIMITS.minWidthPx || widthNum > PIP_BORDER_LIMITS.maxWidthPx) {
+    errors.push(`pipBorder.width must be between ${PIP_BORDER_LIMITS.minWidthPx} and ${PIP_BORDER_LIMITS.maxWidthPx} px (1080p baseline).`);
+  }
+  const opacityNum = Number(rawOpacity);
+  if (!Number.isFinite(opacityNum) || opacityNum < PIP_BORDER_LIMITS.minOpacity || opacityNum > PIP_BORDER_LIMITS.maxOpacity) {
+    errors.push(`pipBorder.opacity must be between ${PIP_BORDER_LIMITS.minOpacity} and ${PIP_BORDER_LIMITS.maxOpacity}.`);
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors, normalized: null };
+  }
+
+  const normalized = {
+    enabled,
+    color: rawColor.trim().toUpperCase(),
+    width: Math.round(widthNum),
+    opacity: Number(opacityNum.toFixed(2))
+  };
+  return { valid: true, errors: [], normalized: enabled ? normalized : { ...normalized, enabled: false } };
+}
+
+/**
+ * Scales a baseline circular border width (at 384px PiP diameter / 1080p 0.20 scale)
+ * proportionally to the actual rendered circular PiP diameter, capped at 12% of diameter.
+ */
+export function resolveCircularBorderWidthPx(baseWidth, diameter) {
+  const safeBase = Math.max(PIP_BORDER_LIMITS.minWidthPx, Math.min(PIP_BORDER_LIMITS.maxWidthPx, Number(baseWidth) || DEFAULT_PIP_BORDER.width));
+  const scaled = Math.round(safeBase * (diameter / 384));
+  const maxAllowed = Math.max(1, Math.floor(diameter * 0.12));
+  return Math.max(1, Math.min(maxAllowed, scaled));
+}
 export const PRESENTER_MODES = ['pip', 'switch', 'presenter-only', 'screen-only'];
 export const GAP_FALLBACK_MODES = ['secondary-presenter-pip', 'hold-screen-only', 'hide-pip'];
 export const TRANSITION_STYLES = ['cut', 'crossfade'];
@@ -381,6 +437,9 @@ export function buildDeterministicEdl(project, options = {}) {
     PIP_SHAPES.includes(userOverrides.pipShape)
       ? userOverrides.pipShape
       : hints.pipShape ?? null;
+  const pipBorderCheck = validatePipBorder(userOverrides.pipBorder);
+  const pipBorder = pipBorderCheck.valid ? pipBorderCheck.normalized : null;
+  const activeCircleBorder = pipShape === 'circle' && pipBorder?.enabled ? pipBorder : null;
   const gapFallback =
     GAP_FALLBACK_MODES.includes(userOverrides.gapFallback)
       ? userOverrides.gapFallback
@@ -868,7 +927,11 @@ export function buildDeterministicEdl(project, options = {}) {
               widthRatio: pipScale,
               marginPx: 28,
               ...(pipShape === 'circle'
-                ? { shape: 'circle', borderRadiusPx: 999 }
+                ? {
+                    shape: 'circle',
+                    borderRadiusPx: 999,
+                    ...(activeCircleBorder ? { border: activeCircleBorder } : {})
+                  }
                 : pipShape === 'rect'
                   ? { shape: 'rect', borderRadiusPx: 0 }
                   : { borderRadiusPx: 12 })
@@ -974,6 +1037,8 @@ export function buildDeterministicEdl(project, options = {}) {
       presenterMode,
       pipPosition,
       pipScale,
+      ...(pipShape ? { pipShape } : {}),
+      ...(activeCircleBorder ? { pipBorder: activeCircleBorder } : {}),
       gapFallback,
       transitionStyle,
       transitionDurationSeconds: transitionDuration,
@@ -984,6 +1049,8 @@ export function buildDeterministicEdl(project, options = {}) {
       presenterMode,
       pipPosition,
       pipScale,
+      ...(pipShape ? { pipShape } : {}),
+      ...(pipBorder ? { pipBorder } : {}),
       gapFallback,
       transitionStyle,
       primaryAudioStreamId: userOverrides.primaryAudioStreamId ?? null,
@@ -1079,6 +1146,21 @@ export function validateEdl(edl) {
 
   if (edl.totalDurationSeconds < 0) {
     errors.push('totalDurationSeconds cannot be negative.');
+  }
+
+  if (edl.overrides?.pipBorder !== undefined) {
+    const borderCheck = validatePipBorder(edl.overrides.pipBorder);
+    if (!borderCheck.valid) {
+      errors.push(...borderCheck.errors);
+    }
+  }
+  for (const seg of edl.segments ?? []) {
+    if (seg.presenter?.placement?.border !== undefined) {
+      const segBorderCheck = validatePipBorder(seg.presenter.placement.border);
+      if (!segBorderCheck.valid) {
+        errors.push(...segBorderCheck.errors.map(e => `${seg.id}: ${e}`));
+      }
+    }
   }
 
   if (edl.graphics !== undefined) {

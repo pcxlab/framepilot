@@ -28,7 +28,8 @@ import {
   TRANSITION_STYLES,
   applyEdlApproval,
   invalidateEdlIfChanged,
-  planProjectEdl
+  planProjectEdl,
+  validatePipBorder
 } from './edl.mjs';
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -623,6 +624,13 @@ const server = http.createServer(async (req, res) => {
           return send(res, 400, { error: `Invalid captions: ${capCheck.errors.join('; ')}` });
         }
         incoming.captions = capCheck.normalized;
+      }
+      if (Object.prototype.hasOwnProperty.call(incoming, 'pipBorder')) {
+        const borderCheck = validatePipBorder(incoming.pipBorder);
+        if (!borderCheck.valid) {
+          return send(res, 400, { error: `Invalid PiP border: ${borderCheck.errors.join('; ')}`, code: 'INVALID_PIP_BORDER' });
+        }
+        incoming.pipBorder = borderCheck.normalized ?? { enabled: false, color: '#FFFFFF', width: 4, opacity: 1 };
       }
       if (Object.prototype.hasOwnProperty.call(incoming, 'captionStyle') && incoming.captionStyle !== undefined) {
         incoming.captionStyle = normalizeCaptionStyle(incoming.captionStyle);
