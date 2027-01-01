@@ -22,6 +22,7 @@ import { AgentCenter } from './components/AgentCenter';
 import { MediaInventoryPanel } from './components/MediaInventoryPanel';
 import { SynchronizationView } from './components/SynchronizationView';
 import { EdlView } from './components/EdlView';
+import { IntelligenceView } from './components/IntelligenceView';
 import { DeliverablesView } from './components/DeliverablesView';
 import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
 
@@ -573,6 +574,20 @@ export default function App() {
             onDecideApproval={handleDecideEdlApproval}
             onGoToSync={() => setView('sync')}
             onGoToWorkspace={() => setView('workspace')}
+          />
+        ) : view === 'intelligence' && project ? (
+          <IntelligenceView
+            project={project}
+            edl={edl}
+            onProjectUpdated={async () => {
+              const refreshed = await api.getProject();
+              setProject(refreshed);
+              setEdl(refreshed.edl ?? null);
+              if (refreshed.agentState?.lastPlan) setPlan(refreshed.agentState.lastPlan);
+              await refreshProjectsList();
+            }}
+            onGoToEdl={() => setView('edl')}
+            onGoToDeliverables={() => setView('deliverables')}
           />
         ) : view === 'deliverables' && project ? (
           <DeliverablesView

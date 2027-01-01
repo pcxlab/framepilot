@@ -92,6 +92,14 @@ import {
   loadProjectProposals,
   saveProjectProposals
 } from './proposed-edl.mjs';
+import {
+  RecommendationEngineError,
+  RECOMMENDATION_ENGINE_SCHEMA_VERSION,
+  convertRecommendationsToProposedEdl,
+  listRecommendationProviders,
+  loadProjectRecommendations,
+  runRecommendationEngine
+} from './recommendation-engine.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1034,14 +1042,76 @@ const server = http.createServer(async (req, res) => {
         enabled: isRecommendationsEnabled(),
         flagEnv: RECOMMENDATIONS_FLAG_ENV,
         schemaVersion: RECOMMENDATIONS_SCHEMA_VERSION,
+        engineSchemaVersion: RECOMMENDATION_ENGINE_SCHEMA_VERSION,
         defaultRecommender: 'mock',
         recommenders: listRecommenders(),
+        engineProviders: listRecommendationProviders(),
+        persistence: 'workspace/<projectId>/recommendations.json',
         guarantees: {
           noAutoApply: true,
           readOnly: true,
           requiresUserApproval: true
         }
       });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/recommendations') {
+      if (!isRecommendationsEnabled()) {
+        return send(res, 403, {
+          error: `Recommendations are disabled. Set ${RECOMMENDATIONS_FLAG_ENV}=1 to enable them.`,
+          enabled: false
+        });
+      }
+      const saved = await loadProjectRecommendations(workspace, project.id);
+      return send(res, 200, {
+        projectId: project.id,
+        recommendations: saved?.recommendations ?? [],
+        stats: saved?.stats ?? { total: 0, generatedThisRun: 0, addedThisRun: 0, duplicatesSkipped: 0 },
+        updatedAt: saved?.updatedAt ?? null,
+        provider: saved?.provider ?? null,
+        guarantees: saved?.guarantees ?? { noAutoApply: true, readOnlyOnEdl: true, requiresExplicitApproval: true }
+      });
+    }
+
+    const recDetailMatch = url.pathname.match(/^\/api\/intelligence\/recommendations\/([^/]+)$/);
+    if (req.method === 'GET' && recDetailMatch) {
+      if (!isRecommendationsEnabled()) {
+        return send(res, 403, {
+          error: `Recommendations are disabled. Set ${RECOMMENDATIONS_FLAG_ENV}=1 to enable them.`,
+          enabled: false
+        });
+      }
+      const recId = decodeURIComponent(recDetailMatch[1]);
+      const saved = await loadProjectRecommendations(workspace, project.id);
+      const item = (saved?.recommendations ?? []).find(r => r.id === recId);
+      if (!item) return send(res, 404, { error: 'Recommendation not found.' });
+      return send(res, 200, { recommendation: item });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/recommendations/propose') {
+      if (!isRecommendationsEnabled()) {
+        return send(res, 403, {
+          error: `Recommendations are disabled. Set ${RECOMMENDATIONS_FLAG_ENV}=1 to enable them.`,
+          enabled: false
+        });
+      }
+      if (!project.edl) {
+        return send(res, 404, { error: 'No base EDL exists for this project yet.' });
+      }
+      const body = await readJson(req);
+      const saved = await loadProjectRecommendations(workspace, project.id);
+      const sourceRecs = Array.isArray(body.recommendations) ? body.recommendations : (saved?.recommendations ?? []);
+      const proposal = convertRecommendationsToProposedEdl({
+        project,
+        baseEdl: project.edl,
+        recommendations: sourceRecs,
+        approvedRecommendationIds: body.approvedRecommendationIds ?? []
+      });
+      if (body.persist !== false) {
+        const list = await loadProjectProposals(workspace, project.id);
+        await saveProjectProposals(workspace, project.id, [proposal, ...list].slice(0, 20));
+      }
+      return send(res, 200, { proposal });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/intelligence/recommend') {
@@ -1053,6 +1123,23 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readJson(req);
       const intelligence = await loadProjectIntelligence(workspace, project);
+      const useEngine =
+        body.useEngine === true ||
+        body.mode === 'engine' ||
+        body.providerId === 'deterministic';
+
+      if (useEngine) {
+        const result = await runRecommendationEngine({
+          project,
+          understanding: body.understanding && typeof body.understanding === 'object' ? body.understanding : null,
+          intelligence,
+          workspaceDir: workspace,
+          providerId: typeof body.providerId === 'string' && body.providerId.trim() ? body.providerId.trim() : 'deterministic',
+          persist: body.persist !== false
+        });
+        return send(res, 200, result);
+      }
+
       let understanding = body.understanding && typeof body.understanding === 'object' ? body.understanding : null;
       if (!understanding && body.useMockUnderstanding === true) {
         understanding = await understandProjectContent({
@@ -1106,7 +1193,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof ProposedEdlError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

@@ -736,4 +736,237 @@ export type UploadProgressState = {
   phase: 'uploading' | 'probing';
 };
 
-export type WorkspaceView = 'workspace' | 'sync' | 'edl' | 'projects' | 'deliverables';
+export type WorkspaceView = 'workspace' | 'sync' | 'edl' | 'intelligence' | 'projects' | 'deliverables';
+
+export type TranscriptSegment = {
+  id: string;
+  sourceId: string;
+  streamId: string;
+  text: string;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  durationSeconds: number;
+  timelineStartSeconds: number | null;
+  timelineEndSeconds: number | null;
+};
+
+export type SilenceInterval = {
+  id: string;
+  sourceId: string;
+  streamId: string;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  durationSeconds: number;
+  timelineStartSeconds: number | null;
+  timelineEndSeconds: number | null;
+};
+
+export type VisualEvent = {
+  id: string;
+  sourceId: string;
+  streamId: string;
+  streamIndex: number;
+  type: 'scene_change' | 'freeze' | 'black_frame';
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  durationSeconds: number;
+  timelineStartSeconds: number | null;
+  timelineEndSeconds: number | null;
+  detectionMethod: string;
+  parameters?: Record<string, unknown>;
+  score: number | null;
+};
+
+export type VisualKeyframe = {
+  id: string;
+  sourceId: string;
+  streamId: string;
+  streamIndex: number;
+  relativePath: string;
+  reason: string;
+  sourceTimeSeconds: number;
+  timelineTimeSeconds: number | null;
+  width: number;
+  sizeBytes: number;
+  score: number | null;
+};
+
+export type IntelligenceDocument = {
+  schemaVersion: string;
+  projectId: string;
+  status: 'complete' | 'partial' | 'failed' | 'no_audio';
+  analyzedAt?: string;
+  updatedAt?: string;
+  stale?: boolean;
+  staleReason?: string | null;
+  audioSource?: {
+    mediaId: string;
+    mediaName: string;
+    streamId: string;
+    streamIndex: number;
+    sourceLabel: string | null;
+    durationSeconds: number | null;
+    sampleRate: number | null;
+    channels: number | null;
+    channelLayout: string | null;
+    selectionReason: string;
+  } | null;
+  syncMapping?: {
+    aligned: boolean;
+    offsetSeconds: number | null;
+    status: string;
+    verificationState: SyncVerificationState;
+    manual: boolean;
+    confidence: number;
+    note?: string | null;
+  } | null;
+  model?: {
+    engine: string;
+    file: string;
+    language: string;
+    useGpu: boolean;
+  } | null;
+  transcription?: {
+    status: string;
+    error: string | null;
+    wordTimestampsSupported: boolean;
+    timestampPrecision: string | null;
+    segments: TranscriptSegment[];
+  } | null;
+  silence?: {
+    status: string;
+    error: string | null;
+    noiseThresholdDb: number;
+    minDurationSeconds: number;
+    pauses: SilenceInterval[];
+    speechIntervals: SilenceInterval[];
+  } | null;
+  visualAnalysis?: {
+    status: string;
+    analyzedAt?: string;
+    stale?: boolean;
+    staleReason?: string | null;
+    error?: string | null;
+    sources: Array<{
+      mediaId: string;
+      mediaName: string;
+      streamId: string;
+      streamIndex: number;
+      sourceLabel: string | null;
+      selectionReason: string;
+      syncMapping?: { verificationState: SyncVerificationState; offsetSeconds: number | null };
+    }>;
+    events: VisualEvent[];
+    keyframes: VisualKeyframe[];
+  } | null;
+};
+
+export type IntelligenceJobStatus = {
+  id: string;
+  kind?: 'audio' | 'visual';
+  projectId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  phase: string;
+  percent: number;
+  currentTimeSeconds: number;
+  totalDurationSeconds: number | null;
+  error: string | null;
+  intelligenceStatus: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+};
+
+export type EngineRecommendation = {
+  id: string;
+  projectId: string;
+  category: 'pacing' | 'audio' | 'visual' | 'presentation' | 'timeline_sync';
+  type: string;
+  actionType?: string;
+  title: string;
+  description: string;
+  severity: 'info' | 'low' | 'medium' | 'high';
+  confidence: { level: 'low' | 'medium' | 'high' | 'uncalibrated'; score: number | null; basis: string };
+  findingKind: 'verified' | 'inferred' | 'requires_review';
+  startTime: number | null;
+  endTime: number | null;
+  rationale: string;
+  evidence: Array<{
+    kind: string;
+    refId: string;
+    sourceId: string | null;
+    streamId: string | null;
+    sourceStartSeconds: number | null;
+    sourceEndSeconds: number | null;
+    timelineStartSeconds: number | null;
+    timelineEndSeconds: number | null;
+    detail: string;
+  }>;
+  sourceReferences: Array<{ mediaId: string | null; streamId: string | null; streamIndex: number | null; label: string | null }>;
+  status: string;
+  autoApply: boolean;
+  createdAt: string;
+};
+
+export type RecommendationStatusResponse = {
+  enabled: boolean;
+  flagEnv: string;
+  schemaVersion: string;
+  engineSchemaVersion?: string;
+  defaultRecommender: string;
+  guarantees: { noAutoApply: boolean; readOnly: boolean; requiresUserApproval: boolean };
+};
+
+export type RecommendationListResponse = {
+  projectId: string;
+  recommendations: EngineRecommendation[];
+  stats: { total: number; generatedThisRun: number; addedThisRun: number; duplicatesSkipped: number };
+  updatedAt: string | null;
+  provider: { id: string; kind: string; label: string } | null;
+};
+
+export type ProposedEdlOperation = {
+  id: string;
+  recommendationId: string;
+  actionType: string;
+  description: string;
+  rationale: string;
+  target: { section: string; id: string | null; timelineStartSeconds: number; timelineEndSeconds: number };
+  appliedToBase: boolean;
+};
+
+export type ProposedEdlDocument = {
+  schemaVersion: string;
+  proposalId: string;
+  projectId: string;
+  createdAt: string;
+  baseEdl: { version: number; edlHash: string; approvalStatus: string };
+  status: 'pending_approval' | 'approved' | 'rejected' | 'applied';
+  guarantees: { noAutoApply: boolean; readOnlyOnBaseEdl: boolean; requiresExplicitApproval: boolean; baseEdlModified: boolean };
+  approvedRecommendationIds: string[];
+  operations: ProposedEdlOperation[];
+  diff: {
+    baseEdlHash: string | null;
+    proposedEdlHash: string | null;
+    hasChanges: boolean;
+    summary: string;
+    graphicsAdded: string[];
+    graphicsModified: string[];
+    graphicsRemoved: string[];
+    cutCandidates: string[];
+    chaptersAdded: string[];
+    operationsCount: number;
+  };
+  proposedEdl: EdlDocument;
+  approval?: {
+    status: 'approved' | 'rejected';
+    decidedAt: string;
+    note: string | null;
+  };
+  applied?: {
+    appliedAt: string;
+    newEdlVersion: number;
+    newEdlHash: string;
+    baseEdlVersion: number;
+    baseEdlHash: string;
+  };
+};

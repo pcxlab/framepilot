@@ -4,6 +4,7 @@ import {
   DeliverableIcon,
   FileDataIcon,
   FolderIcon,
+  SparkIcon,
   SyncIcon,
   WorkspaceIcon
 } from './Icons';
@@ -88,6 +89,15 @@ export function Sidebar({
         >
           <FileDataIcon size={16} />
           <span>EDL Plan</span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-item ${view === 'intelligence' ? 'is-active' : ''}`}
+          onClick={() => onSelectView('intelligence')}
+        >
+          <SparkIcon size={16} />
+          <span>Intelligence</span>
         </button>
 
         <button

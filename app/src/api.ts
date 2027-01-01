@@ -3,13 +3,19 @@ import type {
   EdlDocument,
   EdlOverrides,
   EffectiveSyncReference,
+  EngineRecommendation,
   GraphicItem,
   GraphicPreviewResponse,
   GraphicSuggestResponse,
   HealthStatus,
+  IntelligenceDocument,
+  IntelligenceJobStatus,
   Media,
   Project,
   ProjectSummary,
+  ProposedEdlDocument,
+  RecommendationListResponse,
+  RecommendationStatusResponse,
   RenderJobStatus,
   RenderOptions,
   StreamPatch,
@@ -249,5 +255,65 @@ export const api = {
       body: JSON.stringify(
         typeof timelineSeconds === 'number' ? { graphic, timelineSeconds } : { graphic }
       )
+    }),
+
+  getIntelligence: () =>
+    request<{ intelligence: IntelligenceDocument | null }>('/api/intelligence'),
+
+  getIntelligenceStatus: () =>
+    request<{ activeJob: IntelligenceJobStatus | null; modelAvailable: boolean; defaultModelFile: string }>('/api/intelligence/status'),
+
+  runAudioIntelligence: (payload: Record<string, unknown> = {}) =>
+    request<{ job: IntelligenceJobStatus }>('/api/intelligence/audio/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  runVisualIntelligence: (payload: Record<string, unknown> = {}) =>
+    request<{ job: IntelligenceJobStatus }>('/api/intelligence/visual/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  cancelIntelligence: () =>
+    request<{ activeJob: IntelligenceJobStatus }>('/api/intelligence/cancel', {
+      method: 'POST'
+    }),
+
+  getRecommendStatus: () =>
+    request<RecommendationStatusResponse>('/api/intelligence/recommend/status'),
+
+  getRecommendations: () =>
+    request<RecommendationListResponse>('/api/intelligence/recommendations'),
+
+  runRecommendationEngine: () =>
+    request<RecommendationListResponse>('/api/intelligence/recommend', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ useEngine: true })
+    }),
+
+  proposeFromRecommendations: (approvedRecommendationIds: string[], recommendations?: EngineRecommendation[]) =>
+    request<{ proposal: ProposedEdlDocument }>('/api/intelligence/recommendations/propose', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ approvedRecommendationIds, ...(recommendations ? { recommendations } : {}) })
+    }),
+
+  getProposals: () =>
+    request<{ proposals: ProposedEdlDocument[] }>('/api/edl/proposals'),
+
+  approveProposal: (proposalId: string, payload: { decision: 'approved' | 'rejected'; baseEdlHash: string; note?: string | null }) =>
+    request<{ proposal: ProposedEdlDocument }>(`/api/edl/proposals/${encodeURIComponent(proposalId)}/approve`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  applyProposal: (proposalId: string) =>
+    request<{ edl: EdlDocument; proposal: ProposedEdlDocument }>(`/api/edl/proposals/${encodeURIComponent(proposalId)}/apply`, {
+      method: 'POST'
     })
 };
