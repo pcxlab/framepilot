@@ -11,6 +11,7 @@ import {
 } from './render.mjs';
 import { GRAPHIC_TYPES, validateGraphics } from './graphics.mjs';
 import { resolveGraphicPixelCoords } from './graphics-author.mjs';
+import { detectCaptionCollisions, validateCaptions } from './captions.mjs';
 
 export const EXECUTION_SCHEMA_VERSION = '1.0.0';
 export const EXECUTION_STAGES = [
@@ -160,12 +161,15 @@ export function findUnsupportedOperations(edl) {
     }
   }
 
-  if (Array.isArray(edl.captions) && edl.captions.length > 0) {
-    unsupported.push({
-      code: 'UNSUPPORTED_CAPTIONS',
-      target: 'captions',
-      detail: `EDL includes ${edl.captions.length} caption track/cue item(s), but burned-in/muxed caption execution is not yet implemented.`
-    });
+  if (edl.captions !== undefined) {
+    const capCheck = validateCaptions(edl.captions, edl.totalDurationSeconds);
+    if (!capCheck.valid) {
+      unsupported.push({
+        code: 'INVALID_CAPTIONS',
+        target: 'captions',
+        detail: `Invalid EDL captions: ${capCheck.errors.join('; ')}`
+      });
+    }
   }
 
   return unsupported;
@@ -335,6 +339,19 @@ export function buildExecutionPlan(project, rawOptions = {}) {
       target: 'audio',
       message: `Single-pass loudnorm targets ${options.targetLufs} LUFS / ${options.targetTruePeak} dBTP; dynamic speech may land ~1–2 dB away from target.`
     });
+  }
+
+  // Detect caption collisions against presenter PiP, graphics, and frame bounds
+  if (Array.isArray(edl.captions) && edl.captions.length > 0) {
+    const capCollisions = detectCaptionCollisions(edl.captions, edl, edl.overrides?.captionStyle);
+    for (const col of capCollisions) {
+      qualityChecks.push({
+        code: `CAPTION_${col.type.toUpperCase()}`,
+        severity: col.type === 'frame_overflow' ? 'error' : 'warn',
+        target: col.captionId,
+        message: col.message
+      });
+    }
   }
 
   const transitions = orderedSegments
@@ -1057,6 +1074,7 @@ export async function executeOrchestratedRender({
         percent: 92,
         outputPath: deliverable.outputPath ?? null,
         logPath: deliverable.logPath ?? null,
+        compositionMetadata: deliverable.compositionMetadata ?? null,
         elapsedSeconds: deliverable.renderElapsedSeconds ?? currentJob.elapsedSeconds
       },
       { forcePersist: true }

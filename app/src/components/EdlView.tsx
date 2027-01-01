@@ -19,6 +19,7 @@ import {
   SparkIcon
 } from './Icons';
 import { GraphicsOverlaysPanel } from './GraphicsOverlaysPanel';
+import { CaptionsPanel } from './CaptionsPanel';
 
 type EdlViewProps = {
   project: Project;
@@ -575,6 +576,12 @@ export function EdlView({
             edl={edl}
             busy={busy}
             onSaveGraphics={graphics => onUpdateEdl({ graphics })}
+          />
+
+          <CaptionsPanel
+            edl={edl}
+            busy={busy}
+            onSaveCaptions={(captions, captionStyle) => onUpdateEdl({ captions, captionStyle })}
           />
 
           {/* Secondary Retention & History */}

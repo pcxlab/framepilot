@@ -6,6 +6,13 @@ import { validateRenderedOutputQuality } from './execution-orchestrator.mjs';
 import { resolveGraphicPixelCoords } from './graphics-author.mjs';
 import { resolvePresenterPipGeometry } from './render.mjs';
 import { correlatePcmWindows, extractAudioWindowPcm } from './sync.mjs';
+import {
+  detectCaptionCollisions,
+  normalizeCaptionStyle,
+  resolveCaptionLayoutBox,
+  validateCaptions,
+  wrapCaptionText
+} from './captions.mjs';
 
 export const QA_SCHEMA_VERSION = '1.0.0';
 
@@ -281,6 +288,18 @@ export function buildSamplePlan({
     add(g.timelineIn + Math.min(0.2, gDur / 4), `graphic_appear:${g.id}`, 0);
     add((g.timelineIn + g.timelineOut) / 2, `graphic_mid:${g.id}`, 1);
     if (g.timelineOut < dur - 0.2) add(Math.min(safeEnd, g.timelineOut + 0.15), `graphic_disappear:${g.id}`, 1);
+  }
+
+  // Caption cue midpoints (sample up to 4 representative cues so long tracks stay bounded)
+  const capCues = Array.isArray(edl?.captions) ? edl.captions : [];
+  if (capCues.length > 0) {
+    const step = Math.max(1, Math.ceil(capCues.length / 4));
+    for (let i = 0; i < capCues.length; i += step) {
+      const c = capCues[i];
+      if (Number.isFinite(c?.startSeconds) && Number.isFinite(c?.endSeconds) && c.endSeconds > c.startSeconds) {
+        add((c.startSeconds + c.endSeconds) / 2, `caption_mid:${c.id}`, 0);
+      }
+    }
   }
 
   // Scene changes (if supplied from visual intelligence)
@@ -1595,15 +1614,96 @@ export async function runQualityAssurance({
   syncChecks.push(waveformResult.check);
   if (waveformResult.finding) findings.push(waveformResult.finding);
 
-  // 6. Caption validation
+  // 6. Caption validation (supports burned-in ASS verification + safe-area pixel check)
+  const renderedWithCaptions = Boolean(execution?.compositionMetadata?.captions?.rendered === true);
   const captionResult = validateCaptionsForQa({
     edl,
     outW,
     outH,
-    renderedWithCaptions: false
+    renderedWithCaptions
   });
+
+  // Also check canonical schema & layout collisions when captions are rendered with Milestone 9 model
+  if (Array.isArray(edl.captions) && edl.captions.length > 0 && renderedWithCaptions) {
+    const capVal = validateCaptions(edl.captions, edl.totalDurationSeconds);
+    for (const errMsg of capVal.errors) {
+      findings.push({
+        id: `cap-schema-${findings.length + 1}`,
+        category: 'captions',
+        severity: 'high',
+        status: 'fail',
+        confidence: 'high',
+        timestampSeconds: 0,
+        message: errMsg,
+        recommendedAction: 'Fix invalid caption cue before re-rendering.'
+      });
+    }
+    const collisions = detectCaptionCollisions(edl.captions, edl, edl.overrides?.captionStyle);
+    for (const col of collisions) {
+      findings.push({
+        id: `cap-col-${col.type}-${col.captionId}-${col.targetId}`,
+        category: 'captions',
+        severity: col.type === 'frame_overflow' ? 'high' : 'medium',
+        status: col.type === 'frame_overflow' ? 'fail' : 'warning',
+        confidence: 'high',
+        timestampSeconds: col.startSeconds,
+        message: col.message,
+        recommendedAction: 'Adjust caption alignment/safe margins or move presenter/graphic to clear the caption zone.'
+      });
+    }
+
+    // Verify rendered pixel contrast inside caption safe area on at least one sampled active cue frame
+    const style = normalizeCaptionStyle(edl.overrides?.captionStyle);
+    let visibleCueChecks = 0;
+    let lowContrastCues = 0;
+    for (const c of edl.captions.slice(0, 6)) {
+      const sample = decodedSamples.find(f => f.timestampSeconds >= c.startSeconds && f.timestampSeconds <= c.endSeconds);
+      if (!sample) continue;
+      visibleCueChecks++;
+      const lines = wrapCaptionText(c.text, style.maxCharsPerLine, style.maxLines);
+      const box = resolveCaptionLayoutBox(style, outW, outH, lines.length);
+      const scaledBox = {
+        x: box.x * (cfg.analysisWidth / outW),
+        y: box.y * (cfg.analysisHeight / outH),
+        width: Math.max(4, box.width * (cfg.analysisWidth / outW)),
+        height: Math.max(4, box.height * (cfg.analysisHeight / outH))
+      };
+      const st = regionStats(frameBuffers.get(sample.frameId), cfg.analysisWidth, cfg.analysisHeight, scaledBox);
+      if (st.lumaStdDev < 4) lowContrastCues++;
+    }
+
+    const hasCapFail = findings.some(f => f.category === 'captions' && f.status === 'fail');
+    const hasCapWarn = findings.some(f => f.category === 'captions' && f.status === 'warning');
+    if (visibleCueChecks > 0 && lowContrastCues === visibleCueChecks) {
+      findings.push({
+        id: 'cap-pixel-low-contrast',
+        category: 'captions',
+        severity: 'medium',
+        status: 'needs_review',
+        confidence: 'low',
+        timestampSeconds: edl.captions[0].startSeconds ?? 0,
+        message: 'Sampled caption safe area showed very low pixel variance; verify burned-in captions visually.',
+        recommendedAction: 'Inspect sampled caption evidence frames manually.'
+      });
+    }
+    captionResult.check = {
+      id: 'captions',
+      category: 'captions',
+      label: 'Caption rendering & validation',
+      status: hasCapFail
+        ? 'fail'
+        : hasCapWarn
+          ? 'warning'
+          : visibleCueChecks === 0 || lowContrastCues > 0
+            ? 'needs_review'
+            : 'pass',
+      confidence: visibleCueChecks > 0 ? 'medium' : 'low',
+      detail: `Burned-in ASS (${edl.captions.length} cue(s)); ${visibleCueChecks} sampled active cue frame(s) inspected (semantic/OCR text accuracy requires human review).`
+    };
+  }
+
   const captionChecks = [captionResult.check];
-  findings.push(...captionResult.findings);
+  findings.push(...captionResult.findings.filter(f => !(renderedWithCaptions && f.id === 'cap-unrendered')));
 
   // 7. Compute honest overall QA classification
   const visualHasFail = visualChecks.some(c => c.status === 'fail');

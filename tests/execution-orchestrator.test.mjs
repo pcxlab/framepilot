@@ -340,11 +340,11 @@ test('validateExecutionRequest blocks unapproved, pending proposal, stale, misma
       err => err.code === 'UNSUPPORTED_OPERATION'
     );
 
-    // Unsupported captions
+    // Invalid captions rejected before rendering (Milestone 9 validates canonical caption cues)
     const withCaptions = makeFixtureProject({ screenPath, edlOverrides: { captions: [{ text: 'Hello' }] } });
     await assert.rejects(
       () => validateExecutionRequest(withCaptions),
-      err => err.code === 'UNSUPPORTED_OPERATION'
+      err => err.code === 'INVALID_CAPTIONS' && err.statusCode === 400
     );
   } finally {
     await fs.rm(dir, { recursive: true, force: true });

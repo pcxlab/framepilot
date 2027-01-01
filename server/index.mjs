@@ -111,6 +111,16 @@ import {
   loadQaReports,
   runQualityAssurance
 } from './quality-assurance.mjs';
+import {
+  CAPTION_STYLE_PRESETS,
+  CaptionError,
+  detectCaptionCollisions,
+  exportCaptionsSrt,
+  exportCaptionsVtt,
+  generateCaptionsFromTranscript,
+  normalizeCaptionStyle,
+  validateCaptions
+} from './captions.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -518,11 +528,26 @@ const server = http.createServer(async (req, res) => {
         }
         incoming.graphics = check.normalized;
       }
+      if (Object.prototype.hasOwnProperty.call(incoming, 'captions')) {
+        const capCheck = validateCaptions(incoming.captions, project.edl.totalDurationSeconds);
+        if (!capCheck.valid) {
+          return send(res, 400, { error: `Invalid captions: ${capCheck.errors.join('; ')}` });
+        }
+        incoming.captions = capCheck.normalized;
+      }
+      if (Object.prototype.hasOwnProperty.call(incoming, 'captionStyle') && incoming.captionStyle !== undefined) {
+        incoming.captionStyle = normalizeCaptionStyle(incoming.captionStyle);
+      }
       const mergedSegments = incoming.segments && typeof incoming.segments === 'object'
         ? { ...(project.edl.overrides?.segments ?? {}), ...incoming.segments }
         : (project.edl.overrides?.segments ?? {});
+      const changeType = Object.prototype.hasOwnProperty.call(incoming, 'captions') || Object.prototype.hasOwnProperty.call(incoming, 'captionStyle')
+        ? 'captions-update'
+        : Object.prototype.hasOwnProperty.call(incoming, 'graphics')
+          ? 'graphics-update'
+          : 'composition-override';
       const edl = await planProjectEdl(project, {
-        changeType: Object.prototype.hasOwnProperty.call(incoming, 'graphics') ? 'graphics-update' : 'composition-override',
+        changeType,
         overrides: {
           ...(project.edl.overrides ?? {}),
           ...incoming,
@@ -922,6 +947,64 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/captions/generate') {
+      if (!project.edl) {
+        return send(res, 404, { error: 'Generate an EDL before generating captions.' });
+      }
+      const body = await readJson(req);
+      let transcriptSegments = Array.isArray(body?.transcriptSegments) ? body.transcriptSegments : null;
+      let sourceMeta = null;
+      if (!transcriptSegments) {
+        const intel = await loadProjectIntelligence(workspace, project);
+        transcriptSegments = intel?.transcription?.segments ?? [];
+        if (intel?.audioSource) {
+          sourceMeta = {
+            mediaId: intel.audioSource.mediaId,
+            streamId: intel.audioSource.streamId,
+            language: intel.model?.language ?? null,
+            engine: intel.model?.engine ?? 'whisper'
+          };
+        }
+      }
+      const result = generateCaptionsFromTranscript({
+        transcriptSegments,
+        edl: project.edl,
+        style: body?.style ?? project.edl.overrides?.captionStyle,
+        language: typeof body?.language === 'string' ? body.language : null,
+        sourceMeta
+      });
+      const collisions = detectCaptionCollisions(result.captions, project.edl, body?.style ?? project.edl.overrides?.captionStyle);
+      return send(res, 200, {
+        ...result,
+        collisions,
+        presets: CAPTION_STYLE_PRESETS
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captions/validate') {
+      if (!project.edl) {
+        return send(res, 404, { error: 'Generate an EDL before validating captions.' });
+      }
+      const body = await readJson(req);
+      const cues = Array.isArray(body?.captions) ? body.captions : (project.edl.captions ?? []);
+      const style = body?.style ?? project.edl.overrides?.captionStyle;
+      const validation = validateCaptions(cues, project.edl.totalDurationSeconds);
+      const collisions = validation.valid ? detectCaptionCollisions(validation.normalized, project.edl, style) : [];
+      return send(res, 200, { ...validation, collisions });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/captions/export') {
+      const body = await readJson(req);
+      const format = body?.format === 'vtt' ? 'vtt' : 'srt';
+      const cues = Array.isArray(body?.captions) ? body.captions : (project.edl?.captions ?? []);
+      const validation = validateCaptions(cues, project.edl?.totalDurationSeconds ?? null);
+      if (!validation.valid) {
+        return send(res, 400, { error: `Invalid captions: ${validation.errors.join('; ')}` });
+      }
+      const content = format === 'vtt' ? exportCaptionsVtt(validation.normalized) : exportCaptionsSrt(validation.normalized);
+      return send(res, 200, { format, cueCount: validation.normalized.length, content });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/qa/run') {
       const body = await readJson(req);
       const execId = typeof body?.executionId === 'string' ? body.executionId.trim() : '';
@@ -940,7 +1023,10 @@ const server = http.createServer(async (req, res) => {
       if (!safeOut) return send(res, 404, { error: 'Execution output file path is unavailable.' });
       const report = await runQualityAssurance({
         project,
-        execution: execRecord,
+        execution: {
+          ...execRecord,
+          compositionMetadata: execRecord.compositionMetadata ?? deliv?.compositionMetadata ?? null
+        },
         outputPath: safeOut,
         workspaceDir: workspace,
         samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
@@ -1404,7 +1490,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

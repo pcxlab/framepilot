@@ -1,5 +1,8 @@
 import type {
   AgentPlan,
+  CaptionCollision,
+  CaptionCue,
+  CaptionStyle,
   EdlDocument,
   EdlOverrides,
   EffectiveSyncReference,
@@ -292,6 +295,38 @@ export const api = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ decision, ...(note ? { note } : {}) })
+    }),
+
+  generateCaptions: (payload: { style?: Partial<CaptionStyle>; language?: string } = {}) =>
+    request<{
+      captions: CaptionCue[];
+      unmappedCount: number;
+      warnings: string[];
+      collisions: CaptionCollision[];
+    }>('/api/captions/generate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  validateCaptions: (captions: CaptionCue[], style?: Partial<CaptionStyle>) =>
+    request<{
+      valid: boolean;
+      errors: string[];
+      warnings: string[];
+      normalized: CaptionCue[];
+      collisions: CaptionCollision[];
+    }>('/api/captions/validate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ captions, ...(style ? { style } : {}) })
+    }),
+
+  exportCaptions: (captions: CaptionCue[], format: 'srt' | 'vtt') =>
+    request<{ format: 'srt' | 'vtt'; cueCount: number; content: string }>('/api/captions/export', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ captions, format })
     }),
 
   suggestGraphics: () =>

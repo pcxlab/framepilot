@@ -7,6 +7,7 @@ import {
   selectSyncReference
 } from './sync.mjs';
 import { validateGraphics } from './graphics.mjs';
+import { normalizeCaptionStyle, validateCaptions } from './captions.mjs';
 
 export const EDL_SCHEMA_VERSION = '1.0.0';
 
@@ -981,10 +982,15 @@ export function buildDeterministicEdl(project, options = {}) {
       presenterPrimaryStreamId: userOverrides.presenterPrimaryStreamId ?? null,
       includeSecondaryAudioAsBackup: preserveSecondaryAudioBackup,
       segments: segmentOverrides,
-      ...(Array.isArray(userOverrides.graphics) ? { graphics: userOverrides.graphics } : {})
+      ...(Array.isArray(userOverrides.graphics) ? { graphics: userOverrides.graphics } : {}),
+      ...(Array.isArray(userOverrides.captions) ? { captions: userOverrides.captions } : {}),
+      ...(userOverrides.captionStyle ? { captionStyle: normalizeCaptionStyle(userOverrides.captionStyle) } : {})
     },
     ...(Array.isArray(userOverrides.graphics) && userOverrides.graphics.length > 0
       ? { graphics: userOverrides.graphics }
+      : {}),
+    ...(Array.isArray(userOverrides.captions) && userOverrides.captions.length > 0
+      ? { captions: userOverrides.captions }
       : {}),
     segments,
     warnings,
@@ -1073,6 +1079,13 @@ export function validateEdl(edl) {
     }
   }
 
+  if (edl.captions !== undefined) {
+    const capValidation = validateCaptions(edl.captions, edl.totalDurationSeconds);
+    if (!capValidation.valid) {
+      errors.push(...capValidation.errors);
+    }
+  }
+
   return { valid: errors.length === 0, errors };
 }
 
@@ -1089,7 +1102,8 @@ export function computeEdlHash(edl) {
     strategy: edl.strategy,
     overrides: edl.overrides,
     segments: edl.segments,
-    ...(Array.isArray(edl.graphics) && edl.graphics.length > 0 ? { graphics: edl.graphics } : {})
+    ...(Array.isArray(edl.graphics) && edl.graphics.length > 0 ? { graphics: edl.graphics } : {}),
+    ...(Array.isArray(edl.captions) && edl.captions.length > 0 ? { captions: edl.captions } : {})
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }

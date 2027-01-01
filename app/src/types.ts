@@ -767,6 +767,60 @@ export type EdlOverrides = {
   includeSecondaryAudioAsBackup?: boolean;
   segments?: Record<string, { presenterVisible?: boolean; transitionIn?: EdlTransitionStyle }>;
   graphics?: GraphicItem[];
+  captions?: CaptionCue[];
+  captionStyle?: CaptionStyle;
+};
+
+export type CaptionReviewStatus = 'generated' | 'edited' | 'reviewed' | 'needs_review';
+export type CaptionAlignment = 'bottom-center' | 'top-center' | 'bottom-left' | 'bottom-right';
+
+export type CaptionStyle = {
+  presetId: 'clean_dark' | 'high_contrast' | 'subtle_bar';
+  fontFamily: string;
+  fontSizeRatio: number;
+  textColor: string;
+  outlineColor: string;
+  backgroundColor: string;
+  backgroundOpacity: number;
+  outlineWidth: number;
+  shadow: number;
+  bold: boolean;
+  alignment: CaptionAlignment;
+  safeMarginBottomRatio: number;
+  safeMarginSideRatio: number;
+  maxCharsPerLine: number;
+  maxLines: number;
+};
+
+export type CaptionCue = {
+  id: string;
+  text: string;
+  startSeconds: number;
+  endSeconds: number;
+  speaker: string | null;
+  language: string | null;
+  confidence: number | null;
+  reviewStatus: CaptionReviewStatus;
+  stylePreset?: string;
+  alignment?: CaptionAlignment;
+  provenance?: {
+    source: string;
+    sourceId: string | null;
+    streamId: string | null;
+    segmentId: string | null;
+    sourceStartSeconds: number | null;
+    sourceEndSeconds: number | null;
+    transcriptRefId: string | null;
+  };
+};
+
+export type CaptionCollision = {
+  type: 'frame_overflow' | 'presenter_overlap' | 'graphic_overlap';
+  captionId: string;
+  targetId: string;
+  startSeconds: number;
+  endSeconds: number;
+  message: string;
 };
 
 export type EdlWarning = {
@@ -890,6 +944,7 @@ export type EdlDocument = {
   };
   overrides: EdlOverrides;
   graphics?: GraphicItem[];
+  captions?: CaptionCue[];
   segments: EdlSegment[];
   warnings: EdlWarning[];
   unresolvedDecisions: EdlUnresolvedDecision[];

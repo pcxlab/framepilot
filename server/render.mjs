@@ -4,6 +4,12 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { renderGraphicsAssets, resolveGraphicCoords, validateGraphics } from './graphics.mjs';
+import {
+  buildAssSubtitles,
+  escapeFfmpegFilterPath,
+  normalizeCaptionStyle,
+  validateCaptions
+} from './captions.mjs';
 
 export const DEFAULT_RENDER_OPTIONS = {
   normalizeAudio: true,
@@ -154,6 +160,13 @@ export async function validateRenderReadiness(project) {
     }
   }
 
+  if (edl.captions !== undefined) {
+    const capCheck = validateCaptions(edl.captions, edl.totalDurationSeconds);
+    if (!capCheck.valid) {
+      throw new RenderError(`Invalid EDL captions: ${capCheck.errors.join('; ')}`, 400, 'INVALID_CAPTIONS');
+    }
+  }
+
   return { edl, mediaById };
 }
 
@@ -161,7 +174,7 @@ export async function validateRenderReadiness(project) {
  * Pure, deterministic builder that compiles an approved EDL into FFmpeg inputs,
  * filter graph, and encoding arguments. Exported for unit testing.
  */
-export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath = null, graphicAssets = [] } = {}) {
+export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath = null, graphicAssets = [], captionAssPath = null } = {}) {
   const options = normalizeRenderOptions(rawOptions);
   const edl = project.edl;
   const mediaById = new Map((project.media ?? []).map(m => [m.id, m]));
@@ -225,6 +238,7 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
       outputPath,
       maskPath,
       graphicAssets,
+      captionAssPath,
       edl,
       outW,
       outH,
@@ -288,8 +302,14 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     inputEntries: inputs
   });
 
+  const postCapLabel = appendCaptionBurnIn({
+    captionAssPath,
+    baseVideoLabel: currentVideoLabel,
+    filterParts
+  });
+
   // Enforce standard yuv420p tv-range right before encoding
-  filterParts.push(`[${currentVideoLabel}]format=yuv420p[vout]`);
+  filterParts.push(`[${postCapLabel}]format=yuv420p[vout]`);
 
   let hasAudio = false;
   if (baseAudioSeg) {
@@ -335,6 +355,7 @@ function buildMultiSegmentRenderPlan({
   outputPath,
   maskPath,
   graphicAssets = [],
+  captionAssPath = null,
   edl,
   outW,
   outH,
@@ -514,7 +535,13 @@ function buildMultiSegmentRenderPlan({
     inputEntries: inputs
   });
 
-  filterParts.push(`[${postGfxLabel}]format=yuv420p[vout]`);
+  const postCapLabel = appendCaptionBurnIn({
+    captionAssPath,
+    baseVideoLabel: postGfxLabel,
+    filterParts
+  });
+
+  filterParts.push(`[${postCapLabel}]format=yuv420p[vout]`);
 
   // Build continuous / stitched audio track matching exact timeline duration
   let hasAudio = false;
@@ -865,6 +892,14 @@ function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inp
   return currentLabel;
 }
 
+function appendCaptionBurnIn({ captionAssPath, baseVideoLabel, filterParts }) {
+  if (!captionAssPath) return baseVideoLabel;
+  const escaped = escapeFfmpegFilterPath(captionAssPath);
+  const outLabel = 'vcap';
+  filterParts.push(`[${baseVideoLabel}]ass='${escaped}'[${outLabel}]`);
+  return outLabel;
+}
+
 function finalizeRenderPlan({
   inputs,
   filterParts,
@@ -1022,8 +1057,11 @@ export async function executeRenderJob({
   const logPath = path.join(deliverablesDir, `${baseName}.render.log`);
   const maskPath = path.join(deliverablesDir, `${baseName}.pip-mask.png`);
   const gfxRootDir = path.join(deliverablesDir, `${baseName}.gfx`);
+  const captionAssPath = path.join(deliverablesDir, `${baseName}.captions.ass`);
 
   const hasGraphics = Array.isArray(edl.graphics) && edl.graphics.length > 0;
+  const hasCaptions = Array.isArray(edl.captions) && edl.captions.length > 0;
+  const captionStyle = hasCaptions ? normalizeCaptionStyle(edl.overrides?.captionStyle) : null;
   const startedAt = Date.now();
   const logStream = createWriteStream(logPath, { flags: 'w' });
   logStream.write(
@@ -1087,7 +1125,24 @@ export async function executeRenderJob({
       );
     }
 
-    plan = buildRenderPlan(project, options, { outputPath: partPath, maskPath, graphicAssets });
+    let activeCaptionAssPath = null;
+    if (hasCaptions) {
+      const assContent = buildAssSubtitles(edl.captions, {
+        width: edl.output.width || 1920,
+        height: edl.output.height || 1080,
+        style: captionStyle
+      });
+      await fs.writeFile(captionAssPath, assContent, 'utf8');
+      activeCaptionAssPath = captionAssPath;
+      logStream.write(`Captions ASS generated: ${edl.captions.length} cue(s) (${captionStyle.presetId})\n`);
+    }
+
+    plan = buildRenderPlan(project, options, {
+      outputPath: partPath,
+      maskPath,
+      graphicAssets,
+      captionAssPath: activeCaptionAssPath
+    });
     logStream.write(
       `Command: ${ffmpegBin} ${plan.args.map(a => (a.includes(' ') || a.includes(';') ? `"${a}"` : a)).join(' ')}\n\n`
     );
@@ -1176,7 +1231,20 @@ export async function executeRenderJob({
       compositionMode: plan.compositionMode,
       compositionMetadata: {
         output: plan.expectedOutput,
-        presenterLayouts: plan.presenterLayouts ?? []
+        presenterLayouts: plan.presenterLayouts ?? [],
+        ...(hasCaptions
+          ? {
+              captions: {
+                rendered: true,
+                burnedIn: true,
+                mode: 'burned-in-ass',
+                cueCount: edl.captions.length,
+                style: captionStyle
+              }
+            }
+          : {
+              captions: { rendered: false, burnedIn: false, cueCount: 0 }
+            })
       },
       status: 'ready',
       progress: 100,
@@ -1204,6 +1272,7 @@ export async function executeRenderJob({
       await fs.rm(mp, { force: true }).catch(() => {});
     }
     await fs.rm(gfxRootDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(captionAssPath, { force: true }).catch(() => {});
     logStream.end();
   }
 }
