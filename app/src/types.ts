@@ -318,6 +318,76 @@ export type EdlPipPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top
 export type EdlGapFallback = 'secondary-presenter-pip' | 'hold-screen-only' | 'hide-pip';
 export type EdlTransitionStyle = 'cut' | 'crossfade';
 
+export type GraphicType = 'lower-third' | 'callout' | 'highlight';
+export type GraphicPosition =
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'top-left'
+  | 'top-right'
+  | 'center'
+  | 'custom';
+
+export type GraphicItem = {
+  id: string;
+  type: GraphicType;
+  timelineIn: number;
+  timelineOut: number;
+  width: number;
+  height: number;
+  position: GraphicPosition;
+  x?: number;
+  y?: number;
+  marginPx?: number;
+  zIndex?: number;
+  props: {
+    title?: string;
+    subtitle?: string;
+    body?: string;
+    badge?: string;
+    label?: string;
+    accentColor?: string;
+    color?: string;
+    backgroundColor?: string;
+    textColor?: string;
+    strokeWidth?: number;
+    borderRadius?: number;
+    animation?: string;
+  };
+};
+
+export type GraphicSuggestResponse = {
+  drafts: GraphicItem[];
+  provider: { id: string; kind: 'deterministic' | 'model'; label: string };
+  note: string;
+};
+
+export type GraphicPreviewResponse = {
+  graphic: GraphicItem;
+  frame: number;
+  durationInFrames: number;
+  timelineSeconds: number;
+  outputWidth: number;
+  outputHeight: number;
+  coords: { x: number; y: number };
+  frameInfo: {
+    segmentId: string;
+    segmentIndex: number;
+    layout: string;
+    baseMediaName: string | null;
+    baseSourceTimeSeconds: number | null;
+    presenterMediaName: string | null;
+    presenterSourceTimeSeconds: number | null;
+    transition: {
+      type: string;
+      durationSeconds: number;
+      progress: number;
+      fromSegmentId: string;
+    } | null;
+  };
+  graphicPngDataUrl: string;
+  framePngDataUrl: string;
+};
+
 export type EdlSourceRef = {
   mediaId: string;
   mediaName: string;
@@ -467,6 +537,7 @@ export type EdlOverrides = {
   presenterPrimaryStreamId?: string | null;
   includeSecondaryAudioAsBackup?: boolean;
   segments?: Record<string, { presenterVisible?: boolean; transitionIn?: EdlTransitionStyle }>;
+  graphics?: GraphicItem[];
 };
 
 export type EdlWarning = {
@@ -589,6 +660,7 @@ export type EdlDocument = {
     provenance: Record<string, string>;
   };
   overrides: EdlOverrides;
+  graphics?: GraphicItem[];
   segments: EdlSegment[];
   warnings: EdlWarning[];
   unresolvedDecisions: EdlUnresolvedDecision[];

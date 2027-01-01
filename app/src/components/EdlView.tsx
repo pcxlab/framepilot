@@ -18,6 +18,7 @@ import {
   ShieldCheckIcon,
   SparkIcon
 } from './Icons';
+import { GraphicsOverlaysPanel } from './GraphicsOverlaysPanel';
 
 type EdlViewProps = {
   project: Project;
@@ -569,6 +570,12 @@ export function EdlView({
               </div>
             )}
           </section>
+
+          <GraphicsOverlaysPanel
+            edl={edl}
+            busy={busy}
+            onSaveGraphics={graphics => onUpdateEdl({ graphics })}
+          />
 
           {/* Secondary Retention & History */}
           <div className="deliverables-layout">

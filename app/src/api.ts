@@ -3,6 +3,9 @@ import type {
   EdlDocument,
   EdlOverrides,
   EffectiveSyncReference,
+  GraphicItem,
+  GraphicPreviewResponse,
+  GraphicSuggestResponse,
   HealthStatus,
   Media,
   Project,
@@ -230,5 +233,21 @@ export const api = {
   cancelRender: () =>
     request<{ activeRender: RenderJobStatus }>('/api/render/cancel', {
       method: 'POST'
+    }),
+
+  suggestGraphics: () =>
+    request<GraphicSuggestResponse>('/api/graphics/suggest', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({})
+    }),
+
+  previewGraphic: (graphic: GraphicItem, timelineSeconds?: number) =>
+    request<GraphicPreviewResponse>('/api/graphics/preview', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        typeof timelineSeconds === 'number' ? { graphic, timelineSeconds } : { graphic }
+      )
     })
 };

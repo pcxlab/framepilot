@@ -47,6 +47,13 @@ import {
   streamLocalFileWithRange,
   validateRenderReadiness
 } from './render.mjs';
+import { GraphicError, validateGraphics } from './graphics.mjs';
+import {
+  extractRealTimelineFramePng,
+  renderGraphicPreviewStill,
+  resolveGraphicPixelCoords,
+  suggestProjectGraphics
+} from './graphics-author.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workspace = path.join(root, 'workspace');
@@ -439,11 +446,18 @@ const server = http.createServer(async (req, res) => {
         return send(res, 404, { error: 'Generate an EDL before editing decisions.' });
       }
       const incoming = body.overrides && typeof body.overrides === 'object' ? body.overrides : body;
+      if (Object.prototype.hasOwnProperty.call(incoming, 'graphics')) {
+        const check = validateGraphics(incoming.graphics, project.edl.totalDurationSeconds);
+        if (!check.valid) {
+          return send(res, 400, { error: `Invalid graphics: ${check.errors.join('; ')}` });
+        }
+        incoming.graphics = check.normalized;
+      }
       const mergedSegments = incoming.segments && typeof incoming.segments === 'object'
         ? { ...(project.edl.overrides?.segments ?? {}), ...incoming.segments }
         : (project.edl.overrides?.segments ?? {});
       const edl = await planProjectEdl(project, {
-        changeType: 'composition-override',
+        changeType: Object.prototype.hasOwnProperty.call(incoming, 'graphics') ? 'graphics-update' : 'composition-override',
         overrides: {
           ...(project.edl.overrides ?? {}),
           ...incoming,
@@ -457,6 +471,69 @@ const server = http.createServer(async (req, res) => {
       }
       await persistProject();
       return send(res, 200, { edl });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/graphics/suggest') {
+      if (!project.edl) {
+        return send(res, 404, { error: 'Generate an EDL before drafting graphics.' });
+      }
+      const result = await suggestProjectGraphics(project, project.edl);
+      return send(res, 200, result);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/graphics/preview') {
+      if (!project.edl) {
+        return send(res, 404, { error: 'Generate an EDL before previewing graphics.' });
+      }
+      const body = await readJson(req);
+      const rawGraphic = body.graphic;
+      const fps = project.edl.output?.frameRate || 30;
+      const totalDur = project.edl.totalDurationSeconds;
+      const still = await renderGraphicPreviewStill({
+        graphic: rawGraphic,
+        fps,
+        totalDurationSeconds: totalDur
+      });
+      const defaultPreviewTime =
+        still.graphic.timelineIn + Math.min(0.6, (still.graphic.timelineOut - still.graphic.timelineIn) / 2);
+      const requestedTime =
+        typeof body.timelineSeconds === 'number' && Number.isFinite(body.timelineSeconds)
+          ? body.timelineSeconds
+          : defaultPreviewTime;
+      const { pngBuffer: frameBuffer, frameInfo } = await extractRealTimelineFramePng({
+        project,
+        edl: project.edl,
+        timelineSeconds: requestedTime
+      });
+      const coords = resolveGraphicPixelCoords(still.graphic, frameInfo.outputWidth, frameInfo.outputHeight);
+      return send(res, 200, {
+        graphic: still.graphic,
+        frame: still.frame,
+        durationInFrames: still.durationInFrames,
+        timelineSeconds: frameInfo.timelineSeconds,
+        outputWidth: frameInfo.outputWidth,
+        outputHeight: frameInfo.outputHeight,
+        coords,
+        frameInfo: {
+          segmentId: frameInfo.segmentId,
+          segmentIndex: frameInfo.segmentIndex,
+          layout: frameInfo.layout,
+          baseMediaName: frameInfo.base?.mediaName ?? null,
+          baseSourceTimeSeconds: frameInfo.base?.sourceTimeSeconds ?? null,
+          presenterMediaName: frameInfo.presenter?.mediaName ?? null,
+          presenterSourceTimeSeconds: frameInfo.presenter?.sourceTimeSeconds ?? null,
+          transition: frameInfo.transition
+            ? {
+                type: frameInfo.transition.type,
+                durationSeconds: frameInfo.transition.durationSeconds,
+                progress: frameInfo.transition.progress,
+                fromSegmentId: frameInfo.transition.fromSegmentId
+              }
+            : null
+        },
+        graphicPngDataUrl: `data:image/png;base64,${still.pngBuffer.toString('base64')}`,
+        framePngDataUrl: `data:image/png;base64,${frameBuffer.toString('base64')}`
+      });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/edl/approval') {
@@ -638,7 +715,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

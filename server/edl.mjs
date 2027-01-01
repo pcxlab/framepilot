@@ -980,8 +980,12 @@ export function buildDeterministicEdl(project, options = {}) {
       screenStreamId: userOverrides.screenStreamId ?? null,
       presenterPrimaryStreamId: userOverrides.presenterPrimaryStreamId ?? null,
       includeSecondaryAudioAsBackup: preserveSecondaryAudioBackup,
-      segments: segmentOverrides
+      segments: segmentOverrides,
+      ...(Array.isArray(userOverrides.graphics) ? { graphics: userOverrides.graphics } : {})
     },
+    ...(Array.isArray(userOverrides.graphics) && userOverrides.graphics.length > 0
+      ? { graphics: userOverrides.graphics }
+      : {}),
     segments,
     warnings,
     unresolvedDecisions
