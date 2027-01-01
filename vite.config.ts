@@ -6,7 +6,7 @@ export default defineConfig({
   server: {
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:4317',
+        target: process.env.VITE_API_TARGET || 'http://127.0.0.1:4317',
         // Disable proxy timeouts so 10 GB+ streaming uploads and FFprobe inspection never abort mid-flight.
         timeout: 0,
         proxyTimeout: 0

@@ -157,6 +157,7 @@ export function DeliverablesView({
       const { report } = await api.runQa(executionId);
       setQaReports(prev => [report, ...prev.filter(r => r.qaId !== report.qaId)]);
       setExpandedJobId(executionId);
+      api.getAuditEvents(30).then(setAuditLog).catch(() => {});
     } catch (err) {
       setQaError((err as Error).message);
     } finally {
@@ -170,6 +171,7 @@ export function DeliverablesView({
     try {
       const { report } = await api.decideQaApproval(qaId, decision);
       setQaReports(prev => prev.map(r => (r.qaId === report.qaId ? report : r)));
+      api.getAuditEvents(30).then(setAuditLog).catch(() => {});
     } catch (err) {
       setQaError((err as Error).message);
     } finally {

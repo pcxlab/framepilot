@@ -131,7 +131,21 @@ import {
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const workspace = path.join(root, 'workspace');
+const defaultWorkspace = path.join(root, 'workspace');
+const isTestMode = process.env.FRAMEPILOT_TEST_MODE === '1';
+const workspace = (() => {
+  if (!isTestMode) return defaultWorkspace;
+  const raw = process.env.FRAMEPILOT_WORKSPACE_DIR;
+  if (!raw || !raw.trim()) {
+    throw new Error('FRAMEPILOT_TEST_MODE=1 requires an explicit FRAMEPILOT_WORKSPACE_DIR outside the production workspace.');
+  }
+  const resolved = path.resolve(raw.trim());
+  const relToDefault = path.relative(defaultWorkspace, resolved);
+  if (relToDefault === '' || (!relToDefault.startsWith('..') && !path.isAbsolute(relToDefault))) {
+    throw new Error(`Refusing to start in test mode: workspace "${resolved}" overlaps production workspace "${defaultWorkspace}".`);
+  }
+  return resolved;
+})();
 const projectsDir = path.join(workspace, 'projects');
 const projectFile = path.join(workspace, 'project.json');
 const port = Number(process.env.PORT ?? 4317);

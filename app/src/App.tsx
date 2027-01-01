@@ -437,10 +437,12 @@ export default function App() {
         const data = await api.getRenderStatus();
         if (cancelled) return;
         const next = data.activeRender;
-        setRenderJob(next);
-        if (next && next.status !== 'running') {
+        if (next && next.status !== 'running' && next.status !== 'queued') {
+          // Refresh project BEFORE calling setRenderJob so the status change cleanup cannot cancel setProject!
           const refreshed = await api.getProject();
-          if (!cancelled) setProject(refreshed);
+          if (cancelled) return;
+          setProject(refreshed);
+          setRenderJob(next);
           if (next.status === 'completed') {
             showToast(`Render complete for EDL v${next.edlVersion} (#${next.edlHash}).`, 'ok');
           } else if (next.status === 'cancelled') {
@@ -448,7 +450,9 @@ export default function App() {
           } else {
             showToast(next.error || 'Render failed.', 'error');
           }
+          return;
         }
+        setRenderJob(next);
       } catch {
         // Keep polling transiently
       }
