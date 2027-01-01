@@ -129,6 +129,14 @@ import {
   validateCaptions
 } from './captions.mjs';
 import { existsSync } from 'node:fs';
+import {
+  atomicWriteJson,
+  redactSensitiveText,
+  resolveResourceLimits,
+  runManagedProcess
+} from './process-utils.mjs';
+
+const LIMITS = resolveResourceLimits();
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultWorkspace = path.join(root, 'workspace');
@@ -170,6 +178,11 @@ const isActiveExecution = job => Boolean(job && (job.status === 'queued' || job.
 
 let activeIntelJob = null;
 let activeIntelAbort = null;
+
+let activeUploads = 0;
+let activeProbes = 0;
+let isShuttingDown = false;
+let shutdownPromise = null;
 
 const getPublicIntelState = () => (activeIntelJob ? { ...activeIntelJob } : null);
 
@@ -228,13 +241,39 @@ const server = http.createServer(async (req, res) => {
         commandExists('ffmpeg'),
         getAvailableDiskBytes(workspace)
       ]);
-      return send(res, 200, {
-        status: 'ok',
+      const ready = !isShuttingDown;
+      return send(res, ready ? 200 : 503, {
+        status: ready ? 'ok' : 'shutting_down',
+        ready,
+        shuttingDown: isShuttingDown,
+        testMode: isTestMode,
         ffprobe,
         ffmpeg,
         version: '0.2.0',
         maxUploadBytes,
-        freeDiskBytes
+        freeDiskBytes,
+        activeJobs: {
+          render: isActiveExecution(activeRender),
+          intelligence: activeIntelJob?.status === 'running',
+          uploads: activeUploads,
+          probes: activeProbes
+        },
+        limits: {
+          maxUploadBytes,
+          maxConcurrentUploads: LIMITS.maxConcurrentUploads,
+          maxConcurrentProbes: LIMITS.maxConcurrentProbes,
+          ffprobeTimeoutMs: LIMITS.ffprobeTimeoutMs,
+          ffmpegRenderTimeoutMs: LIMITS.ffmpegRenderTimeoutMs,
+          maxRenderLogBytes: LIMITS.maxRenderLogBytes
+        }
+      });
+    }
+
+    if (isShuttingDown && req.method !== 'GET' && req.method !== 'HEAD') {
+      return send(res, 503, {
+        error: 'FramePilot API is shutting down and is not accepting new operations.',
+        code: 'SERVICE_SHUTTING_DOWN',
+        requestId: incomingReqId
       });
     }
 
@@ -311,6 +350,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'POST' && url.pathname === '/api/media/upload') {
+      if (activeUploads >= LIMITS.maxConcurrentUploads) {
+        return send(res, 429, {
+          error: `Too many simultaneous uploads (limit: ${LIMITS.maxConcurrentUploads}). Wait for an active upload to finish.`,
+          code: 'TOO_MANY_UPLOADS',
+          requestId: incomingReqId
+        });
+      }
+      activeUploads++;
       const name = sanitizeUploadFilename(req.headers['x-file-name']);
       const expectedSize =
         parseExpectedSize(req.headers['x-file-size']) ??
@@ -336,6 +383,7 @@ const server = http.createServer(async (req, res) => {
       });
 
       let savedPath = null;
+      let probeSlotAcquired = false;
       try {
         const { sizeBytes } = await streamUploadToDisk({
           source: req,
@@ -349,9 +397,19 @@ const server = http.createServer(async (req, res) => {
         });
         savedPath = storedPath;
 
+        if (activeProbes >= LIMITS.maxConcurrentProbes) {
+          throw new UploadError(
+            `Too many simultaneous media probes (limit: ${LIMITS.maxConcurrentProbes}). Please retry shortly.`,
+            429,
+            'TOO_MANY_PROBES'
+          );
+        }
+        activeProbes++;
+        probeSlotAcquired = true;
+
         // Only probe and register once the upload has completely finished on disk.
         const file = { id, name, path: storedPath, sizeBytes, importedAt: new Date().toISOString() };
-        const media = normalizeProbe(file, await runFfprobe(storedPath));
+        const media = normalizeProbe(file, await runFfprobe(storedPath, { timeoutMs: LIMITS.ffprobeTimeoutMs, signal: abortController.signal }));
 
         const targetProject = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
         if (!targetProject) {
@@ -379,6 +437,8 @@ const server = http.createServer(async (req, res) => {
         }
         throw error;
       } finally {
+        if (probeSlotAcquired) activeProbes = Math.max(0, activeProbes - 1);
+        activeUploads = Math.max(0, activeUploads - 1);
         req.removeListener('aborted', handleDisconnect);
       }
     }
@@ -1794,17 +1854,33 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    return send(res, 404, { error: 'Not found' });
+    return send(res, 404, { error: 'Not found', code: 'NOT_FOUND', requestId: incomingReqId });
   } catch (error) {
-    const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof AuditError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
-        ? error.statusCode
-        : (error?.statusCode ?? 400);
+    const isKnownDomainError =
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof AuditError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError;
+    const hasExplicitStatus = Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 600;
+    const status = isKnownDomainError ? error.statusCode : hasExplicitStatus ? error.statusCode : 500;
     if (status === 499) {
       if (!res.writableEnded && !res.destroyed) res.end();
       return;
     }
-    return send(res, status, { error: error.message ?? 'Request failed' });
+    const code = error?.code || (status === 500 ? 'INTERNAL_ERROR' : 'REQUEST_ERROR');
+    const safeMsg =
+      status >= 500 && !isKnownDomainError
+        ? 'Internal server error.'
+        : redactSensitiveText(error?.message ?? 'Request failed', 500);
+    if (status >= 500) {
+      console.error(JSON.stringify({
+        level: 'error',
+        requestId: incomingReqId,
+        projectId: project?.id ?? null,
+        method: req.method,
+        path: req.url?.split('?')[0] ?? '/',
+        code,
+        message: redactSensitiveText(error?.message ?? 'Internal error', 400)
+      }));
+    }
+    return send(res, status, { error: safeMsg, code, requestId: incomingReqId });
   }
 });
 
@@ -1812,6 +1888,33 @@ const server = http.createServer(async (req, res) => {
 server.requestTimeout = 0;
 server.timeout = 0;
 server.headersTimeout = 60_000;
+
+async function gracefulShutdown(signalName) {
+  if (shutdownPromise) return shutdownPromise;
+  isShuttingDown = true;
+  shutdownPromise = (async () => {
+    console.log(JSON.stringify({ level: 'info', event: 'server.shutdown_started', signal: signalName, projectId: project?.id ?? null }));
+    if (activeRenderAbort && !activeRenderAbort.signal.aborted) {
+      activeRenderAbort.abort();
+    }
+    if (activeIntelAbort && !activeIntelAbort.signal.aborted) {
+      activeIntelAbort.abort();
+    }
+
+    const closePromise = new Promise(resolve => server.close(() => resolve()));
+    const grace = new Promise(resolve => {
+      const t = setTimeout(resolve, LIMITS.shutdownGraceMs);
+      if (typeof t.unref === 'function') t.unref();
+    });
+    await Promise.race([closePromise, grace]);
+    console.log(JSON.stringify({ level: 'info', event: 'server.shutdown_complete', signal: signalName }));
+    process.exit(0);
+  })();
+  return shutdownPromise;
+}
+
+process.once('SIGINT', () => { void gracefulShutdown('SIGINT'); });
+process.once('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`FramePilot local API listening on http://127.0.0.1:${port} (max upload: ${Math.round(maxUploadBytes / (1024 ** 3))} GB)`);
@@ -1949,15 +2052,11 @@ async function loadProjectById(id) {
 
 async function saveProjectSnapshot(p) {
   const snapshotPath = path.join(projectsDir, `${p.id}.json`);
-  const temp = `${snapshotPath}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(p, null, 2), 'utf8');
-  await fs.rename(temp, snapshotPath);
+  await atomicWriteJson(snapshotPath, p);
 }
 
 async function persistActivePointer() {
-  const temp = `${projectFile}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(project, null, 2), 'utf8');
-  await fs.rename(temp, projectFile);
+  await atomicWriteJson(projectFile, project);
 }
 
 async function persistProject() {
@@ -1968,12 +2067,29 @@ async function cleanupStaleTempFiles(dir) {
   try {
     const entries = await fs.readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
-      if (entry.name === 'projects') continue;
+      if (entry.isFile() && entry.name.endsWith('.tmp') && entry.name.startsWith('project.json')) {
+        await fs.rm(path.join(dir, entry.name), { force: true }).catch(() => {});
+        continue;
+      }
+      if (entry.name === 'projects' && entry.isDirectory()) {
+        const pEntries = await fs.readdir(path.join(dir, 'projects'), { withFileTypes: true }).catch(() => []);
+        for (const pe of pEntries) {
+          if (pe.isFile() && pe.name.endsWith('.tmp')) {
+            await fs.rm(path.join(dir, 'projects', pe.name), { force: true }).catch(() => {});
+          }
+        }
+        continue;
+      }
       if (entry.isDirectory()) {
         const subDir = path.join(dir, entry.name);
         const subEntries = await fs.readdir(subDir, { withFileTypes: true });
         for (const sub of subEntries) {
-          if (sub.isFile() && (sub.name.endsWith('.part') || sub.name.endsWith('.whisper.json') || sub.name === 'intelligence.json.tmp')) {
+          if (
+            sub.isFile() &&
+            (sub.name.endsWith('.part') ||
+              sub.name.endsWith('.whisper.json') ||
+              sub.name.endsWith('.tmp'))
+          ) {
             await fs.rm(path.join(subDir, sub.name), { force: true }).catch(() => {});
           } else if (sub.isDirectory() && sub.name === 'intelligence-frames') {
             const kfDir = path.join(subDir, 'intelligence-frames');
@@ -1987,7 +2103,7 @@ async function cleanupStaleTempFiles(dir) {
             const delivDir = path.join(subDir, 'deliverables');
             const delivEntries = await fs.readdir(delivDir, { withFileTypes: true }).catch(() => []);
             for (const item of delivEntries) {
-              if (item.isFile() && (item.name.endsWith('.part') || item.name.endsWith('.pip-mask.png'))) {
+              if (item.isFile() && (item.name.endsWith('.part') || item.name.endsWith('.pip-mask.png') || item.name.endsWith('.captions.ass'))) {
                 await fs.rm(path.join(delivDir, item.name), { force: true }).catch(() => {});
               } else if (item.isDirectory() && item.name.endsWith('.gfx')) {
                 await fs.rm(path.join(delivDir, item.name), { recursive: true, force: true }).catch(() => {});
@@ -2003,18 +2119,39 @@ async function cleanupStaleTempFiles(dir) {
 }
 
 async function readJson(req) {
-  let raw = '';
+  const chunks = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > 1_000_000) throw new Error('Request body is too large.');
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > LIMITS.maxJsonBodyBytes) {
+      const err = new Error(`Request body exceeds ${Math.round(LIMITS.maxJsonBodyBytes / 1024)} KB limit.`);
+      err.statusCode = 413;
+      err.code = 'PAYLOAD_TOO_LARGE';
+      throw err;
+    }
+    chunks.push(buf);
   }
-  return raw ? JSON.parse(raw) : {};
+  if (totalBytes === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    const err = new Error('Malformed JSON request body.');
+    err.statusCode = 400;
+    err.code = 'INVALID_JSON';
+    throw err;
+  }
 }
 
-function commandExists(command) {
-  return new Promise(resolve => {
-    const child = spawn(command, ['-version'], { stdio: 'ignore', windowsHide: true });
-    child.on('error', () => resolve(false));
-    child.on('close', code => resolve(code === 0));
-  });
+async function commandExists(command) {
+  try {
+    const res = await runManagedProcess(command, ['-version'], {
+      timeoutMs: LIMITS.toolCheckTimeoutMs,
+      maxStdoutBytes: 64 * 1024,
+      maxStderrBytes: 64 * 1024
+    });
+    return res.code === 0;
+  } catch {
+    return false;
+  }
 }

@@ -36,6 +36,9 @@ export default function App() {
   const [effectiveReference, setEffectiveReference] = useState<EffectiveSyncReference | null>(null);
   const [syncRunning, setSyncRunning] = useState(false);
   const [renderJob, setRenderJob] = useState<RenderJobStatus | null>(null);
+  const [startingRender, setStartingRender] = useState(false);
+  const activeProjectIdRef = useRef<string | null>(null);
+  const renderPollFailuresRef = useRef(0);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploadState, setUploadState] = useState<UploadProgressState | null>(null);
@@ -82,6 +85,7 @@ export default function App() {
         ]);
         if (cancelled) return;
         setProject(proj);
+        activeProjectIdRef.current = proj.id;
         setPlan(proj.agentState?.lastPlan ?? null);
         setSync(syncData.sync);
         setEffectiveReference(syncData.effectiveReference);
@@ -113,6 +117,8 @@ export default function App() {
     setBusy(true);
     try {
       const created = await api.createProject({ name, description });
+      activeProjectIdRef.current = created.id;
+      setRenderJob(null);
       setProject(created);
       setPlan(null);
       setSync(created.sync ?? null);
@@ -133,6 +139,8 @@ export default function App() {
     setBusy(true);
     try {
       const loaded = await api.openProject(projectId);
+      activeProjectIdRef.current = loaded.id;
+      setRenderJob(null);
       setProject(loaded);
       setPlan(loaded.agentState?.lastPlan ?? null);
       setDraftName(loaded.name);
@@ -432,21 +440,29 @@ export default function App() {
   useEffect(() => {
     if (renderJob?.status !== 'running' && renderJob?.status !== 'queued') return;
     let cancelled = false;
+    const pollProjectId = activeProjectIdRef.current;
+    renderPollFailuresRef.current = 0;
     const timer = window.setInterval(async () => {
       try {
         const data = await api.getRenderStatus();
-        if (cancelled) return;
+        if (cancelled || activeProjectIdRef.current !== pollProjectId) return;
+        if (renderPollFailuresRef.current >= 3) {
+          showToast('Reconnected to local FramePilot API.', 'ok');
+        }
+        renderPollFailuresRef.current = 0;
         const next = data.activeRender;
         if (next && next.status !== 'running' && next.status !== 'queued') {
           // Refresh project BEFORE calling setRenderJob so the status change cleanup cannot cancel setProject!
           const refreshed = await api.getProject();
-          if (cancelled) return;
+          if (cancelled || activeProjectIdRef.current !== pollProjectId) return;
           setProject(refreshed);
           setRenderJob(next);
           if (next.status === 'completed') {
             showToast(`Render complete for EDL v${next.edlVersion} (#${next.edlHash}).`, 'ok');
           } else if (next.status === 'cancelled') {
             showToast('Render cancelled and temporary files cleaned up.', 'info');
+          } else if (next.status === 'interrupted') {
+            showToast('Render was interrupted (for example, server restart). Review status before retrying.', 'error');
           } else {
             showToast(next.error || 'Render failed.', 'error');
           }
@@ -454,7 +470,11 @@ export default function App() {
         }
         setRenderJob(next);
       } catch {
-        // Keep polling transiently
+        if (cancelled || activeProjectIdRef.current !== pollProjectId) return;
+        renderPollFailuresRef.current += 1;
+        if (renderPollFailuresRef.current === 3) {
+          showToast('Lost connection to local FramePilot API while checking render progress. Retrying…', 'error');
+        }
       }
     }, 1000);
     return () => {
@@ -464,6 +484,10 @@ export default function App() {
   }, [renderJob?.status, showToast]);
 
   async function handleStartRender(options: RenderOptions) {
+    if (startingRender || renderJob?.status === 'running' || renderJob?.status === 'queued') {
+      return;
+    }
+    setStartingRender(true);
     try {
       const boundOptions: RenderOptions =
         project?.edl?.approval?.status === 'approved'
@@ -474,6 +498,8 @@ export default function App() {
       showToast(`Started execution for EDL v${job.edlVersion} (#${job.edlHash})…`, 'info');
     } catch (err) {
       showToast((err as Error).message, 'error');
+    } finally {
+      setStartingRender(false);
     }
   }
 

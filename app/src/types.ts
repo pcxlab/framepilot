@@ -335,7 +335,7 @@ export type ExecutionJobRecord = {
   projectId: string;
   edlVersion: number | null;
   edlHash: string | null;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
   stage: ExecutionStage;
   phase: string;
   percent: number;
@@ -371,7 +371,7 @@ export type RenderJobStatus = {
   projectId: string;
   edlVersion: number;
   edlHash: string;
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
   stage?: ExecutionStage;
   phase: string;
   percent: number;

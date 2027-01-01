@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { openBrowser, renderStill, selectComposition } from '@remotion/renderer';
+import { resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+
+const FRAME_LIMITS = resolveResourceLimits();
 import {
   GraphicError,
   detectBrowserExecutable,
@@ -472,16 +475,49 @@ async function generateRoundedMask(maskPath, width, height, radius, ffmpegBin) {
   ]);
 }
 
-function runFfmpegBuffer(bin, args) {
+function runFfmpegBuffer(bin, args, { timeoutMs = FRAME_LIMITS.ffmpegFrameTimeoutMs, maxBytes = 20 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks = [];
+    let totalBytes = 0;
     let err = '';
-    child.stdout.on('data', c => chunks.push(c));
+    let settled = false;
+
+    const finishReject = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      terminateChildProcess(child).finally(() =>
+        reject(new GraphicError(`FFmpeg frame extraction timed out after ${Math.round(timeoutMs / 1000)}s.`, 504, 'FFMPEG_TIMEOUT'))
+      );
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    child.stdout.on('data', c => {
+      totalBytes += c.length;
+      if (totalBytes > maxBytes) {
+        terminateChildProcess(child).finally(() =>
+          finishReject(new GraphicError('FFmpeg preview frame exceeded maximum buffer size.', 500, 'FFMPEG_BUFFER_LIMIT'))
+        );
+        return;
+      }
+      chunks.push(c);
+    });
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', c => { err += c.slice(0, 4096); });
-    child.on('error', e => reject(new GraphicError(`Unable to run ffmpeg for preview frame: ${e.message}`, 500, 'FFMPEG_ERROR')));
+    child.stderr.on('data', c => {
+      if (err.length < 16384) err += c;
+    });
+    child.on('error', e => finishReject(new GraphicError(`Unable to run ffmpeg for preview frame: ${e.message}`, 500, 'FFMPEG_ERROR')));
     child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       if (code === 0) resolve(Buffer.concat(chunks));
       else reject(new GraphicError(`FFmpeg frame extraction failed (${code}): ${err.trim()}`, 500, 'FFMPEG_ERROR'));
     });

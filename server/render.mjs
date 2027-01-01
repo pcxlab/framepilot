@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { resolveResourceLimits, runManagedProcess, terminateChildProcess } from './process-utils.mjs';
+
+const RENDER_LIMITS = resolveResourceLimits();
 import fs from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import path from 'node:path';
@@ -1306,28 +1309,25 @@ async function generateRoundedRectMask({ width, height, radius, shape = 'rounded
   } else {
     expr = `clip(255*(${radius}-hypot(max(0,max(${radius}-X,X-${width - 1 - radius})),max(0,max(${radius}-Y,Y-${height - 1 - radius})))+0.5),0,255)`;
   }
-  await new Promise((resolve, reject) => {
-    const child = spawn(
-      ffmpegBin,
-      [
-        '-y',
-        '-f', 'lavfi',
-        '-i', `color=c=white:s=${width}x${height}:d=0.04:r=30`,
-        '-vf', `format=gray,geq=lum='${expr}'`,
-        '-frames:v', '1',
-        maskPath
-      ],
-      { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }
-    );
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', c => { stderr += c.slice(0, 4096); });
-    child.on('error', reject);
-    child.on('close', code => {
-      if (code === 0) resolve();
-      else reject(new RenderError(`Failed to generate PiP mask: ${stderr.trim() || `exit ${code}`}`, 500, 'MASK_FAILED'));
-    });
-  });
+  const res = await runManagedProcess(
+    ffmpegBin,
+    [
+      '-y',
+      '-f', 'lavfi',
+      '-i', `color=c=white:s=${width}x${height}:d=0.04:r=30`,
+      '-vf', `format=gray,geq=lum='${expr}'`,
+      '-frames:v', '1',
+      maskPath
+    ],
+    {
+      timeoutMs: RENDER_LIMITS.ffmpegMaskTimeoutMs,
+      maxStdoutBytes: 64 * 1024,
+      maxStderrBytes: 64 * 1024
+    }
+  );
+  if (res.code !== 0) {
+    throw new RenderError(`Failed to generate PiP mask: ${res.stderr.trim() || `exit ${res.code}`}`, 500, 'MASK_FAILED');
+  }
 }
 
 /**
@@ -1376,11 +1376,27 @@ export async function executeRenderJob({
 
   let child = null;
   let aborted = false;
+  let timedOut = false;
+  let publishedFinal = false;
   let plan = null;
+  let logBytesWritten = 0;
+  let logTruncated = false;
+  const maxLogBytes = RENDER_LIMITS.maxRenderLogBytes;
+  const writeLogBounded = chunk => {
+    if (logTruncated) return;
+    const len = Buffer.byteLength(chunk, 'utf8');
+    if (logBytesWritten + len <= maxLogBytes) {
+      logStream.write(chunk);
+      logBytesWritten += len;
+    } else {
+      logTruncated = true;
+      logStream.write(`\n[render log truncated after ${maxLogBytes} bytes]\n`);
+    }
+  };
   const onAbort = () => {
     aborted = true;
-    if (child && !child.killed) {
-      child.kill('SIGKILL');
+    if (child) {
+      void terminateChildProcess(child);
     }
   };
   if (signal) {
@@ -1390,6 +1406,15 @@ export async function executeRenderJob({
     }
     signal.addEventListener('abort', onAbort, { once: true });
   }
+  const renderTimeoutMs = options.timeoutMs ?? RENDER_LIMITS.ffmpegRenderTimeoutMs;
+  const renderTimer =
+    renderTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          if (child) void terminateChildProcess(child);
+        }, renderTimeoutMs)
+      : null;
+  if (renderTimer && typeof renderTimer.unref === 'function') renderTimer.unref();
 
   try {
     let graphicAssets = [];
@@ -1499,7 +1524,7 @@ export async function executeRenderJob({
 
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', chunk => {
-        logStream.write(chunk);
+        writeLogBounded(chunk);
       });
 
       child.on('error', err => reject(new RenderError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR')));
@@ -1512,11 +1537,15 @@ export async function executeRenderJob({
     if (aborted) {
       throw new RenderError('Render cancelled by user.', 499, 'ABORTED');
     }
+    if (timedOut) {
+      throw new RenderError(`Render timed out after ${Math.round(renderTimeoutMs / 1000)}s.`, 504, 'RENDER_TIMEOUT');
+    }
     if (exitCode !== 0) {
       throw new RenderError(`FFmpeg render exited with code ${exitCode}. See render log for details.`, 500, 'FFMPEG_FAILED');
     }
 
     await fs.rename(partPath, finalPath);
+    publishedFinal = true;
     onProgress?.({ phase: 'verifying', percent: 99, currentTimeSeconds: plan.totalDurationSeconds, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds });
 
     const verification = await verifyRenderedOutput(finalPath, plan, ffprobeBin);
@@ -1577,9 +1606,14 @@ export async function executeRenderJob({
     };
   } catch (error) {
     await fs.rm(partPath, { force: true }).catch(() => {});
+    if (publishedFinal) {
+      // Only removes the brand-new UUID output file produced by this failed run (never pre-existing deliverables).
+      await fs.rm(finalPath, { force: true }).catch(() => {});
+    }
     logStream.write(`\nERROR: ${error.message}\n`);
     throw error;
   } finally {
+    if (renderTimer) clearTimeout(renderTimer);
     if (signal) signal.removeEventListener('abort', onAbort);
     const masksToClean = Array.isArray(plan?.masks) && plan.masks.length > 0 ? plan.masks.map(m => m.maskPath) : [maskPath];
     for (const mp of masksToClean) {
@@ -1592,24 +1626,19 @@ export async function executeRenderJob({
 }
 
 async function verifyRenderedOutput(filePath, plan, ffprobeBin = 'ffprobe') {
-  const stdout = await new Promise((resolve, reject) => {
-    const child = spawn(
-      ffprobeBin,
-      ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', filePath],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
-    );
-    let out = '';
-    let err = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', c => { out += c; });
-    child.stderr.on('data', c => { err += c.slice(0, 4096); });
-    child.on('error', reject);
-    child.on('close', code => {
-      if (code === 0) resolve(out);
-      else reject(new RenderError(`FFprobe verification failed: ${err.trim() || `exit ${code}`}`, 500, 'VERIFY_FAILED'));
-    });
-  });
+  const res = await runManagedProcess(
+    ffprobeBin,
+    ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', filePath],
+    {
+      timeoutMs: RENDER_LIMITS.ffprobeTimeoutMs,
+      maxStdoutBytes: 8 * 1024 * 1024,
+      maxStderrBytes: 256 * 1024
+    }
+  );
+  if (res.code !== 0) {
+    throw new RenderError(`FFprobe verification failed: ${res.stderr.trim() || `exit ${res.code}`}`, 500, 'VERIFY_FAILED');
+  }
+  const stdout = res.stdout;
 
   const probe = JSON.parse(stdout);
   const vStream = (probe.streams ?? []).find(s => s.codec_type === 'video');

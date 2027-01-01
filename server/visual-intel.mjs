@@ -8,6 +8,9 @@ import {
   intelligenceFilePath,
   saveProjectIntelligence
 } from './audio-intel.mjs';
+import { resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+
+const VISUAL_INTEL_LIMITS = resolveResourceLimits();
 
 export const DEFAULT_VISUAL_PARAMS = {
   sceneThreshold: 12,
@@ -421,8 +424,8 @@ export async function runVisualIntelligence({
   let aborted = false;
   const onAbort = () => {
     aborted = true;
-    if (activeChild && !activeChild.killed) {
-      activeChild.kill('SIGKILL');
+    if (activeChild) {
+      void terminateChildProcess(activeChild);
     }
   };
   if (signal) {
@@ -633,15 +636,26 @@ export async function runVisualIntelligence({
   }
 }
 
-function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime }) {
+function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime, timeoutMs = VISUAL_INTEL_LIMITS.ffmpegValidationTimeoutMs }) {
   return new Promise((resolve, reject) => {
     const child = spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     onChild?.(child);
     let stderr = '';
-    const MAX_STDERR = 4 * 1024 * 1024;
+    const MAX_STDERR = VISUAL_INTEL_LIMITS.maxStderrCaptureBytes;
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          void terminateChildProcess(child).finally(() =>
+            reject(new VisualIntelError(`FFmpeg visual analysis timed out after ${Math.round(timeoutMs / 1000)}s.`, 504, 'FFMPEG_TIMEOUT'))
+          );
+        }, timeoutMs)
+      : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => {
-      if (stderr.length < MAX_STDERR) stderr += chunk;
+      if (stderr.length < MAX_STDERR) stderr += chunk.slice(0, MAX_STDERR - stderr.length);
       if (onStderrTime) {
         const matches = chunk.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g);
         if (matches && matches.length > 0) {
@@ -654,8 +668,18 @@ function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime }) {
         }
       }
     });
-    child.on('error', err => reject(new VisualIntelError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR')));
-    child.on('close', code => resolve({ exitCode: code, stderr }));
+    child.on('error', err => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(new VisualIntelError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR'));
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ exitCode: code, stderr });
+    });
   });
 }
 

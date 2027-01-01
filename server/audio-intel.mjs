@@ -5,6 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { classifySyncVerification } from './sync.mjs';
+import { atomicWriteJson, resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+
+const AUDIO_INTEL_LIMITS = resolveResourceLimits();
 
 export const INTELLIGENCE_SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_WHISPER_MODEL_FILE = 'ggml-base.en.bin';
@@ -411,9 +414,7 @@ export async function saveProjectIntelligence(workspaceDir, projectId, data) {
       // No existing sidecar yet
     }
   }
-  const tmp = `${fp}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
-  await fs.rename(tmp, fp);
+  await atomicWriteJson(fp, payload);
   return payload;
 }
 
@@ -495,8 +496,8 @@ export async function runAudioIntelligence({
   let aborted = false;
   const onAbort = () => {
     aborted = true;
-    if (activeChild && !activeChild.killed) {
-      activeChild.kill('SIGKILL');
+    if (activeChild) {
+      void terminateChildProcess(activeChild);
     }
   };
   if (signal) {
@@ -704,16 +705,27 @@ function escapeFilterPath(p) {
   return String(p).replace(/\\/g, '/').replace(/:/g, '\\:');
 }
 
-function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime }) {
+function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime, timeoutMs = AUDIO_INTEL_LIMITS.ffmpegValidationTimeoutMs }) {
   return new Promise((resolve, reject) => {
     const child = spawn(ffmpegBin, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     onChild?.(child);
     let stderr = '';
-    const MAX_STDERR = 4 * 1024 * 1024;
+    const MAX_STDERR = AUDIO_INTEL_LIMITS.maxStderrCaptureBytes;
+    let settled = false;
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          void terminateChildProcess(child).finally(() =>
+            reject(new AudioIntelError(`FFmpeg audio analysis timed out after ${Math.round(timeoutMs / 1000)}s.`, 504, 'FFMPEG_TIMEOUT'))
+          );
+        }, timeoutMs)
+      : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => {
       if (stderr.length < MAX_STDERR) {
-        stderr += chunk;
+        stderr += chunk.slice(0, MAX_STDERR - stderr.length);
       }
       if (onStderrTime) {
         const matches = chunk.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g);
@@ -727,8 +739,18 @@ function runFfmpegCapture({ ffmpegBin, args, onChild, onStderrTime }) {
         }
       }
     });
-    child.on('error', err => reject(new AudioIntelError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR')));
-    child.on('close', code => resolve({ exitCode: code, stderr }));
+    child.on('error', err => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(new AudioIntelError(`Unable to start ffmpeg: ${err.message}`, 500, 'FFMPEG_SPAWN_ERROR'));
+    });
+    child.on('close', code => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ exitCode: code, stderr });
+    });
   });
 }
 

@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { resolveResourceLimits, runManagedProcess } from './process-utils.mjs';
+
+const EXEC_LIMITS = resolveResourceLimits();
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -632,35 +635,24 @@ function parseFrameRate(raw) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-function runCommand(bin, args, { signal = null } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    const onAbort = () => {
-      if (!child.killed) child.kill('SIGKILL');
-    };
-    if (signal) {
-      if (signal.aborted) {
-        child.kill('SIGKILL');
-        reject(new ExecutionError('Validation cancelled.', 499, 'ABORTED'));
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
+async function runCommand(bin, args, { signal = null, timeoutMs = EXEC_LIMITS.ffmpegValidationTimeoutMs } = {}) {
+  try {
+    const res = await runManagedProcess(bin, args, {
+      signal,
+      timeoutMs,
+      maxStdoutBytes: EXEC_LIMITS.maxStdoutCaptureBytes,
+      maxStderrBytes: EXEC_LIMITS.maxStderrCaptureBytes
+    });
+    return { code: res.code, stdout: res.stdout, stderr: res.stderr };
+  } catch (err) {
+    if (err?.code === 'ABORTED') {
+      throw new ExecutionError('Validation cancelled.', 499, 'ABORTED');
     }
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.on('error', err => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      reject(new ExecutionError(`Failed to run ${bin}: ${err.message}`, 500, 'TOOL_SPAWN_ERROR'));
-    });
-    child.on('close', code => {
-      if (signal) signal.removeEventListener('abort', onAbort);
-      resolve({ code, stdout, stderr });
-    });
-  });
+    if (err?.code === 'TIMEOUT') {
+      throw new ExecutionError(`Tool "${bin}" timed out after ${Math.round(timeoutMs / 1000)}s.`, 504, 'TOOL_TIMEOUT');
+    }
+    throw new ExecutionError(`Failed to run ${bin}: ${err.message}`, 500, 'TOOL_SPAWN_ERROR');
+  }
 }
 
 function parseBlackDetect(stderr) {

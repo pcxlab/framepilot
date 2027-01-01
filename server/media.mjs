@@ -1,25 +1,44 @@
-import { spawn } from 'node:child_process';
+import { resolveResourceLimits, runManagedProcess } from './process-utils.mjs';
 
-export function runFfprobe(filePath, { timeoutMs = 30_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn('ffprobe', [
-      '-v', 'error', '-show_format', '-show_streams', '-show_chapters',
-      '-show_entries', 'format=filename,nb_streams,nb_programs,format_name,format_long_name,start_time,duration,size,bit_rate:stream=index,codec_name,codec_long_name,profile,codec_type,codec_tag_string,width,height,coded_width,coded_height,sample_aspect_ratio,display_aspect_ratio,pix_fmt,level,field_order,r_frame_rate,avg_frame_rate,time_base,start_pts,start_time,duration_ts,duration,bit_rate,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample:stream_tags=language,title,handler_name:stream_disposition=default,forced,attached_pic',
-      '-of', 'json', filePath
-    ], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = ''; let stderr = ''; let settled = false;
-    const timer = setTimeout(() => { settled = true; child.kill(); reject(new Error(`FFprobe timed out after ${timeoutMs / 1000} seconds.`)); }, timeoutMs);
-    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', chunk => { stdout += chunk; if (stdout.length > 20 * 1024 * 1024) { child.kill(); } });
-    child.stderr.on('data', chunk => { stderr += chunk.slice(0, 16_384); });
-    child.on('error', error => { if (!settled) { settled = true; clearTimeout(timer); reject(new Error(`Unable to start ffprobe: ${error.message}`)); } });
-    child.on('close', code => {
-      if (settled) return;
-      settled = true; clearTimeout(timer);
-      if (code !== 0) return reject(new Error(stderr.trim() || `FFprobe exited with code ${code}`));
-      try { resolve(JSON.parse(stdout)); } catch { reject(new Error('FFprobe returned invalid or incomplete JSON.')); }
-    });
-  });
+const DEFAULT_LIMITS = resolveResourceLimits();
+
+export async function runFfprobe(filePath, { timeoutMs = DEFAULT_LIMITS.ffprobeTimeoutMs, signal = null } = {}) {
+  let res;
+  try {
+    res = await runManagedProcess(
+      'ffprobe',
+      [
+        '-v', 'error', '-show_format', '-show_streams', '-show_chapters',
+        '-show_entries', 'format=filename,nb_streams,nb_programs,format_name,format_long_name,start_time,duration,size,bit_rate:stream=index,codec_name,codec_long_name,profile,codec_type,codec_tag_string,width,height,coded_width,coded_height,sample_aspect_ratio,display_aspect_ratio,pix_fmt,level,field_order,r_frame_rate,avg_frame_rate,time_base,start_pts,start_time,duration_ts,duration,bit_rate,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample:stream_tags=language,title,handler_name:stream_disposition=default,forced,attached_pic',
+        '-of', 'json', filePath
+      ],
+      {
+        timeoutMs,
+        signal,
+        maxStdoutBytes: 20 * 1024 * 1024,
+        maxStderrBytes: 256 * 1024
+      }
+    );
+  } catch (error) {
+    if (error?.code === 'TIMEOUT') {
+      throw new Error(`FFprobe timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
+    }
+    if (error?.code === 'ABORTED') {
+      throw new Error('FFprobe cancelled.');
+    }
+    throw new Error(`Unable to start ffprobe: ${error.message}`);
+  }
+  if (res.stdoutTruncated) {
+    throw new Error('FFprobe output exceeded maximum allowed size (20 MB).');
+  }
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `FFprobe exited with code ${res.code}`);
+  }
+  try {
+    return JSON.parse(res.stdout);
+  } catch {
+    throw new Error('FFprobe returned invalid or incomplete JSON.');
+  }
 }
 
 export function normalizeProbe(file, probe) {

@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { atomicWriteJson } from './process-utils.mjs';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
 import { buildProposedEdl } from './proposed-edl.mjs';
 import { classifySyncVerification } from './sync.mjs';
@@ -787,12 +788,8 @@ export async function loadProjectRecommendations(workspaceDir, projectId) {
 }
 
 export async function saveProjectRecommendations(workspaceDir, projectId, doc) {
-  const dir = path.join(workspaceDir, projectId);
-  await fs.mkdir(dir, { recursive: true });
   const fp = recommendationsFilePath(workspaceDir, projectId);
-  const tmp = `${fp}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(doc, null, 2), 'utf8');
-  await fs.rename(tmp, fp);
+  await atomicWriteJson(fp, doc);
   return doc;
 }
 

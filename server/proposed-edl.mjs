@@ -4,6 +4,7 @@ import path from 'node:path';
 import { computeEdlHash, validateEdl } from './edl.mjs';
 import { validateGraphics } from './graphics.mjs';
 import { SUPPORTED_PROPOSED_ACTIONS } from './editing-quality.mjs';
+import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
 
@@ -546,12 +547,8 @@ export async function loadProjectProposals(workspaceDir, projectId) {
 }
 
 export async function saveProjectProposals(workspaceDir, projectId, proposals) {
-  const dir = path.join(workspaceDir, projectId);
-  await fs.mkdir(dir, { recursive: true });
-  const fp = path.join(dir, 'proposals.json');
-  const tmp = `${fp}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(proposals, null, 2), 'utf8');
-  await fs.rename(tmp, fp);
+  const fp = path.join(workspaceDir, projectId, 'proposals.json');
+  await atomicWriteJson(fp, proposals);
   return proposals;
 }
 
