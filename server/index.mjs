@@ -822,6 +822,8 @@ async function cleanupStaleTempFiles(dir) {
             for (const item of delivEntries) {
               if (item.isFile() && (item.name.endsWith('.part') || item.name.endsWith('.pip-mask.png'))) {
                 await fs.rm(path.join(delivDir, item.name), { force: true }).catch(() => {});
+              } else if (item.isDirectory() && item.name.endsWith('.gfx')) {
+                await fs.rm(path.join(delivDir, item.name), { recursive: true, force: true }).catch(() => {});
               }
             }
           }

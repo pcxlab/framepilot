@@ -6,6 +6,7 @@ import {
   extractInheritanceProvenance,
   selectSyncReference
 } from './sync.mjs';
+import { validateGraphics } from './graphics.mjs';
 
 export const EDL_SCHEMA_VERSION = '1.0.0';
 
@@ -1061,6 +1062,13 @@ export function validateEdl(edl) {
     errors.push('totalDurationSeconds cannot be negative.');
   }
 
+  if (edl.graphics !== undefined) {
+    const gfxValidation = validateGraphics(edl.graphics, edl.totalDurationSeconds);
+    if (!gfxValidation.valid) {
+      errors.push(...gfxValidation.errors);
+    }
+  }
+
   return { valid: errors.length === 0, errors };
 }
 
@@ -1076,7 +1084,8 @@ export function computeEdlHash(edl) {
     audioPlan: edl.audioPlan,
     strategy: edl.strategy,
     overrides: edl.overrides,
-    segments: edl.segments
+    segments: edl.segments,
+    ...(Array.isArray(edl.graphics) && edl.graphics.length > 0 ? { graphics: edl.graphics } : {})
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
 }

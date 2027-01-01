@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { renderGraphicsAssets, resolveGraphicCoords, validateGraphics } from './graphics.mjs';
 
 export const DEFAULT_RENDER_OPTIONS = {
   normalizeAudio: true,
@@ -146,6 +147,13 @@ export async function validateRenderReadiness(project) {
     }
   }
 
+  if (edl.graphics !== undefined) {
+    const gfxCheck = validateGraphics(edl.graphics, edl.totalDurationSeconds);
+    if (!gfxCheck.valid) {
+      throw new RenderError(`Invalid EDL graphics: ${gfxCheck.errors.join('; ')}`, 400, 'INVALID_GRAPHICS');
+    }
+  }
+
   return { edl, mediaById };
 }
 
@@ -153,7 +161,7 @@ export async function validateRenderReadiness(project) {
  * Pure, deterministic builder that compiles an approved EDL into FFmpeg inputs,
  * filter graph, and encoding arguments. Exported for unit testing.
  */
-export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath = null } = {}) {
+export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath = null, graphicAssets = [] } = {}) {
   const options = normalizeRenderOptions(rawOptions);
   const edl = project.edl;
   const mediaById = new Map((project.media ?? []).map(m => [m.id, m]));
@@ -216,6 +224,7 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
       options,
       outputPath,
       maskPath,
+      graphicAssets,
       edl,
       outW,
       outH,
@@ -256,7 +265,7 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
   ];
 
   const {
-    videoLabel: currentVideoLabel,
+    videoLabel: postPipLabel,
     masks,
     maskConfig
   } = appendPresenterPipOverlays({
@@ -269,6 +278,13 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     outW,
     outH,
     fps
+  });
+
+  const currentVideoLabel = appendGraphicOverlays({
+    graphicAssets,
+    baseVideoLabel: postPipLabel,
+    filterParts,
+    inputEntries: inputs
   });
 
   // Enforce standard yuv420p tv-range right before encoding
@@ -316,6 +332,7 @@ function buildMultiSegmentRenderPlan({
   options,
   outputPath,
   maskPath,
+  graphicAssets = [],
   edl,
   outW,
   outH,
@@ -487,7 +504,14 @@ function buildMultiSegmentRenderPlan({
     fps
   });
 
-  filterParts.push(`[${postPipLabel}]format=yuv420p[vout]`);
+  const postGfxLabel = appendGraphicOverlays({
+    graphicAssets,
+    baseVideoLabel: postPipLabel,
+    filterParts,
+    inputEntries: inputs
+  });
+
+  filterParts.push(`[${postGfxLabel}]format=yuv420p[vout]`);
 
   // Build continuous / stitched audio track matching exact timeline duration
   let hasAudio = false;
@@ -721,6 +745,30 @@ function appendPresenterPipOverlays({
   return { videoLabel: currentVideoLabel, masks, maskConfig: masks[0] ?? null };
 }
 
+function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inputEntries }) {
+  if (!Array.isArray(graphicAssets) || graphicAssets.length === 0) {
+    return baseVideoLabel;
+  }
+  let currentLabel = baseVideoLabel;
+  graphicAssets.forEach((asset, idx) => {
+    const g = asset.graphic;
+    const gIdx = inputEntries.length;
+    inputEntries.push({
+      pattern: asset.pattern,
+      args: ['-framerate', String(asset.fps), '-start_number', String(asset.startNumber), '-i', asset.pattern]
+    });
+    const { x, y } = resolveGraphicCoords(g);
+    const gfxLabel = `gfx${idx}`;
+    const outLabel = `vgfx${idx}`;
+    filterParts.push(`[${gIdx}:0]format=rgba,setpts=PTS-STARTPTS+${g.timelineIn}/TB[${gfxLabel}]`);
+    filterParts.push(
+      `[${currentLabel}][${gfxLabel}]overlay=x=${x}:y=${y}:eof_action=pass:enable='between(t,${g.timelineIn},${g.timelineOut})':format=auto[${outLabel}]`
+    );
+    currentLabel = outLabel;
+  });
+  return currentLabel;
+}
+
 function finalizeRenderPlan({
   inputs,
   filterParts,
@@ -741,8 +789,15 @@ function finalizeRenderPlan({
 }) {
   const filterGraph = filterParts.join(';');
   const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
+  const flatInputPaths = [];
   for (const inp of inputs) {
-    args.push('-i', inp);
+    if (typeof inp === 'string') {
+      args.push('-i', inp);
+      flatInputPaths.push(inp);
+    } else if (inp && Array.isArray(inp.args)) {
+      args.push(...inp.args);
+      flatInputPaths.push(inp.pattern);
+    }
   }
   args.push('-filter_complex', filterGraph, '-map', '[vout]');
   if (hasAudio) {
@@ -773,7 +828,7 @@ function finalizeRenderPlan({
   }
 
   return {
-    inputs,
+    inputs: flatInputPaths,
     filterGraph,
     args,
     maskConfig,
@@ -858,8 +913,9 @@ export async function executeRenderJob({
   const finalPath = path.join(deliverablesDir, `${baseName}.mp4`);
   const logPath = path.join(deliverablesDir, `${baseName}.render.log`);
   const maskPath = path.join(deliverablesDir, `${baseName}.pip-mask.png`);
+  const gfxRootDir = path.join(deliverablesDir, `${baseName}.gfx`);
 
-  const plan = buildRenderPlan(project, options, { outputPath: partPath, maskPath });
+  const hasGraphics = Array.isArray(edl.graphics) && edl.graphics.length > 0;
   const startedAt = Date.now();
   const logStream = createWriteStream(logPath, { flags: 'w' });
   logStream.write(
@@ -867,13 +923,14 @@ export async function executeRenderJob({
     `Deliverable ID: ${deliverableId}\n` +
     `Project: ${project.name} (${project.id})\n` +
     `EDL: v${edl.version} (#${edl.edlHash})\n` +
+    `Graphics count: ${hasGraphics ? edl.graphics.length : 0}\n` +
     `Options: ${JSON.stringify(options)}\n` +
-    `Started: ${new Date(startedAt).toISOString()}\n` +
-    `Command: ${ffmpegBin} ${plan.args.map(a => (a.includes(' ') || a.includes(';') ? `"${a}"` : a)).join(' ')}\n\n`
+    `Started: ${new Date(startedAt).toISOString()}\n`
   );
 
   let child = null;
   let aborted = false;
+  let plan = null;
   const onAbort = () => {
     aborted = true;
     if (child && !child.killed) {
@@ -889,14 +946,52 @@ export async function executeRenderJob({
   }
 
   try {
+    let graphicAssets = [];
+    if (hasGraphics) {
+      onProgress?.({
+        phase: 'graphics',
+        percent: 0,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: edl.totalDurationSeconds,
+        speed: null,
+        frame: 0,
+        elapsedSeconds: 0
+      });
+      graphicAssets = await renderGraphicsAssets({
+        graphics: edl.graphics,
+        fps: edl.output.frameRate || 30,
+        outputRootDir: gfxRootDir,
+        signal,
+        onProgress: gp => {
+          onProgress?.({
+            phase: 'graphics',
+            percent: Math.min(20, Math.round(((gp.graphicIndex - 1 + gp.renderedFrames / Math.max(1, gp.totalFrames)) / gp.graphicCount) * 20)),
+            currentTimeSeconds: 0,
+            totalDurationSeconds: edl.totalDurationSeconds,
+            speed: null,
+            frame: gp.renderedFrames,
+            elapsedSeconds: Number(((Date.now() - startedAt) / 1000).toFixed(1))
+          });
+        }
+      });
+      logStream.write(
+        `Graphics rendered: ${graphicAssets.map(a => `${a.graphic.id} (${a.graphic.type}, ${a.frameCount} frames)`).join(', ')}\n`
+      );
+    }
+
+    plan = buildRenderPlan(project, options, { outputPath: partPath, maskPath, graphicAssets });
+    logStream.write(
+      `Command: ${ffmpegBin} ${plan.args.map(a => (a.includes(' ') || a.includes(';') ? `"${a}"` : a)).join(' ')}\n\n`
+    );
+
     if (Array.isArray(plan.masks) && plan.masks.length > 0) {
-      onProgress?.({ phase: 'preparing', percent: 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: 0 });
+      onProgress?.({ phase: 'preparing', percent: hasGraphics ? 20 : 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: Number(((Date.now() - startedAt) / 1000).toFixed(1)) });
       for (const m of plan.masks) {
         await generateRoundedRectMask(m, ffmpegBin);
       }
     }
 
-    onProgress?.({ phase: 'rendering', percent: 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: 0 });
+    onProgress?.({ phase: 'rendering', percent: hasGraphics ? 20 : 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: Number(((Date.now() - startedAt) / 1000).toFixed(1)) });
 
     const exitCode = await new Promise((resolve, reject) => {
       child = spawn(ffmpegBin, plan.args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -921,7 +1016,10 @@ export async function executeRenderJob({
             const us = Number(line.slice(12));
             if (Number.isFinite(us) && us >= 0) {
               const currentSec = us / 1_000_000;
-              const pct = Math.min(99, Math.max(0, Math.round((currentSec / plan.totalDurationSeconds) * 100)));
+              const rawPct = currentSec / plan.totalDurationSeconds;
+              const pct = hasGraphics
+                ? Math.min(99, Math.max(20, 20 + Math.round(rawPct * 79)))
+                : Math.min(99, Math.max(0, Math.round(rawPct * 100)));
               onProgress?.({
                 phase: 'rendering',
                 percent: pct,
@@ -989,10 +1087,11 @@ export async function executeRenderJob({
     throw error;
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
-    const masksToClean = Array.isArray(plan.masks) && plan.masks.length > 0 ? plan.masks.map(m => m.maskPath) : [maskPath];
+    const masksToClean = Array.isArray(plan?.masks) && plan.masks.length > 0 ? plan.masks.map(m => m.maskPath) : [maskPath];
     for (const mp of masksToClean) {
       await fs.rm(mp, { force: true }).catch(() => {});
     }
+    await fs.rm(gfxRootDir, { recursive: true, force: true }).catch(() => {});
     logStream.end();
   }
 }
