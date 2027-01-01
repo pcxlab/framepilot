@@ -63,6 +63,15 @@ export function createInitialPlan(project, options = {}) {
         ? 'needs_input'
         : 'complete';
 
+  const edlState = cloned.edl;
+  const edlStatus = !sources.length
+    ? 'blocked'
+    : !edlState
+      ? 'needs_input'
+      : edlState.stale || edlState.approval?.status !== 'approved'
+        ? 'awaiting_approval'
+        : 'complete';
+
   const tasks = [
     {
       id: 'inspect',
@@ -136,13 +145,15 @@ export function createInitialPlan(project, options = {}) {
     },
     {
       id: 'edit',
-      title: 'Compose editing decision list from instruction',
-      status: !sources.length ? 'blocked' : 'unavailable',
-      tool: 'agent.llm_planner (planned)',
-      live: false,
-      detail: instruction
-        ? `Brief captured: "${instruction.slice(0, 140)}${instruction.length > 140 ? '…' : ''}". Model-backed edit decision generation is not yet connected.`
-        : 'No editing instruction provided yet. Model-backed edit planning is not yet connected.'
+      title: 'Generate & review Editing Decision List (EDL)',
+      status: edlStatus,
+      tool: 'edl.plan',
+      live: true,
+      detail: !sources.length
+        ? 'Import media before generating an EDL.'
+        : !edlState
+          ? 'No EDL generated yet. Open EDL Plan to build a deterministic, reviewable timeline plan (LLM adapter not connected).'
+          : `EDL v${edlState.version}: ${edlState.segments?.length ?? 0} segment(s), approval ${edlState.approval?.status ?? 'pending'}${edlState.stale ? ' (stale — regenerate)' : ''}. Deterministic local planner.`
     },
     {
       id: 'render',
@@ -322,8 +333,9 @@ export function createInitialPlan(project, options = {}) {
       { id: 'classify', label: 'Source categories & priority', status: 'live' },
       { id: 'syncref', label: 'Sync ref selection', status: 'live' },
       { id: 'sync', label: 'Waveform & timestamp sync', status: 'live' },
-      { id: 'planner', label: 'Deterministic planner', status: 'live' },
-      { id: 'llm', label: 'Model-backed agent', status: 'planned' },
+      { id: 'edl', label: 'Deterministic EDL planner', status: 'live' },
+      { id: 'planner', label: 'Agent orchestration plan', status: 'live' },
+      { id: 'llm', label: 'Model-backed LLM adapter', status: 'planned' },
       { id: 'render', label: 'FFmpeg render engine', status: 'planned' },
       { id: 'verify', label: 'Output verification', status: 'planned' }
     ]

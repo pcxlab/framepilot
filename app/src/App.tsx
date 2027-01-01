@@ -2,10 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import type {
   AgentPlan,
+  EdlDocument,
+  EdlOverrides,
   EffectiveSyncReference,
   HealthStatus,
   Project,
   ProjectSummary,
+  RenderJobStatus,
+  RenderOptions,
   StreamPatch,
   SyncState,
   UploadProgressState,
@@ -17,6 +21,7 @@ import { ProjectsView } from './components/ProjectsView';
 import { AgentCenter } from './components/AgentCenter';
 import { MediaInventoryPanel } from './components/MediaInventoryPanel';
 import { SynchronizationView } from './components/SynchronizationView';
+import { EdlView } from './components/EdlView';
 import { DeliverablesView } from './components/DeliverablesView';
 import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
 
@@ -26,8 +31,10 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [plan, setPlan] = useState<AgentPlan | null>(null);
   const [sync, setSync] = useState<SyncState | null>(null);
+  const [edl, setEdl] = useState<EdlDocument | null>(null);
   const [effectiveReference, setEffectiveReference] = useState<EffectiveSyncReference | null>(null);
   const [syncRunning, setSyncRunning] = useState(false);
+  const [renderJob, setRenderJob] = useState<RenderJobStatus | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [uploadState, setUploadState] = useState<UploadProgressState | null>(null);
@@ -51,9 +58,10 @@ export default function App() {
 
   const refreshSync = useCallback(async () => {
     try {
-      const data = await api.getSync();
-      setSync(data.sync);
-      setEffectiveReference(data.effectiveReference);
+      const [syncData, edlData] = await Promise.all([api.getSync(), api.getEdl()]);
+      setSync(syncData.sync);
+      setEffectiveReference(syncData.effectiveReference);
+      setEdl(edlData.edl);
     } catch {
       // Non-fatal
     }
@@ -63,17 +71,21 @@ export default function App() {
     let cancelled = false;
     async function boot() {
       try {
-        const [proj, projList, healthData, syncData] = await Promise.all([
+        const [proj, projList, healthData, syncData, edlData, renderData] = await Promise.all([
           api.getProject(),
           api.getProjects(),
           api.getHealth(),
-          api.getSync()
+          api.getSync(),
+          api.getEdl(),
+          api.getRenderStatus().catch(() => ({ activeRender: null, defaults: null }))
         ]);
         if (cancelled) return;
         setProject(proj);
         setPlan(proj.agentState?.lastPlan ?? null);
         setSync(syncData.sync);
         setEffectiveReference(syncData.effectiveReference);
+        setEdl(edlData.edl);
+        setRenderJob(renderData.activeRender);
         setProjects(projList.projects);
         setHealth(healthData);
         setDraftName(proj.name);
@@ -103,6 +115,7 @@ export default function App() {
       setProject(created);
       setPlan(null);
       setSync(created.sync ?? null);
+      setEdl(null);
       setEffectiveReference(null);
       setDraftName(created.name);
       await Promise.all([refreshProjectsList(), refreshSync()]);
@@ -358,6 +371,112 @@ export default function App() {
     }
   }
 
+  async function handleGenerateEdl(payload: { instruction?: string; resetOverrides?: boolean } = {}) {
+    setBusy(true);
+    try {
+      const { edl: nextEdl } = await api.generateEdl(payload);
+      setEdl(nextEdl);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      if (refreshed.agentState?.lastPlan) setPlan(refreshed.agentState.lastPlan);
+      showToast(`Generated EDL v${nextEdl.version} (${nextEdl.segments.length} segments).`, 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleUpdateEdl(overrides: EdlOverrides) {
+    setBusy(true);
+    try {
+      const { edl: nextEdl } = await api.updateEdl(overrides);
+      setEdl(nextEdl);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      if (refreshed.agentState?.lastPlan) setPlan(refreshed.agentState.lastPlan);
+      showToast(`Updated EDL to v${nextEdl.version}. Prior approval invalidated if active.`, 'ok');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDecideEdlApproval(decision: 'approved' | 'rejected', note?: string | null) {
+    if (!edl) return;
+    setBusy(true);
+    try {
+      const { edl: nextEdl } = await api.decideEdlApproval({
+        decision,
+        version: edl.version,
+        edlHash: edl.edlHash,
+        note
+      });
+      setEdl(nextEdl);
+      const refreshed = await api.getProject();
+      setProject(refreshed);
+      if (refreshed.agentState?.lastPlan) setPlan(refreshed.agentState.lastPlan);
+      showToast(
+        decision === 'approved' ? `Approved EDL v${nextEdl.version}.` : `Rejected EDL v${nextEdl.version}.`,
+        'ok'
+      );
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (renderJob?.status !== 'running') return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const data = await api.getRenderStatus();
+        if (cancelled) return;
+        const next = data.activeRender;
+        setRenderJob(next);
+        if (next && next.status !== 'running') {
+          const refreshed = await api.getProject();
+          if (!cancelled) setProject(refreshed);
+          if (next.status === 'completed') {
+            showToast(`Render complete for EDL v${next.edlVersion} (#${next.edlHash}).`, 'ok');
+          } else if (next.status === 'cancelled') {
+            showToast('Render cancelled and temporary files cleaned up.', 'info');
+          } else {
+            showToast(next.error || 'Render failed.', 'error');
+          }
+        }
+      } catch {
+        // Keep polling transiently
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [renderJob?.status, showToast]);
+
+  async function handleStartRender(options: RenderOptions) {
+    try {
+      const { job } = await api.startRender(options);
+      setRenderJob(job);
+      showToast(`Started rendering EDL v${job.edlVersion} (#${job.edlHash})…`, 'info');
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    }
+  }
+
+  async function handleCancelRender() {
+    try {
+      const data = await api.cancelRender();
+      setRenderJob(data.activeRender);
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    }
+  }
+
   async function handleRunPlan(instruction: string) {
     setBusy(true);
     try {
@@ -444,11 +563,25 @@ export default function App() {
             onUpdateManualOffset={handleUpdateManualOffset}
             onBackToWorkspace={() => setView('workspace')}
           />
+        ) : view === 'edl' && project ? (
+          <EdlView
+            project={project}
+            edl={edl}
+            busy={busy}
+            onGenerateEdl={handleGenerateEdl}
+            onUpdateEdl={handleUpdateEdl}
+            onDecideApproval={handleDecideEdlApproval}
+            onGoToSync={() => setView('sync')}
+            onGoToWorkspace={() => setView('workspace')}
+          />
         ) : view === 'deliverables' && project ? (
           <DeliverablesView
             project={project}
             plan={plan}
             health={health}
+            renderJob={renderJob}
+            onStartRender={handleStartRender}
+            onCancelRender={handleCancelRender}
             onBackToWorkspace={() => setView('workspace')}
           />
         ) : (

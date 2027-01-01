@@ -4,11 +4,14 @@ import type {
   Media,
   Project,
   Stream,
-  SyncMethod,
   SyncState,
-  SyncStatus,
   SyncStreamResult
 } from '../types';
+import {
+  computeSyncSummaryCounts,
+  formatSyncStreamDisplay,
+  type SyncStreamDisplay
+} from '../syncPresentation';
 import { CATEGORY_LABELS, fmtDuration, fmtRelativeTime, isEligibleStream } from '../format';
 import { AlertIcon, CheckIcon, RefreshIcon, SyncIcon } from './Icons';
 
@@ -22,23 +25,6 @@ type SynchronizationViewProps = {
   onSelectExplicitReference: (mediaId: string, streamId: string | null) => Promise<void>;
   onUpdateManualOffset: (streamId: string, payload: { offsetSeconds?: number; reset?: boolean }) => Promise<void>;
   onBackToWorkspace: () => void;
-};
-
-const STATUS_LABELS: Record<SyncStatus, string> = {
-  reference: 'REFERENCE',
-  synchronized: 'SYNCHRONIZED',
-  needs_review: 'NEEDS REVIEW',
-  not_synchronized: 'NOT SYNCED'
-};
-
-const METHOD_LABELS: Record<SyncMethod, string> = {
-  reference: 'Reference',
-  'audio-waveform': 'Waveform FFT',
-  'same-source': 'Same file',
-  timecode: 'Timecode',
-  'metadata-timestamp': 'Creation time',
-  manual: 'Manual',
-  none: 'No match'
 };
 
 const MODE_LABELS: Record<string, string> = {
@@ -85,21 +71,26 @@ export function SynchronizationView({
   const explicitRefEntry = activeEntries.find(e => Boolean(e.stream.syncReference)) ?? null;
   const results = sync?.results ?? {};
 
-  const counts = useMemo(() => {
-    let aligned = 0;
-    let review = 0;
-    let unaligned = 0;
-    let manual = 0;
+  const streamLabelsById = useMemo(() => {
+    const map: Record<string, string> = {};
     for (const e of activeEntries) {
-      const r = results[e.stream.id];
-      if (!r) continue;
-      if (r.status === 'reference' || r.status === 'synchronized') aligned++;
-      else if (r.status === 'needs_review') review++;
-      else unaligned++;
-      if (r.manual) manual++;
+      map[e.stream.id] = `${e.media.name} #${e.stream.streamIndex}${e.stream.sourceLabel ? ` (${e.stream.sourceLabel})` : ''}`;
     }
-    return { aligned, review, unaligned, manual };
-  }, [activeEntries, results]);
+    return map;
+  }, [activeEntries]);
+
+  const counts = useMemo(
+    () => computeSyncSummaryCounts(activeEntries.map(e => e.stream.id), results),
+    [activeEntries, results]
+  );
+
+  const displaysByStreamId = useMemo(() => {
+    const map: Record<string, SyncStreamDisplay> = {};
+    for (const e of activeEntries) {
+      map[e.stream.id] = formatSyncStreamDisplay(results[e.stream.id], e.stream.type, results, streamLabelsById);
+    }
+    return map;
+  }, [activeEntries, results, streamLabelsById]);
 
   const timelineBounds = useMemo(() => {
     let minStart = 0;
@@ -234,21 +225,25 @@ export function SynchronizationView({
 
       {sync?.lastRunAt && (
         <div className="sync-summary-metrics">
-          <div className="top-metric">
+          <div className="top-metric" title="Reference, independently verified automatic, and verified same-source inherited streams">
             <span>ALIGNED</span>
             <strong className="text-lime">{counts.aligned}</strong>
           </div>
-          <div className="top-metric">
+          <div className="top-metric" title="Streams flagged Needs Review, manual unverified offsets, or unverified inherited anchors">
             <span>NEEDS REVIEW</span>
-            <strong className={counts.review > 0 ? 'text-warn' : ''}>{counts.review}</strong>
+            <strong className={counts.needsReview > 0 ? 'text-warn' : ''}>{counts.needsReview}</strong>
           </div>
           <div className="top-metric">
             <span>NOT SYNCED</span>
             <strong className={counts.unaligned > 0 ? 'text-warn' : ''}>{counts.unaligned}</strong>
           </div>
-          <div className="top-metric">
+          <div className="top-metric" title="Manually entered offsets (not counted as independently verified)">
             <span>MANUAL</span>
-            <strong>{counts.manual}</strong>
+            <strong className={counts.manual > 0 ? 'text-warn' : ''}>{counts.manual}</strong>
+          </div>
+          <div className="top-metric" title="Streams inheriting alignment from a companion stream in the same source file">
+            <span>INHERITED</span>
+            <strong>{counts.inherited}</strong>
           </div>
           <div className="top-metric top-metric-wide">
             <span>LAST RUN</span>
@@ -289,9 +284,9 @@ export function SynchronizationView({
                   <div className="overlap-track">
                     {aligned ? (
                       <div
-                        className={`overlap-bar status-${r.status}`}
+                        className={`overlap-bar tone-${displaysByStreamId[e.stream.id]?.tone ?? 'unaligned'}`}
                         style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                        title={`${fmtOffset(r.offsetSeconds)} · duration ${fmtDuration(dur)}`}
+                        title={`${displaysByStreamId[e.stream.id]?.badgeLabel ?? ''} · ${fmtOffset(r.offsetSeconds)} · duration ${fmtDuration(dur)}`}
                       />
                     ) : (
                       <span className="overlap-unaligned">Unaligned — manual offset required</span>
@@ -328,6 +323,7 @@ export function SynchronizationView({
                 media={entry.media}
                 stream={entry.stream}
                 result={results[entry.stream.id] ?? null}
+                display={displaysByStreamId[entry.stream.id]}
                 isReference={effectiveReference?.streamId === entry.stream.id}
                 busy={busy || syncRunning}
                 onUpdateManualOffset={onUpdateManualOffset}
@@ -344,6 +340,7 @@ function SyncStreamRow({
   media,
   stream,
   result,
+  display,
   isReference,
   busy,
   onUpdateManualOffset
@@ -351,6 +348,7 @@ function SyncStreamRow({
   media: Media;
   stream: Stream;
   result: SyncStreamResult | null;
+  display: SyncStreamDisplay;
   isReference: boolean;
   busy: boolean;
   onUpdateManualOffset: (streamId: string, payload: { offsetSeconds?: number; reset?: boolean }) => Promise<void>;
@@ -369,11 +367,8 @@ function SyncStreamRow({
     void onUpdateManualOffset(stream.id, { offsetSeconds: parsed });
   }
 
-  const status: SyncStatus | 'pending' = result?.status ?? 'pending';
-  const confidencePct = result ? Math.round(result.confidence * 100) : null;
-
   return (
-    <article className={`sync-row-card status-${status}`}>
+    <article className={`sync-row-card tone-${display.tone}`}>
       <div className="sync-row-main">
         <div className="sync-row-identity">
           <div className="sync-row-title">
@@ -400,9 +395,9 @@ function SyncStreamRow({
         <div className="sync-row-stats">
           <div className="sync-stat-cell">
             <span className="stat-label">STATUS</span>
-            <span className={`sync-status-badge status-${status}`}>
-              {status === 'reference' || status === 'synchronized' ? <CheckIcon size={11} /> : null}
-              {status === 'pending' ? 'NOT RUN' : STATUS_LABELS[status]}
+            <span className={`sync-status-badge tone-${display.tone}`}>
+              {display.showCheckIcon ? <CheckIcon size={11} /> : null}
+              {display.badgeLabel}
             </span>
           </div>
           <div className="sync-stat-cell">
@@ -411,19 +406,28 @@ function SyncStreamRow({
           </div>
           <div className="sync-stat-cell">
             <span className="stat-label">CONFIDENCE</span>
-            <span className="mono-meta">
-              {confidencePct != null && result?.method !== 'none' ? `${confidencePct}%` : '—'}
-            </span>
+            <span className="mono-meta">{display.confidenceText}</span>
           </div>
           <div className="sync-stat-cell">
             <span className="stat-label">METHOD</span>
-            <span className="mono-meta">
-              {result ? METHOD_LABELS[result.method] : '—'}
-              {result?.manual ? ' (locked)' : ''}
-            </span>
+            <span className="mono-meta">{display.methodText}</span>
           </div>
         </div>
       </div>
+
+      {(display.provenanceNotes.length > 0 || display.evidenceNotes.length > 0 || display.driftSummary) && (
+        <div className="sync-provenance-block">
+          {display.provenanceNotes.map((note, idx) => (
+            <p key={`prov-${idx}`} className="sync-provenance-line">{note}</p>
+          ))}
+          {display.evidenceNotes.map((note, idx) => (
+            <p key={`ev-${idx}`} className="sync-evidence-line">{note}</p>
+          ))}
+          {display.driftSummary && (
+            <p className="sync-evidence-line">Drift: {display.driftSummary}</p>
+          )}
+        </div>
+      )}
 
       {!isReference && (
         <div className="sync-row-manual">

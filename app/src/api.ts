@@ -1,10 +1,14 @@
 import type {
   AgentPlan,
+  EdlDocument,
+  EdlOverrides,
   EffectiveSyncReference,
   HealthStatus,
   Media,
   Project,
   ProjectSummary,
+  RenderJobStatus,
+  RenderOptions,
   StreamPatch,
   StreamUpdateResponse,
   SyncState
@@ -187,5 +191,44 @@ export const api = {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload)
       }
-    )
+    ),
+
+  getEdl: () =>
+    request<{ edl: EdlDocument | null }>('/api/edl'),
+
+  generateEdl: (payload: { instruction?: string; overrides?: EdlOverrides; resetOverrides?: boolean } = {}) =>
+    request<{ edl: EdlDocument }>('/api/edl/plan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  updateEdl: (overrides: EdlOverrides) =>
+    request<{ edl: EdlDocument }>('/api/edl', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ overrides })
+    }),
+
+  decideEdlApproval: (payload: { decision: 'approved' | 'rejected'; version: number; edlHash: string; note?: string | null }) =>
+    request<{ edl: EdlDocument }>('/api/edl/approval', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  getRenderStatus: () =>
+    request<{ activeRender: RenderJobStatus | null; defaults: Required<RenderOptions> }>('/api/render/status'),
+
+  startRender: (options: RenderOptions = {}) =>
+    request<{ job: RenderJobStatus }>('/api/render', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(options)
+    }),
+
+  cancelRender: () =>
+    request<{ activeRender: RenderJobStatus }>('/api/render/cancel', {
+      method: 'POST'
+    })
 };

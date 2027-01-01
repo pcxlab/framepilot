@@ -2,6 +2,7 @@ import type { HealthStatus, Project, WorkspaceView } from '../types';
 import {
   BrandMark,
   DeliverableIcon,
+  FileDataIcon,
   FolderIcon,
   SyncIcon,
   WorkspaceIcon
@@ -78,6 +79,15 @@ export function Sidebar({
         >
           <SyncIcon size={16} />
           <span>Sync</span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-item ${view === 'edl' ? 'is-active' : ''}`}
+          onClick={() => onSelectView('edl')}
+        >
+          <FileDataIcon size={16} />
+          <span>EDL Plan</span>
         </button>
 
         <button

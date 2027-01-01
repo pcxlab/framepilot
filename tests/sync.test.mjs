@@ -4,9 +4,13 @@ import {
   SYNC_METHOD,
   SYNC_STATUS,
   applyManualSyncOffset,
+  computeDriftWindows,
   correlateEnvelopes,
   correlatePcmWindows,
+  decorateSyncState,
+  deriveOverallSyncStatus,
   evaluateSyncStaleness,
+  measureAudioDrift,
   runProjectSynchronization,
   selectSyncReference
 } from '../server/sync.mjs';
@@ -315,6 +319,8 @@ test('manual offset adjustments persist, survive re-run, flag reference change, 
   applyManualSyncOffset(reloadedA, 'cam:0', { reset: true });
   assert.equal(reloadedA.sync.results['cam:0'], undefined);
   assert.equal(reloadedA.sync.stale, true);
+  assert.equal(deriveOverallSyncStatus({ r: { status: 'reference' }, m: { status: 'synchronized', manual: true, method: 'manual' } }), 'needs_review');
+  assert.equal(deriveOverallSyncStatus({ r: { status: 'reference' }, a: { status: 'synchronized', manual: false, method: 'audio-waveform' } }), 'complete');
 });
 
 test('supports all seven combinations of Audio, Screen, and Presenter inputs', () => {
@@ -403,4 +409,170 @@ test('fine PCM refinement preserves signed negative polarity and respects maxDel
   assert.ok(Math.abs(res.offsetSeconds - 2.005) < 0.005, `expected ~2.005s, got ${res.offsetSeconds}`);
   assert.ok(res.evidence.fineCorrelation < -0.5, `expected signed negative fineCorrelation, got ${res.evidence.fineCorrelation}`);
   assert.equal(res.evidence.polarityInverted, true);
+});
+
+test('computeDriftWindows adapts across different source durations and overlapping intervals', () => {
+  // Too short overlap returns empty
+  assert.deepEqual(computeDriftWindows(0, 20, { minOverlapForDriftSeconds: 30 }), []);
+
+  // Moderate overlap (60s) starting at non-zero offset
+  const med = computeDriftWindows(12.5, 72.5, { maxWindows: 4, windowDurationSeconds: 10 });
+  assert.equal(med.length, 4);
+  assert.ok(med[0].refStart >= 12.5);
+  assert.ok(med[med.length - 1].refStart + med[med.length - 1].duration <= 72.5);
+
+  // Long overlap (900s) caps at configured maxWindows and spreads evenly
+  const long = computeDriftWindows(40, 940, { maxWindows: 6, windowDurationSeconds: 20 });
+  assert.equal(long.length, 6);
+  assert.equal(long[0].duration, 20);
+  assert.ok(long[long.length - 1].refStart > 800);
+});
+
+test('measureAudioDrift detects negligible drift, significant drift, inconsistent spread, and insufficient evidence', async () => {
+  const sr = 1000;
+  // Deterministic broadband noise-modulated signal (like speech) so autocorrelation sidelobes are negligible
+  const baseSignalLen = 330 * sr;
+  const baseSignal = new Float32Array(baseSignalLen);
+  let seed = 98765;
+  for (let i = 0; i < baseSignalLen; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const white = seed / 0xffffffff - 0.5;
+    const env = 0.5 + 0.5 * Math.sin(2 * Math.PI * (i / sr) * 0.7);
+    baseSignal[i] = white * env;
+  }
+  const sampleAt = t => {
+    const idx = t * sr;
+    const i0 = Math.floor(idx);
+    if (i0 < 0 || i0 + 1 >= baseSignalLen) return 0;
+    const frac = idx - i0;
+    return baseSignal[i0] * (1 - frac) + baseSignal[i0 + 1] * frac;
+  };
+
+  // Helper that feeds ref and target PCM with exact offset(tau): target(tau) = ref(tau + offsetFn(tau))
+  const makeExtractor = offsetFn => async (filePath, _idx, start, dur) => {
+    const count = Math.floor(dur * sr);
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      const tau = start + i / sr;
+      out[i] = sampleAt(filePath === '/ref.wav' ? tau : tau + offsetFn(tau));
+    }
+    return { samples: out, sampleRate: sr };
+  };
+
+  // 1. Consistent offsets with negligible drift (~0 ms)
+  const negligible = await measureAudioDrift({
+    refPath: '/ref.wav',
+    refStreamIndex: 0,
+    targetPath: '/tgt.wav',
+    targetStreamIndex: 0,
+    overlapStart: 10,
+    overlapEnd: 310,
+    expectedOffsetSeconds: 10.0,
+    extractWindow: makeExtractor(() => 10.0),
+    thresholds: { windowDurationSeconds: 8, maxWindows: 4, maxSearchDeltaSeconds: 0.4, significantDriftMs: 25, significantDriftPpm: 25 }
+  });
+  assert.equal(negligible.status, 'negligible');
+  assert.equal(negligible.reliableWindowCount, 4);
+  assert.ok(Math.abs(negligible.driftMs) < 5, `expected ~0ms drift, got ${negligible.driftMs}`);
+  assert.ok(negligible.confidence > 0.7);
+
+  // 2. Detectable linear drift (~150 ms across ~280s = ~535 ppm)
+  const drifting = await measureAudioDrift({
+    refPath: '/ref.wav',
+    refStreamIndex: 0,
+    targetPath: '/tgt.wav',
+    targetStreamIndex: 0,
+    overlapStart: 10,
+    overlapEnd: 310,
+    expectedOffsetSeconds: 10.0,
+    extractWindow: makeExtractor(tau => 10.0 + tau * 0.0005),
+    thresholds: { windowDurationSeconds: 8, maxWindows: 4, maxSearchDeltaSeconds: 0.4, significantDriftMs: 25, significantDriftPpm: 25, maxResidualSpreadMs: 20 }
+  });
+  assert.equal(drifting.status, 'drift_detected');
+  assert.ok(drifting.driftMs > 80, `expected >80ms drift, got ${drifting.driftMs}`);
+  assert.ok(drifting.driftPpm > 300, `expected >300 ppm drift, got ${drifting.driftPpm}`);
+
+  // 3. Inconsistent non-linear offset jump across windows
+  const inconsistent = await measureAudioDrift({
+    refPath: '/ref.wav',
+    refStreamIndex: 0,
+    targetPath: '/tgt.wav',
+    targetStreamIndex: 0,
+    overlapStart: 10,
+    overlapEnd: 310,
+    expectedOffsetSeconds: 10.0,
+    extractWindow: makeExtractor(tau => (tau > 100 && tau < 180 ? 10.12 : 10.0)),
+    thresholds: { windowDurationSeconds: 8, maxWindows: 5, maxSearchDeltaSeconds: 0.4, maxResidualSpreadMs: 20 }
+  });
+  assert.equal(inconsistent.status, 'inconsistent');
+  assert.ok(inconsistent.maxResidualMs > 20);
+
+  // 4. Insufficient evidence when windows are uncorrelated / noisy
+  const insufficient = await measureAudioDrift({
+    refPath: '/ref.wav',
+    refStreamIndex: 0,
+    targetPath: '/tgt.wav',
+    targetStreamIndex: 0,
+    overlapStart: 10,
+    overlapEnd: 310,
+    expectedOffsetSeconds: 10.0,
+    extractWindow: async (filePath, _idx, _start, dur) => {
+      const count = Math.floor(dur * sr);
+      let rng = filePath === '/ref.wav' ? 123 : 987654;
+      const samples = Float32Array.from({ length: count }, () => ((rng = (rng * 1664525 + 1013904223) >>> 0) / 0xffffffff) - 0.5);
+      return { samples, sampleRate: sr };
+    },
+    thresholds: { windowDurationSeconds: 8, maxWindows: 4, maxSearchDeltaSeconds: 0.4 }
+  });
+  assert.equal(insufficient.status, 'insufficient_evidence');
+  assert.equal(insufficient.driftMs, null);
+  assert.equal(insufficient.driftPpm, null);
+  assert.equal(insufficient.confidence, 0);
+});
+
+test('decorateSyncState exposes verificationState, verifiedConfidence, inheritedFrom, and drift without mutating input', () => {
+  const raw = {
+    version: 1,
+    status: 'complete',
+    results: {
+      'screen:1': { streamId: 'screen:1', offsetSeconds: 0, status: 'reference', confidence: 1, method: 'reference', manual: false },
+      'screen:0': { streamId: 'screen:0', offsetSeconds: 0, status: 'synchronized', confidence: 1, method: 'same-source', manual: false, evidence: { anchorStreamId: 'screen:1', startTimeDeltaSeconds: 0 } },
+      'nokia:1': {
+        streamId: 'nokia:1',
+        offsetSeconds: 47.402,
+        status: 'synchronized',
+        confidence: 0.99,
+        method: 'audio-waveform',
+        manual: false,
+        evidence: { coarseOffsetSeconds: 47.4, fineOffsetSeconds: 47.402, drift: { status: 'negligible', driftMs: -2.1, driftPpm: -2.8, summary: 'Consistent drift' } }
+      },
+      'nokia:0': {
+        streamId: 'nokia:0',
+        offsetSeconds: 47.402,
+        status: 'synchronized',
+        confidence: 0.99,
+        method: 'same-source',
+        manual: false,
+        evidence: { anchorStreamId: 'nokia:1', anchorMethod: 'audio-waveform', startTimeDeltaSeconds: 0, anchorVerified: true }
+      },
+      'webcam:0': { streamId: 'webcam:0', offsetSeconds: 1, status: 'synchronized', confidence: 1, method: 'manual', manual: true, evidence: { source: 'user-manual-adjustment' } }
+    }
+  };
+
+  const decorated = decorateSyncState(raw);
+  // Input must not be mutated
+  assert.equal(raw.results['nokia:1'].verificationState, undefined);
+  assert.equal(raw.status, 'complete');
+
+  assert.equal(decorated.status, 'needs_review');
+  assert.equal(decorated.results['screen:1'].verificationState, 'reference');
+  assert.equal(decorated.results['screen:0'].verificationState, 'inherited_same_source');
+  assert.equal(decorated.results['screen:0'].inheritedFrom.anchorVerified, true);
+  assert.equal(decorated.results['nokia:1'].verificationState, 'verified_auto');
+  assert.equal(decorated.results['nokia:1'].verifiedConfidence, 0.99);
+  assert.equal(decorated.results['nokia:1'].drift.status, 'negligible');
+  assert.equal(decorated.results['nokia:0'].verificationState, 'inherited_same_source');
+  assert.equal(decorated.results['nokia:0'].inheritedFrom.anchorStreamId, 'nokia:1');
+  assert.equal(decorated.results['webcam:0'].verificationState, 'manual_unverified');
+  assert.equal(decorated.results['webcam:0'].verifiedConfidence, null);
 });

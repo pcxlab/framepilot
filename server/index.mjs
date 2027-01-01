@@ -15,10 +15,21 @@ import {
 import {
   applyManualSyncOffset,
   createEmptySyncState,
+  decorateSyncState,
   evaluateSyncStaleness,
   runProjectSynchronization,
   selectSyncReference
 } from './sync.mjs';
+import {
+  GAP_FALLBACK_MODES,
+  OUTPUT_PRESETS,
+  PIP_POSITIONS,
+  PRESENTER_MODES,
+  TRANSITION_STYLES,
+  applyEdlApproval,
+  invalidateEdlIfChanged,
+  planProjectEdl
+} from './edl.mjs';
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
   UploadError,
@@ -27,6 +38,15 @@ import {
   sanitizeUploadFilename,
   streamUploadToDisk
 } from './upload.mjs';
+import {
+  DEFAULT_RENDER_OPTIONS,
+  RenderError,
+  executeRenderJob,
+  normalizeRenderOptions,
+  resolveSafeWorkspacePath,
+  streamLocalFileWithRange,
+  validateRenderReadiness
+} from './render.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workspace = path.join(root, 'workspace');
@@ -43,6 +63,33 @@ await cleanupStaleTempFiles(workspace);
 let project = await loadActiveProject();
 await saveProjectSnapshot(project);
 
+let activeRender = null;
+let activeRenderAbort = null;
+
+const getPublicRenderState = () => {
+  if (!activeRender) return null;
+  return { ...activeRender };
+};
+
+const decorateDeliverable = d => {
+  if (!d || typeof d !== 'object') return d;
+  const hasOutput = Boolean(resolveSafeWorkspacePath(workspace, d.outputPath));
+  const hasLog = Boolean(resolveSafeWorkspacePath(workspace, d.logPath));
+  return {
+    ...d,
+    previewUrl: hasOutput ? `/api/deliverables/${encodeURIComponent(d.id)}/video` : (d.previewUrl ?? null),
+    logUrl: hasLog ? `/api/deliverables/${encodeURIComponent(d.id)}/log` : (d.logUrl ?? null)
+  };
+};
+
+const decorateProjectResponse = p => {
+  const normalized = normalizeProject(p);
+  return {
+    ...normalized,
+    deliverables: (normalized.deliverables ?? []).map(decorateDeliverable)
+  };
+};
+
 const send = (res, status, data) => {
   if (res.writableEnded || res.destroyed) return;
   res.writeHead(status, {
@@ -56,8 +103,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'access-control-allow-origin': 'http://127.0.0.1:5173',
-      'access-control-allow-methods': 'GET,POST,PATCH,OPTIONS',
-      'access-control-allow-headers': 'content-type,x-file-name,x-file-size'
+      'access-control-allow-methods': 'GET,HEAD,POST,PATCH,OPTIONS',
+      'access-control-allow-headers': 'content-type,x-file-name,x-file-size,range'
     });
     return res.end();
   }
@@ -86,7 +133,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/project') {
-      return send(res, 200, normalizeProject(project));
+      return send(res, 200, decorateProjectResponse(project));
     }
 
     if (req.method === 'POST' && url.pathname === '/api/project') {
@@ -101,6 +148,7 @@ const server = http.createServer(async (req, res) => {
         media: [],
         deliverables: [],
         sync: createEmptySyncState(null),
+        edl: null,
         agentState: { instruction: '', answers: {}, approvals: {}, planHistory: [], lastPlan: null }
       });
       await persistProject();
@@ -131,6 +179,9 @@ const server = http.createServer(async (req, res) => {
           const refreshed = createInitialPlan(project, { instruction: project.agentState.instruction });
           project.agentState.lastPlan = refreshed;
         }
+        if (typeof incoming.instruction === 'string' || (incoming.answers && typeof incoming.answers === 'object')) {
+          invalidateEdlIfChanged(project, 'Project instruction or preferences changed.');
+        }
       }
       project.updatedAt = new Date().toISOString();
       await persistProject();
@@ -145,7 +196,7 @@ const server = http.createServer(async (req, res) => {
       await saveProjectSnapshot(project);
       project = normalizeProject(loaded);
       await persistActivePointer();
-      return send(res, 200, project);
+      return send(res, 200, decorateProjectResponse(project));
     }
 
     if (req.method === 'POST' && url.pathname === '/api/media/upload') {
@@ -202,6 +253,7 @@ const server = http.createServer(async (req, res) => {
           delete normalizedTarget.agentState.approvals['approve-inventory'];
         }
         refreshSyncStaleness(normalizedTarget);
+        invalidateEdlIfChanged(normalizedTarget, 'New media source imported.');
         if (project.id === targetProjectId) {
           project = normalizedTarget;
           await persistProject();
@@ -257,6 +309,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       refreshSyncStaleness(project);
+      invalidateEdlIfChanged(project, 'Source stream configuration changed.');
       if (project.agentState?.lastPlan) {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
@@ -267,7 +320,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/sync') {
       refreshSyncStaleness(project);
       return send(res, 200, {
-        sync: project.sync,
+        sync: decorateSyncState(project.sync),
         effectiveReference: formatEffectiveRef(selectSyncReference(project))
       });
     }
@@ -281,6 +334,7 @@ const server = http.createServer(async (req, res) => {
       if (project.id === targetProjectId) {
         project.sync = syncResult;
         project.updatedAt = new Date().toISOString();
+        invalidateEdlIfChanged(project, 'Synchronization results updated.');
         if (project.agentState?.lastPlan) {
           project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
         }
@@ -288,10 +342,11 @@ const server = http.createServer(async (req, res) => {
       } else {
         working.sync = syncResult;
         working.updatedAt = new Date().toISOString();
+        invalidateEdlIfChanged(working, 'Synchronization results updated.');
         await saveProjectSnapshot(working);
       }
       return send(res, 200, {
-        sync: syncResult,
+        sync: decorateSyncState(syncResult),
         effectiveReference: formatEffectiveRef(selectSyncReference(working))
       });
     }
@@ -306,12 +361,13 @@ const server = http.createServer(async (req, res) => {
         note: body.note ?? null
       });
       project.updatedAt = new Date().toISOString();
+      invalidateEdlIfChanged(project, 'Manual synchronization offset updated.');
       if (project.agentState?.lastPlan) {
         project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
       }
       await persistProject();
       return send(res, 200, {
-        sync: syncResult,
+        sync: decorateSyncState(syncResult),
         effectiveReference: formatEffectiveRef(selectSyncReference(project))
       });
     }
@@ -322,6 +378,7 @@ const server = http.createServer(async (req, res) => {
       project.agentState = project.agentState ?? { instruction: '', answers: {}, approvals: {}, planHistory: [], lastPlan: null };
       if (instruction !== undefined) {
         project.agentState.instruction = instruction;
+        invalidateEdlIfChanged(project, 'Agent editing directive updated.');
       }
       const plan = createInitialPlan(project, { instruction: project.agentState.instruction });
       project.agentState.lastPlan = plan;
@@ -341,9 +398,249 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, plan);
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/edl') {
+      if (project.edl) invalidateEdlIfChanged(project, 'Project state changed since last EDL generation.');
+      return send(res, 200, {
+        edl: project.edl ?? null,
+        options: {
+          outputPresets: Object.values(OUTPUT_PRESETS).map(p => ({ id: p.id, label: p.label })),
+          presenterModes: PRESENTER_MODES,
+          pipPositions: PIP_POSITIONS,
+          gapFallbackModes: GAP_FALLBACK_MODES,
+          transitionStyles: TRANSITION_STYLES
+        }
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/edl/plan') {
+      const body = await readJson(req);
+      if (typeof body.instruction === 'string') {
+        project.agentState = project.agentState ?? { instruction: '', answers: {}, approvals: {}, planHistory: [], lastPlan: null };
+        project.agentState.instruction = body.instruction.trim().slice(0, 2000);
+      }
+      const overrides = body.overrides && typeof body.overrides === 'object' ? body.overrides : {};
+      const edl = await planProjectEdl(project, {
+        instruction: typeof body.instruction === 'string' ? body.instruction : undefined,
+        overrides: body.resetOverrides ? {} : overrides,
+        previousEdl: body.resetOverrides ? { ...project.edl, overrides: {} } : project.edl
+      });
+      project.edl = edl;
+      project.updatedAt = new Date().toISOString();
+      if (project.agentState?.lastPlan) {
+        project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+      }
+      await persistProject();
+      return send(res, 200, { edl });
+    }
+
+    if (req.method === 'PATCH' && url.pathname === '/api/edl') {
+      const body = await readJson(req);
+      if (!project.edl) {
+        return send(res, 404, { error: 'Generate an EDL before editing decisions.' });
+      }
+      const incoming = body.overrides && typeof body.overrides === 'object' ? body.overrides : body;
+      const mergedSegments = incoming.segments && typeof incoming.segments === 'object'
+        ? { ...(project.edl.overrides?.segments ?? {}), ...incoming.segments }
+        : (project.edl.overrides?.segments ?? {});
+      const edl = await planProjectEdl(project, {
+        changeType: 'composition-override',
+        overrides: {
+          ...(project.edl.overrides ?? {}),
+          ...incoming,
+          segments: mergedSegments
+        }
+      });
+      project.edl = edl;
+      project.updatedAt = new Date().toISOString();
+      if (project.agentState?.lastPlan) {
+        project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+      }
+      await persistProject();
+      return send(res, 200, { edl });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/edl/approval') {
+      const body = await readJson(req);
+      if (!project.edl) {
+        return send(res, 404, { error: 'No EDL exists for this project yet.' });
+      }
+      invalidateEdlIfChanged(project, 'Project state changed since last EDL generation.');
+      const edl = applyEdlApproval(project.edl, {
+        decision: body.decision,
+        version: body.version,
+        edlHash: body.edlHash,
+        note: body.note ?? null
+      });
+      project.edl = edl;
+      project.updatedAt = new Date().toISOString();
+      if (project.agentState?.lastPlan) {
+        project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+      }
+      await persistProject();
+      return send(res, 200, { edl });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/render/status') {
+      return send(res, 200, {
+        activeRender: getPublicRenderState(),
+        defaults: DEFAULT_RENDER_OPTIONS
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/render') {
+      if (activeRender && activeRender.status === 'running') {
+        return send(res, 409, {
+          error: `A render is already in progress (${activeRender.percent}% complete). Cancel or wait for it to finish.`,
+          activeRender: getPublicRenderState()
+        });
+      }
+      const body = await readJson(req);
+      const options = normalizeRenderOptions(body);
+      await validateRenderReadiness(project);
+
+      const jobId = randomUUID();
+      const targetProjectId = project.id;
+      const working = structuredClone(project);
+      const deliverablesDir = path.join(workspace, targetProjectId, 'deliverables');
+      const abortController = new AbortController();
+      activeRenderAbort = abortController;
+
+      activeRender = {
+        id: jobId,
+        projectId: targetProjectId,
+        edlVersion: working.edl.version,
+        edlHash: working.edl.edlHash,
+        status: 'running',
+        phase: 'preparing',
+        percent: 0,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: working.edl.totalDurationSeconds,
+        speed: null,
+        frame: 0,
+        elapsedSeconds: 0,
+        error: null,
+        deliverableId: null,
+        options,
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+
+      const snapshotJob = getPublicRenderState();
+      void executeRenderJob({
+        project: working,
+        deliverablesDir,
+        rawOptions: options,
+        signal: abortController.signal,
+        onProgress: progress => {
+          if (!activeRender || activeRender.id !== jobId) return;
+          activeRender = {
+            ...activeRender,
+            phase: progress.phase,
+            percent: progress.percent,
+            currentTimeSeconds: progress.currentTimeSeconds,
+            totalDurationSeconds: progress.totalDurationSeconds,
+            speed: progress.speed,
+            frame: progress.frame,
+            elapsedSeconds: progress.elapsedSeconds
+          };
+        }
+      })
+        .then(async deliverable => {
+          const target = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
+          if (target) {
+            if (!Array.isArray(target.deliverables)) target.deliverables = [];
+            target.deliverables = [deliverable, ...target.deliverables];
+            target.updatedAt = new Date().toISOString();
+            if (project.id === targetProjectId) {
+              await persistProject();
+            } else {
+              await saveProjectSnapshot(target);
+            }
+          }
+          if (activeRender && activeRender.id === jobId) {
+            activeRender = {
+              ...activeRender,
+              status: 'completed',
+              phase: 'complete',
+              percent: 100,
+              currentTimeSeconds: deliverable.durationSeconds ?? activeRender.totalDurationSeconds,
+              elapsedSeconds: deliverable.renderElapsedSeconds ?? activeRender.elapsedSeconds,
+              deliverableId: deliverable.id,
+              error: null,
+              finishedAt: new Date().toISOString()
+            };
+          }
+        })
+        .catch(err => {
+          if (!activeRender || activeRender.id !== jobId) return;
+          const cancelled = err?.code === 'ABORTED';
+          activeRender = {
+            ...activeRender,
+            status: cancelled ? 'cancelled' : 'failed',
+            phase: cancelled ? 'cancelled' : 'failed',
+            error: err?.message ?? 'Render failed.',
+            finishedAt: new Date().toISOString()
+          };
+        })
+        .finally(() => {
+          if (activeRenderAbort === abortController) {
+            activeRenderAbort = null;
+          }
+        });
+
+      return send(res, 202, { job: snapshotJob });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/render/cancel') {
+      if (!activeRender || activeRender.status !== 'running' || !activeRenderAbort) {
+        return send(res, 409, { error: 'No render is currently running.' });
+      }
+      activeRenderAbort.abort();
+      activeRender = {
+        ...activeRender,
+        phase: 'cancelling'
+      };
+      return send(res, 200, { activeRender: getPublicRenderState() });
+    }
+
+    const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/video$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && deliverableVideoMatch) {
+      const deliverableId = decodeURIComponent(deliverableVideoMatch[1]);
+      const deliverable = (project.deliverables ?? []).find(d => d.id === deliverableId);
+      if (!deliverable) return send(res, 404, { error: 'Deliverable not found.' });
+      const safePath = resolveSafeWorkspacePath(workspace, deliverable.outputPath);
+      if (!safePath) return send(res, 404, { error: 'Deliverable video path is unavailable.' });
+      try {
+        await streamLocalFileWithRange(req, res, safePath, 'video/mp4');
+      } catch (streamErr) {
+        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Deliverable video file is missing on disk.' });
+        throw streamErr;
+      }
+      return;
+    }
+
+    const deliverableLogMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/log$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && deliverableLogMatch) {
+      const deliverableId = decodeURIComponent(deliverableLogMatch[1]);
+      const deliverable = (project.deliverables ?? []).find(d => d.id === deliverableId);
+      if (!deliverable) return send(res, 404, { error: 'Deliverable not found.' });
+      const safePath = resolveSafeWorkspacePath(workspace, deliverable.logPath);
+      if (!safePath) return send(res, 404, { error: 'Deliverable log path is unavailable.' });
+      try {
+        await streamLocalFileWithRange(req, res, safePath, 'text/plain; charset=utf-8');
+      } catch (streamErr) {
+        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Deliverable log file is missing on disk.' });
+        throw streamErr;
+      }
+      return;
+    }
+
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
-    const status = error instanceof UploadError ? error.statusCode : 400;
+    const status =
+      error instanceof UploadError || error instanceof RenderError
+        ? error.statusCode
+        : (error?.statusCode ?? 400);
     if (status === 499) {
       if (!res.writableEnded && !res.destroyed) res.end();
       return;
@@ -372,6 +669,7 @@ function normalizeProject(raw) {
     media: Array.isArray(raw.media) ? raw.media : [],
     deliverables: Array.isArray(raw.deliverables) ? raw.deliverables : [],
     sync: raw.sync && typeof raw.sync === 'object' ? raw.sync : createEmptySyncState(null),
+    edl: raw.edl && typeof raw.edl === 'object' ? raw.edl : null,
     agentState: {
       instruction: raw.agentState?.instruction ?? '',
       answers: raw.agentState?.answers ?? {},
@@ -382,6 +680,7 @@ function normalizeProject(raw) {
   };
   migrateProjectClassification(normalized);
   refreshSyncStaleness(normalized);
+  if (normalized.edl) invalidateEdlIfChanged(normalized, 'Project inputs changed.');
   return normalized;
 }
 
@@ -517,6 +816,14 @@ async function cleanupStaleTempFiles(dir) {
         for (const sub of subEntries) {
           if (sub.isFile() && sub.name.endsWith('.part')) {
             await fs.rm(path.join(subDir, sub.name), { force: true }).catch(() => {});
+          } else if (sub.isDirectory() && sub.name === 'deliverables') {
+            const delivDir = path.join(subDir, 'deliverables');
+            const delivEntries = await fs.readdir(delivDir, { withFileTypes: true }).catch(() => []);
+            for (const item of delivEntries) {
+              if (item.isFile() && (item.name.endsWith('.part') || item.name.endsWith('.pip-mask.png'))) {
+                await fs.rm(path.join(delivDir, item.name), { force: true }).catch(() => {});
+              }
+            }
           }
         }
       }

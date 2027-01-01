@@ -192,17 +192,55 @@ export type PlanHistoryEntry = {
   stats?: AgentPlanStats;
 };
 
+export type RenderOptions = {
+  normalizeAudio?: boolean;
+  targetLufs?: number;
+  targetTruePeak?: number;
+  targetLra?: number;
+  videoPreset?: string;
+  videoCrf?: number;
+  audioBitrate?: string;
+};
+
+export type RenderJobStatus = {
+  id: string;
+  projectId: string;
+  edlVersion: number;
+  edlHash: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  phase: string;
+  percent: number;
+  currentTimeSeconds: number;
+  totalDurationSeconds: number;
+  speed: string | null;
+  frame: number;
+  elapsedSeconds: number;
+  error: string | null;
+  deliverableId: string | null;
+  options: Required<RenderOptions>;
+  startedAt: string;
+  finishedAt: string | null;
+};
+
 export type Deliverable = {
   id: string;
   name: string;
   version?: string;
+  edlVersion?: number;
+  edlHash?: string;
   status: 'ready' | 'rendering' | 'failed' | 'queued';
   progress?: number;
   createdAt: string;
+  outputPath?: string | null;
+  logPath?: string | null;
+  renderElapsedSeconds?: number | null;
+  renderOptions?: RenderOptions | null;
   durationSeconds?: number | null;
   resolution?: string | null;
+  pixelFormat?: string | null;
   sizeBytes?: number | null;
   previewUrl?: string | null;
+  logUrl?: string | null;
   verification?: { label: string; status: 'pass' | 'warn' | 'fail'; detail: string }[];
 };
 
@@ -233,6 +271,10 @@ export type SyncStreamResult = {
   referenceStreamId: string | null;
   offsetSeconds: number | null;
   status: SyncStatus;
+  verificationState?: SyncVerificationState;
+  verifiedConfidence?: number | null;
+  inheritedFrom?: SyncInheritanceProvenance;
+  drift?: SyncDriftResult;
   confidence: number;
   method: SyncMethod;
   manual: boolean;
@@ -269,6 +311,304 @@ export type EffectiveSyncReference = {
   mode: 'explicit' | 'primary-audio' | 'primary-video';
 };
 
+export type EdlApprovalStatus = 'pending' | 'approved' | 'rejected' | 'invalidated';
+export type EdlPresenterMode = 'pip' | 'switch' | 'presenter-only' | 'screen-only';
+export type EdlPipPosition = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
+export type EdlGapFallback = 'secondary-presenter-pip' | 'hold-screen-only' | 'hide-pip';
+export type EdlTransitionStyle = 'cut' | 'crossfade';
+
+export type EdlSourceRef = {
+  mediaId: string;
+  mediaName: string;
+  streamId: string;
+  streamIndex: number;
+  type: string;
+  category: ProductionCategory | null;
+  priority: SourcePriority | null;
+  sourceLabel: string | null;
+  durationSeconds: number | null;
+  offsetSeconds: number | null;
+  syncStatus: string;
+  verificationState?: SyncVerificationState;
+  syncConfidence: number;
+  syncMethod: string;
+  handling?: string;
+  muted?: boolean;
+  gainDb?: number;
+};
+
+export type SyncVerificationState =
+  | 'reference'
+  | 'verified_auto'
+  | 'inherited_same_source'
+  | 'manual_unverified'
+  | 'needs_review'
+  | 'unaligned';
+
+export type SyncInheritanceProvenance = {
+  anchorStreamId: string | null;
+  anchorMethod: string | null;
+  startTimeDeltaSeconds: number | null;
+  anchorVerified: boolean;
+};
+
+export type SyncDriftWindow = {
+  refStart: number;
+  duration: number;
+  centerSeconds?: number;
+  offsetSeconds: number | null;
+  correlation: number | null;
+  zScore: number | null;
+  reliable: boolean;
+};
+
+export type SyncDriftResult = {
+  status: 'negligible' | 'drift_detected' | 'inconsistent' | 'insufficient_evidence';
+  measuredSpanSeconds: number;
+  windowCount: number;
+  reliableWindowCount: number;
+  driftMs: number | null;
+  driftPpm: number | null;
+  maxResidualMs: number | null;
+  confidence: number;
+  startOffsetSeconds: number | null;
+  endOffsetSeconds: number | null;
+  windows: SyncDriftWindow[];
+  summary: string;
+};
+
+export type EdlSegment = {
+  id: string;
+  index: number;
+  label: string;
+  segmentationBasis?: 'source-availability';
+  reason?: string;
+  timelineIn: number;
+  timelineOut: number;
+  durationSeconds: number;
+  layout: 'screen-with-pip' | 'screen-full' | 'presenter-full' | 'gap';
+  video: {
+    mediaId: string;
+    mediaName: string;
+    streamId: string;
+    streamIndex: number;
+    category: ProductionCategory | null;
+    priority: SourcePriority | null;
+    sourceLabel: string | null;
+    sourceDurationSeconds?: number | null;
+    sourceIn: number;
+    sourceOut: number;
+    offsetSeconds: number | null;
+    syncStatus: string;
+    verificationState?: SyncVerificationState;
+    inheritedFrom?: SyncInheritanceProvenance;
+    syncConfidence: number;
+    syncMethod: string;
+    scaleMode: string;
+  } | null;
+  presenter: {
+    visible: boolean;
+    role: 'primary' | 'secondary-fallback' | 'none';
+    mediaId: string;
+    mediaName: string;
+    streamId: string;
+    streamIndex: number;
+    sourceLabel: string | null;
+    sourceDurationSeconds?: number | null;
+    sourceIn: number;
+    sourceOut: number;
+    offsetSeconds: number | null;
+    syncStatus: string;
+    verificationState?: SyncVerificationState;
+    inheritedFrom?: SyncInheritanceProvenance;
+    syncConfidence: number;
+    syncMethod: string;
+    placement: {
+      position: EdlPipPosition;
+      widthRatio: number;
+      marginPx: number;
+      borderRadiusPx: number;
+    };
+  } | null;
+  audio: {
+    mediaId: string | null;
+    mediaName: string | null;
+    streamId: string | null;
+    streamIndex: number | null;
+    sourceLabel: string | null;
+    sourceDurationSeconds?: number | null;
+    sourceIn: number | null;
+    sourceOut: number | null;
+    offsetSeconds: number | null;
+    syncStatus: string;
+    verificationState?: SyncVerificationState;
+    inheritedFrom?: SyncInheritanceProvenance;
+    gainDb: number;
+    muted: boolean;
+    role: string;
+  };
+  transitionIn: {
+    type: EdlTransitionStyle | 'none';
+    durationSeconds: number;
+  };
+  warnings: string[];
+};
+
+export type EdlOverrides = {
+  outputPreset?: string;
+  presenterMode?: EdlPresenterMode;
+  pipPosition?: EdlPipPosition;
+  pipScale?: number;
+  gapFallback?: EdlGapFallback;
+  transitionStyle?: EdlTransitionStyle;
+  primaryAudioStreamId?: string | null;
+  screenStreamId?: string | null;
+  presenterPrimaryStreamId?: string | null;
+  includeSecondaryAudioAsBackup?: boolean;
+  segments?: Record<string, { presenterVisible?: boolean; transitionIn?: EdlTransitionStyle }>;
+};
+
+export type EdlWarning = {
+  id: string;
+  severity: 'warning' | 'error';
+  streamId: string | null;
+  sourceName: string | null;
+  message: string;
+};
+
+export type EdlUnresolvedDecision = {
+  id: string;
+  category: string;
+  streamId: string | null;
+  prompt: string;
+  options: string[];
+};
+
+export type EdlHistoryEntry = {
+  planId: string;
+  version: number;
+  edlHash: string;
+  createdAt: string;
+  plannerKind: string;
+  instruction: string;
+  strategySummary: string;
+  totalDurationSeconds: number;
+  segmentCount: number;
+  warningCount: number;
+  unresolvedCount: number;
+  approvalStatus: EdlApprovalStatus;
+};
+
+export type EdlDocument = {
+  schemaVersion: string;
+  planId: string;
+  projectId: string;
+  projectName: string;
+  version: number;
+  createdAt: string;
+  edlHash: string;
+  inputFingerprint: string;
+  stale: boolean;
+  staleReason: string | null;
+  instruction: string;
+  planner: {
+    providerId: string;
+    kind: 'deterministic' | 'model';
+    label: string;
+    modelUsed: string | null;
+  };
+  output: {
+    presetId: string;
+    label: string;
+    width: number;
+    height: number;
+    aspectRatio: string;
+    frameRate: number;
+    container: string;
+    videoCodec: string;
+    audioCodec: string;
+    audioSampleRate: number;
+    audioChannels: number;
+    audioChannelLayout: string;
+  };
+  totalDurationSeconds: number;
+  timelineStartSeconds: number;
+  timelineAnchorShiftSeconds: number;
+  segmentationBasis?: 'source-availability';
+  synchronization: {
+    referenceStreamId: string | null;
+    referenceSourceName: string | null;
+    referenceStreamIndex: number | null;
+    referenceMode: string | null;
+    syncStatus: string;
+    syncStatusReason?: string;
+    hasManualOffsets?: boolean;
+    hasInheritedStreams?: boolean;
+    hasUnverifiedStreams?: boolean;
+    stale: boolean;
+    lastRunAt: string | null;
+    streams: Array<{
+      streamId: string;
+      mediaId: string;
+      mediaName: string;
+      streamIndex: number;
+      type: string;
+      sourceLabel: string | null;
+      offsetSeconds: number | null;
+      status: string;
+      verificationState?: SyncVerificationState;
+      inheritedFrom?: SyncInheritanceProvenance;
+      drift?: SyncDriftResult;
+      confidence: number;
+      verifiedConfidence?: number | null;
+      method: string;
+      manual: boolean;
+    }>;
+  };
+  sources: {
+    screen: EdlSourceRef | null;
+    presenterPrimary: EdlSourceRef | null;
+    presenterSecondary: EdlSourceRef[];
+    audioPrimary: EdlSourceRef | null;
+    audioSecondary: EdlSourceRef[];
+  };
+  audioPlan: {
+    continuous: boolean;
+    primary: EdlSourceRef | null;
+    backupSources: EdlSourceRef[];
+  };
+  strategy: {
+    summary: string;
+    presenterMode: EdlPresenterMode;
+    pipPosition: EdlPipPosition;
+    pipScale: number;
+    gapFallback: EdlGapFallback;
+    transitionStyle: EdlTransitionStyle;
+    transitionDurationSeconds: number;
+    provenance: Record<string, string>;
+  };
+  overrides: EdlOverrides;
+  segments: EdlSegment[];
+  warnings: EdlWarning[];
+  unresolvedDecisions: EdlUnresolvedDecision[];
+  validation: { valid: boolean; errors: string[] };
+  approval: {
+    status: EdlApprovalStatus;
+    version: number;
+    edlHash: string;
+    decidedAt: string | null;
+    note: string | null;
+    previousApproval: {
+      status: string;
+      version: number;
+      edlHash: string;
+      decidedAt: string | null;
+      note: string | null;
+    } | null;
+  };
+  history: EdlHistoryEntry[];
+};
+
 export type Project = {
   id: string;
   name: string;
@@ -278,6 +618,7 @@ export type Project = {
   media: Media[];
   deliverables?: Deliverable[];
   sync?: SyncState;
+  edl?: EdlDocument | null;
   agentState?: AgentState;
 };
 
@@ -322,4 +663,4 @@ export type UploadProgressState = {
   phase: 'uploading' | 'probing';
 };
 
-export type WorkspaceView = 'workspace' | 'sync' | 'projects' | 'deliverables';
+export type WorkspaceView = 'workspace' | 'sync' | 'edl' | 'projects' | 'deliverables';

@@ -25,6 +25,20 @@ export const SYNC_METHOD = {
   NONE: 'none'
 };
 
+export const DEFAULT_DRIFT_THRESHOLDS = {
+  windowDurationSeconds: 20,
+  maxWindows: 6,
+  minOverlapForDriftSeconds: 30,
+  minWindowCount: 2,
+  minWindowZScore: 7.0,
+  minWindowCorrelation: 0.2,
+  maxSearchDeltaSeconds: 1.0,
+  negligibleDriftMs: 15,
+  significantDriftMs: 40,
+  significantDriftPpm: 25,
+  maxResidualSpreadMs: 25
+};
+
 /**
  * Selects the synchronization reference stream using strict priority:
  * 1. Explicitly designated syncReference stream (if enabled/eligible).
@@ -104,6 +118,104 @@ export function evaluateSyncStaleness(project) {
   return { stale: false, reason: null };
 }
 
+export function classifySyncVerification(syncRes) {
+  if (!syncRes) return 'unaligned';
+  if (syncRes.status === SYNC_STATUS.REFERENCE) return 'reference';
+  if (syncRes.status === SYNC_STATUS.NOT_SYNCHRONIZED) return 'unaligned';
+  if (syncRes.status === SYNC_STATUS.NEEDS_REVIEW) return 'needs_review';
+  if (syncRes.manual || syncRes.method === SYNC_METHOD.MANUAL) return 'manual_unverified';
+  if (syncRes.method === SYNC_METHOD.SAME_SOURCE) return 'inherited_same_source';
+  if (syncRes.status === SYNC_STATUS.SYNCHRONIZED) return 'verified_auto';
+  return 'unaligned';
+}
+
+export function extractInheritanceProvenance(syncRes, allSyncResults = {}) {
+  if (!syncRes || syncRes.method !== SYNC_METHOD.SAME_SOURCE) return null;
+  const ev = syncRes.evidence ?? {};
+  const anchorStreamId = ev.anchorStreamId ?? syncRes.referenceStreamId ?? null;
+  const anchorRes = anchorStreamId ? allSyncResults[anchorStreamId] ?? null : null;
+  const anchorMethod = ev.anchorMethod ?? anchorRes?.method ?? null;
+  const startTimeDeltaSeconds =
+    typeof ev.startTimeDeltaSeconds === 'number' && Number.isFinite(ev.startTimeDeltaSeconds)
+      ? ev.startTimeDeltaSeconds
+      : null;
+  let anchorVerified;
+  if (typeof ev.anchorVerified === 'boolean') {
+    anchorVerified = ev.anchorVerified;
+  } else if (anchorRes) {
+    anchorVerified =
+      anchorRes.status === SYNC_STATUS.REFERENCE ||
+      (anchorRes.status === SYNC_STATUS.SYNCHRONIZED &&
+        !anchorRes.manual &&
+        anchorRes.method !== SYNC_METHOD.MANUAL &&
+        anchorRes.method !== SYNC_METHOD.NONE);
+  } else {
+    anchorVerified = false;
+  }
+  return {
+    anchorStreamId,
+    anchorMethod,
+    startTimeDeltaSeconds,
+    anchorVerified
+  };
+}
+
+/**
+ * Returns a read-only decorated copy of `syncState` with explicit verification
+ * provenance (`verificationState`, `verifiedConfidence`, `inheritedFrom`, `drift`)
+ * derived strictly from the saved results. Never mutates saved project data.
+ */
+export function decorateSyncState(syncState) {
+  if (!syncState || typeof syncState !== 'object') return syncState;
+  const rawResults = syncState.results ?? {};
+  const decoratedResults = {};
+  for (const [streamId, res] of Object.entries(rawResults)) {
+    const verificationState = classifySyncVerification(res);
+    const inheritedFrom = extractInheritanceProvenance(res, rawResults);
+    const verifiedConfidence =
+      verificationState === 'manual_unverified' || verificationState === 'unaligned'
+        ? null
+        : verificationState === 'inherited_same_source' && inheritedFrom && !inheritedFrom.anchorVerified
+          ? null
+          : typeof res?.confidence === 'number'
+            ? res.confidence
+            : null;
+    decoratedResults[streamId] = {
+      ...res,
+      verificationState,
+      verifiedConfidence,
+      ...(inheritedFrom ? { inheritedFrom } : {}),
+      ...(res?.evidence?.drift ? { drift: res.evidence.drift } : {})
+    };
+  }
+  return {
+    ...syncState,
+    status: deriveOverallSyncStatus(decoratedResults),
+    results: decoratedResults
+  };
+}
+
+export function deriveOverallSyncStatus(results) {
+  const list = Object.values(results ?? {});
+  if (list.length === 0) return 'idle';
+  if (
+    list.some(r => {
+      const state = r.verificationState ?? classifySyncVerification(r);
+      if (state === 'unaligned' || state === 'needs_review' || state === 'manual_unverified') {
+        return true;
+      }
+      if (state === 'inherited_same_source') {
+        const inh = r.inheritedFrom ?? extractInheritanceProvenance(r, results);
+        return Boolean(inh && !inh.anchorVerified);
+      }
+      return false;
+    })
+  ) {
+    return 'needs_review';
+  }
+  return 'complete';
+}
+
 /**
  * Applies a manual offset adjustment to a stream without altering classification.
  */
@@ -131,6 +243,7 @@ export function applyManualSyncOffset(project, streamId, { offsetSeconds, reset 
       project.sync.staleReason = `Manual offset reset for ${target.media.name} #${target.stream.streamIndex}. Run synchronization to recalculate.`;
     }
     updateSyncTimelineBounds(project);
+    project.sync.status = deriveOverallSyncStatus(project.sync.results);
     return project.sync;
   }
 
@@ -163,6 +276,7 @@ export function applyManualSyncOffset(project, streamId, { offsetSeconds, reset 
     updatedAt: now
   };
 
+  project.sync.status = deriveOverallSyncStatus(project.sync.results);
   updateSyncTimelineBounds(project);
   return project.sync;
 }
@@ -175,6 +289,8 @@ export async function runProjectSynchronization(
   project,
   {
     preserveManual = true,
+    detectDrift = true,
+    driftThresholds = {},
     probeMetadata = probeSyncMetadata,
     extractEnvelope = extractAudioEnvelope,
     extractWindow = extractAudioWindowPcm
@@ -246,7 +362,7 @@ export async function runProjectSynchronization(
     }
   }
 
-  // 3. Same-source companions of the reference stream
+  // Also seed same-source companion of reference with explicit anchorVerified: true
   for (const entry of activeEntries) {
     if (results[entry.stream.id]) continue;
     if (entry.media.id === ref.media.id) {
@@ -267,7 +383,9 @@ export async function runProjectSynchronization(
         evidence: {
           anchorStreamId: ref.stream.id,
           anchorMediaName: ref.media.name,
-          startTimeDeltaSeconds: roundOffset(delta)
+          anchorMethod: ref.mode === 'explicit' ? 'reference' : SYNC_METHOD.REFERENCE,
+          startTimeDeltaSeconds: roundOffset(delta),
+          anchorVerified: true
         },
         updatedAt: now
       };
@@ -325,8 +443,10 @@ export async function runProjectSynchronization(
 
       let finalOffset = refAnchorOffset + coarse.offsetSeconds;
       let fine = null;
+      let drift = null;
       let method = SYNC_METHOD.AUDIO_WAVEFORM;
       const warnings = [];
+      const mergedDriftThresholds = { ...DEFAULT_DRIFT_THRESHOLDS, ...driftThresholds };
 
       // Stage 2: refine around peak using bandpass-filtered PCM waveform cross-correlation
       if (coarse.zScore >= 3.5 && refAudioEntry.media.path && entry.media.path) {
@@ -352,7 +472,7 @@ export async function runProjectSynchronization(
             if (refPcm && targetPcm && refPcm.samples.length >= 1000 && targetPcm.samples.length >= 1000) {
               fine = correlatePcmWindows(refPcm, targetPcm, refWinStart, targetWinStart, {
                 expectedOffsetSeconds: coarse.offsetSeconds,
-                maxDeltaSeconds: 1.0
+                maxDeltaSeconds: mergedDriftThresholds.maxSearchDeltaSeconds
               });
               if (fine && fine.zScore >= 5.0) {
                 const diffFromCoarse = Math.abs(fine.offsetSeconds - coarse.offsetSeconds);
@@ -367,6 +487,25 @@ export async function runProjectSynchronization(
             }
           } catch {
             // Keep coarse envelope result cleanly
+          }
+        }
+
+        // Stage 3: reusable multi-window drift detection across the overlapping duration
+        if (detectDrift && overlapLen >= mergedDriftThresholds.minOverlapForDriftSeconds) {
+          try {
+            drift = await measureAudioDrift({
+              refPath: refAudioEntry.media.path,
+              refStreamIndex: refAudioEntry.stream.streamIndex,
+              targetPath: entry.media.path,
+              targetStreamIndex: entry.stream.streamIndex,
+              overlapStart,
+              overlapEnd,
+              expectedOffsetSeconds: coarse.offsetSeconds,
+              extractWindow,
+              thresholds: mergedDriftThresholds
+            });
+          } catch {
+            drift = null;
           }
         }
       }
@@ -415,6 +554,13 @@ export async function runProjectSynchronization(
         continue;
       }
 
+      if (drift) {
+        if (drift.status === 'drift_detected' || drift.status === 'inconsistent') {
+          status = SYNC_STATUS.NEEDS_REVIEW;
+          warnings.push(drift.summary);
+        }
+      }
+
       const durDiff = Math.abs(
         (entry.stream.durationSeconds ?? entry.media.durationSeconds ?? 0) -
         (refAudioEntry.stream.durationSeconds ?? refAudioEntry.media.durationSeconds ?? 0)
@@ -445,7 +591,8 @@ export async function runProjectSynchronization(
           fineCorrelation: fine ? roundCorrelation(fine.correlation) : null,
           fineZScore: fine ? Number(fine.zScore.toFixed(2)) : null,
           polarityInverted: Boolean(fine && fine.correlation < 0),
-          refined: Boolean(fine && fine.zScore >= 5.0)
+          refined: Boolean(fine && fine.zScore >= 5.0),
+          drift
         },
         updatedAt: now
       };
@@ -470,13 +617,16 @@ export async function runProjectSynchronization(
     if (companion) {
       const anchorResult = results[companion.stream.id];
       const delta = computeStartTimeDelta(entry, companion, metadataByMedia.get(entry.media.id));
-      const inheritedStatus =
-        anchorResult.status === SYNC_STATUS.REFERENCE || anchorResult.status === SYNC_STATUS.SYNCHRONIZED
-          ? SYNC_STATUS.SYNCHRONIZED
-          : SYNC_STATUS.NEEDS_REVIEW;
+      const anchorVerified =
+        anchorResult.status === SYNC_STATUS.REFERENCE ||
+        (anchorResult.status === SYNC_STATUS.SYNCHRONIZED &&
+          !anchorResult.manual &&
+          anchorResult.method !== SYNC_METHOD.MANUAL &&
+          anchorResult.method !== SYNC_METHOD.NONE);
+      const inheritedStatus = anchorVerified ? SYNC_STATUS.SYNCHRONIZED : SYNC_STATUS.NEEDS_REVIEW;
       const warnings = [...(anchorResult.warnings ?? [])];
       if (anchorResult.manual) {
-        warnings.push(`Follows manually aligned companion stream ${companion.media.name} #${companion.stream.streamIndex}.`);
+        warnings.push(`Follows manually aligned companion stream ${companion.media.name} #${companion.stream.streamIndex} (not independently verified).`);
       }
       results[entry.stream.id] = {
         streamId: entry.stream.id,
@@ -487,14 +637,15 @@ export async function runProjectSynchronization(
         referenceStreamId: ref.stream.id,
         offsetSeconds: roundOffset(anchorResult.offsetSeconds + delta),
         status: inheritedStatus,
-        confidence: anchorResult.confidence,
+        confidence: anchorVerified ? anchorResult.confidence : 0,
         method: SYNC_METHOD.SAME_SOURCE,
         manual: false,
         warnings,
         evidence: {
           anchorStreamId: companion.stream.id,
           anchorMethod: anchorResult.method,
-          startTimeDeltaSeconds: roundOffset(delta)
+          startTimeDeltaSeconds: roundOffset(delta),
+          anchorVerified
         },
         updatedAt: now
       };
@@ -515,12 +666,7 @@ export async function runProjectSynchronization(
     );
   }
 
-  const allResults = Object.values(results);
-  const overallStatus = allResults.some(
-    r => r.status === SYNC_STATUS.NEEDS_REVIEW || r.status === SYNC_STATUS.NOT_SYNCHRONIZED
-  )
-    ? 'needs_review'
-    : 'complete';
+  const overallStatus = deriveOverallSyncStatus(results);
 
   project.sync = {
     version: 1,
@@ -657,6 +803,209 @@ function alignByMetadataOrFail(entry, ref, metadataByMedia, now, baseWarnings = 
     ],
     evidence: {},
     updatedAt: now
+  };
+}
+
+/**
+ * Computes evenly spaced analysis windows inside an overlapping interval [overlapStart, overlapEnd].
+ * Generic and reusable across any recording duration or device.
+ */
+export function computeDriftWindows(overlapStart, overlapEnd, options = {}) {
+  const cfg = { ...DEFAULT_DRIFT_THRESHOLDS, ...options };
+  const overlapLen = overlapEnd - overlapStart;
+  if (!Number.isFinite(overlapLen) || overlapLen < cfg.minOverlapForDriftSeconds) {
+    return [];
+  }
+  const winDur = Math.min(cfg.windowDurationSeconds, Math.max(4, overlapLen / (cfg.maxWindows + 1)));
+  const usableStart = overlapStart + Math.min(2, overlapLen * 0.05);
+  const usableEnd = overlapEnd - winDur - Math.min(2, overlapLen * 0.05);
+  if (usableEnd <= usableStart) {
+    return [];
+  }
+  const count = Math.max(
+    cfg.minWindowCount,
+    Math.min(cfg.maxWindows, Math.floor((usableEnd - usableStart) / Math.max(winDur, 1)) + 1)
+  );
+  const step = count > 1 ? (usableEnd - usableStart) / (count - 1) : 0;
+  const windows = [];
+  for (let i = 0; i < count; i++) {
+    const start = roundOffset(usableStart + i * step);
+    windows.push({ refStart: start, duration: roundOffset(winDur) });
+  }
+  return windows;
+}
+
+/**
+ * Reusable multi-window PCM drift analyzer built on top of `extractAudioWindowPcm`
+ * and `correlatePcmWindows`. Returns linear drift (ms and ppm), residual spread,
+ * per-window measurements, and honest status classification.
+ */
+export async function measureAudioDrift({
+  refPath,
+  refStreamIndex,
+  targetPath,
+  targetStreamIndex,
+  overlapStart,
+  overlapEnd,
+  expectedOffsetSeconds,
+  extractWindow = extractAudioWindowPcm,
+  thresholds = {}
+}) {
+  const cfg = { ...DEFAULT_DRIFT_THRESHOLDS, ...thresholds };
+  const planned = computeDriftWindows(overlapStart, overlapEnd, cfg);
+  if (planned.length < cfg.minWindowCount) {
+    return {
+      status: 'insufficient_evidence',
+      measuredSpanSeconds: 0,
+      windowCount: 0,
+      reliableWindowCount: 0,
+      driftMs: null,
+      driftPpm: null,
+      maxResidualMs: null,
+      confidence: 0,
+      startOffsetSeconds: null,
+      endOffsetSeconds: null,
+      windows: [],
+      summary: `Overlap (${Math.max(0, overlapEnd - overlapStart).toFixed(1)}s) is shorter than minimum drift window (${cfg.minOverlapForDriftSeconds}s).`
+    };
+  }
+
+  const windowResults = [];
+  const reliable = [];
+
+  for (const win of planned) {
+    const targetStart = win.refStart - expectedOffsetSeconds - cfg.maxSearchDeltaSeconds / 2;
+    const targetDur = win.duration + cfg.maxSearchDeltaSeconds;
+    if (targetStart < 0) continue;
+
+    try {
+      const [refPcm, targetPcm] = await Promise.all([
+        extractWindow(refPath, refStreamIndex, win.refStart, win.duration),
+        extractWindow(targetPath, targetStreamIndex, targetStart, targetDur)
+      ]);
+      if (!refPcm || !targetPcm || refPcm.samples.length < 1000 || targetPcm.samples.length < 1000) {
+        windowResults.push({
+          refStart: win.refStart,
+          duration: win.duration,
+          offsetSeconds: null,
+          correlation: null,
+          zScore: null,
+          reliable: false
+        });
+        continue;
+      }
+      const res = correlatePcmWindows(refPcm, targetPcm, win.refStart, targetStart, {
+        expectedOffsetSeconds,
+        maxDeltaSeconds: cfg.maxSearchDeltaSeconds
+      });
+      const isReliable =
+        res.zScore >= cfg.minWindowZScore &&
+        Math.abs(res.correlation) >= cfg.minWindowCorrelation;
+      const entry = {
+        refStart: win.refStart,
+        duration: win.duration,
+        centerSeconds: roundOffset(win.refStart + win.duration / 2),
+        offsetSeconds: roundOffset(res.offsetSeconds),
+        correlation: roundCorrelation(res.correlation),
+        zScore: Number(res.zScore.toFixed(2)),
+        reliable: isReliable
+      };
+      windowResults.push(entry);
+      if (isReliable) reliable.push(entry);
+    } catch {
+      windowResults.push({
+        refStart: win.refStart,
+        duration: win.duration,
+        offsetSeconds: null,
+        correlation: null,
+        zScore: null,
+        reliable: false
+      });
+    }
+  }
+
+  if (reliable.length < cfg.minWindowCount) {
+    return {
+      status: 'insufficient_evidence',
+      measuredSpanSeconds: 0,
+      windowCount: windowResults.length,
+      reliableWindowCount: reliable.length,
+      driftMs: null,
+      driftPpm: null,
+      maxResidualMs: null,
+      confidence: 0,
+      startOffsetSeconds: reliable[0]?.offsetSeconds ?? null,
+      endOffsetSeconds: reliable[reliable.length - 1]?.offsetSeconds ?? null,
+      windows: windowResults,
+      summary: `Insufficient reliable windows (${reliable.length}/${windowResults.length}) to measure audio drift.`
+    };
+  }
+
+  // Ordinary least-squares linear regression: offset(t) = intercept + slope * t
+  const n = reliable.length;
+  let sumX = 0;
+  let sumY = 0;
+  for (const w of reliable) {
+    sumX += w.centerSeconds;
+    sumY += w.offsetSeconds;
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let num = 0;
+  let den = 0;
+  for (const w of reliable) {
+    const dx = w.centerSeconds - meanX;
+    num += dx * (w.offsetSeconds - meanY);
+    den += dx * dx;
+  }
+  const slope = den > 0 ? num / den : 0;
+  const intercept = meanY - slope * meanX;
+  const firstT = reliable[0].centerSeconds;
+  const lastT = reliable[n - 1].centerSeconds;
+  const spanSec = Math.max(0, lastT - firstT);
+  const driftMs = slope * spanSec * 1000;
+  const driftPpm = slope * 1e6;
+
+  let maxResidualMs = 0;
+  for (const w of reliable) {
+    const predicted = intercept + slope * w.centerSeconds;
+    const residualMs = Math.abs((w.offsetSeconds - predicted) * 1000);
+    if (residualMs > maxResidualMs) maxResidualMs = residualMs;
+  }
+
+  const startOffset = roundOffset(intercept + slope * firstT);
+  const endOffset = roundOffset(intercept + slope * lastT);
+  const avgCorr = reliable.reduce((acc, w) => acc + Math.abs(w.correlation), 0) / n;
+  const coverage = Math.min(1, reliable.length / Math.max(1, windowResults.length));
+  const confidence = roundConfidence(
+    Math.min(0.99, coverage * 0.55 + Math.min(1, avgCorr / 0.65) * 0.45)
+  );
+
+  let status = 'negligible';
+  let summary;
+  if (maxResidualMs > cfg.maxResidualSpreadMs) {
+    status = 'inconsistent';
+    summary = `Inconsistent multi-window offsets (max residual ${maxResidualMs.toFixed(1)} ms > ${cfg.maxResidualSpreadMs} ms). Review alignment manually.`;
+  } else if (Math.abs(driftMs) >= cfg.significantDriftMs || Math.abs(driftPpm) >= cfg.significantDriftPpm) {
+    status = 'drift_detected';
+    summary = `Audio drift detected: ${driftMs >= 0 ? '+' : ''}${driftMs.toFixed(1)} ms over ${spanSec.toFixed(0)}s (${driftPpm.toFixed(1)} ppm). Review long-form sync.`;
+  } else {
+    summary = `Consistent alignment across ${n} windows (${spanSec.toFixed(0)}s span): drift ${driftMs >= 0 ? '+' : ''}${driftMs.toFixed(2)} ms (${driftPpm.toFixed(2)} ppm), max residual ${maxResidualMs.toFixed(2)} ms.`;
+  }
+
+  return {
+    status,
+    measuredSpanSeconds: roundOffset(spanSec),
+    windowCount: windowResults.length,
+    reliableWindowCount: reliable.length,
+    driftMs: Number(driftMs.toFixed(2)),
+    driftPpm: Number(driftPpm.toFixed(2)),
+    maxResidualMs: Number(maxResidualMs.toFixed(2)),
+    confidence,
+    startOffsetSeconds: startOffset,
+    endOffsetSeconds: endOffset,
+    windows: windowResults,
+    summary
   };
 }
 
