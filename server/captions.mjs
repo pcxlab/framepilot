@@ -529,7 +529,8 @@ export function generateCaptionsFromTranscript({
     }
   }
 
-  // Resolve any micro-overlaps deterministically by trimming the preceding cue's end
+  // Resolve any source-transcript overlaps deterministically so generated cues always satisfy validateCaptions.
+  // Original unadjusted source timestamps remain preserved in `provenance`.
   generated.sort((a, b) => a.startSeconds - b.startSeconds || a.endSeconds - b.endSeconds);
   for (let i = 1; i < generated.length; i++) {
     const prev = generated[i - 1];
@@ -537,9 +538,29 @@ export function generateCaptionsFromTranscript({
     if (cur.startSeconds < prev.endSeconds) {
       if (cur.startSeconds - prev.startSeconds >= 0.2) {
         prev.endSeconds = roundSec(cur.startSeconds - 0.01);
+        warnings.push(`Trimmed cue "${prev.id}" end to avoid overlapping "${cur.id}"; review recommended.`);
       } else {
+        // Near-simultaneous or nested transcript overlap: split combined span proportionally with a 0.01s gap.
+        const spanStart = prev.startSeconds;
+        const spanEnd = Math.max(prev.endSeconds, cur.endSeconds);
+        const totalSpan = spanEnd - spanStart;
+        const prevLen = Math.max(1, Array.from(prev.text).length);
+        const curLen = Math.max(1, Array.from(cur.text).length);
+        if (totalSpan >= 0.12) {
+          const share = Math.max(0.05, Math.min(totalSpan - 0.06, totalSpan * (prevLen / (prevLen + curLen))));
+          prev.endSeconds = roundSec(spanStart + share);
+          cur.startSeconds = roundSec(prev.endSeconds + 0.01);
+          cur.endSeconds = roundSec(Math.max(cur.startSeconds + 0.05, spanEnd));
+        } else {
+          prev.endSeconds = roundSec(spanStart + Math.max(0.05, totalSpan / 2));
+          cur.startSeconds = roundSec(prev.endSeconds + 0.01);
+          cur.endSeconds = roundSec(Math.max(cur.startSeconds + 0.05, spanEnd));
+        }
+        prev.reviewStatus = 'needs_review';
         cur.reviewStatus = 'needs_review';
-        warnings.push(`Close cue timing between "${prev.id}" and "${cur.id}"; review recommended.`);
+        warnings.push(
+          `Overlapping source transcript timing between "${prev.id}" and "${cur.id}" was split non-overlapping; manual review required.`
+        );
       }
     }
   }

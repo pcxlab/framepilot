@@ -418,3 +418,20 @@ test('hold-screen-only removes secondary webcam PiP, preserves sync warnings/bou
   assert.equal(v3.history[0].edlHash, v2.edlHash);
   assert.equal(v3.history[1].edlHash, v1.edlHash);
 });
+
+test('pipShape override and circular instruction hint configure circular Presenter PiP without altering default behavior', async () => {
+  const project = makeBuildTestProject();
+  const defEdl = await planProjectEdl(project);
+  const defPip = defEdl.segments.find(s => s.presenter?.visible);
+  assert.equal(defPip.presenter.placement.shape, undefined);
+  assert.equal(defPip.presenter.placement.borderRadiusPx, 12);
+
+  const circleEdl = await planProjectEdl(project, { overrides: { pipShape: 'circle' } });
+  const circlePip = circleEdl.segments.find(s => s.presenter?.visible);
+  assert.equal(circlePip.presenter.placement.shape, 'circle');
+  assert.equal(circlePip.presenter.placement.borderRadiusPx, 999);
+
+  const hintedEdl = await planProjectEdl(project, { instruction: 'Use circular presenter PiP bottom-right' });
+  const hintedPip = hintedEdl.segments.find(s => s.presenter?.visible);
+  assert.equal(hintedPip.presenter.placement.shape, 'circle');
+});

@@ -322,3 +322,32 @@ test('real FFmpeg burns captions end-to-end across landscape and portrait, clean
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('generateCaptionsFromTranscript resolves nested/near-simultaneous Whisper overlaps deterministically for validateCaptions', () => {
+  const edl = {
+    totalDurationSeconds: 90,
+    segments: [
+      {
+        id: 'segment-02',
+        timelineIn: 0,
+        timelineOut: 90,
+        audio: { mediaId: 'm1', streamId: 'a1', sourceIn: 0, sourceOut: 90, muted: false }
+      }
+    ]
+  };
+  const { captions, warnings } = generateCaptionsFromTranscript({
+    transcriptSegments: [
+      { id: 'tr-1', sourceId: 'm1', streamId: 'a1', text: 'First overlapping line here', sourceStartSeconds: 74.986, sourceEndSeconds: 80.826 },
+      { id: 'tr-2', sourceId: 'm1', streamId: 'a1', text: 'Nested cue', sourceStartSeconds: 75.108, sourceEndSeconds: 76.788 }
+    ],
+    edl
+  });
+  assert.ok(captions.length >= 2);
+  const check = validateCaptions(captions, edl.totalDurationSeconds);
+  assert.equal(check.valid, true, check.errors.join('; '));
+  for (let i = 1; i < captions.length; i++) {
+    assert.ok(captions[i - 1].endSeconds <= captions[i].startSeconds);
+  }
+  assert.ok(captions.some(c => c.reviewStatus === 'needs_review'));
+  assert.ok(warnings.some(w => /overlapping/i.test(w)));
+});

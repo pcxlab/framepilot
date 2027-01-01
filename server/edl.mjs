@@ -57,6 +57,7 @@ export const OUTPUT_PRESETS = {
 };
 
 export const PIP_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+export const PIP_SHAPES = ['rounded-rect', 'circle', 'rect'];
 export const PRESENTER_MODES = ['pip', 'switch', 'presenter-only', 'screen-only'];
 export const GAP_FALLBACK_MODES = ['secondary-presenter-pip', 'hold-screen-only', 'hide-pip'];
 export const TRANSITION_STYLES = ['cut', 'crossfade'];
@@ -376,6 +377,10 @@ export function buildDeterministicEdl(project, options = {}) {
     typeof userOverrides.pipScale === 'number' && Number.isFinite(userOverrides.pipScale)
       ? Math.max(0.15, Math.min(0.45, Number(userOverrides.pipScale.toFixed(2))))
       : 0.26;
+  const pipShape =
+    PIP_SHAPES.includes(userOverrides.pipShape)
+      ? userOverrides.pipShape
+      : hints.pipShape ?? null;
   const gapFallback =
     GAP_FALLBACK_MODES.includes(userOverrides.gapFallback)
       ? userOverrides.gapFallback
@@ -862,7 +867,11 @@ export function buildDeterministicEdl(project, options = {}) {
               position: pipPosition,
               widthRatio: pipScale,
               marginPx: 28,
-              borderRadiusPx: 12
+              ...(pipShape === 'circle'
+                ? { shape: 'circle', borderRadiusPx: 999 }
+                : pipShape === 'rect'
+                  ? { shape: 'rect', borderRadiusPx: 0 }
+                  : { borderRadiusPx: 12 })
             }
           };
         })()
@@ -1160,6 +1169,7 @@ function parseInstructionHints(text) {
   else if (/\btop[- ]right\b/.test(lower)) hints.pipPosition = 'top-right';
   else if (/\bbottom[- ]left\b/.test(lower)) hints.pipPosition = 'bottom-left';
   else if (/\bbottom[- ]right\b/.test(lower)) hints.pipPosition = 'bottom-right';
+  if (/\bcirc(?:ular|le)\b/.test(lower)) hints.pipShape = 'circle';
 
   if (/\b(hold screen|hide pip)\b/.test(lower)) hints.gapFallback = 'hold-screen-only';
   if (/\b(use secondary audio|nokia audio|backup audio)\b/.test(lower)) hints.preferSecondaryAudio = true;
