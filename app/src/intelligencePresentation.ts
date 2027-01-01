@@ -97,24 +97,53 @@ export function filterRecommendations(
 
 export function getProposalSafetyState(
   proposal: ProposedEdlDocument,
-  currentEdlHash: string | null | undefined
+  currentEdlHash: string | null | undefined,
+  currentEdlVersion?: number | null
 ) {
-  const hashMismatch = Boolean(currentEdlHash && proposal.baseEdl.edlHash !== currentEdlHash);
   const isApplied = proposal.status === 'applied';
   const isApproved = proposal.status === 'approved';
   const isRejected = proposal.status === 'rejected';
-  const isStale = !isApplied && hashMismatch;
+  const baseVersion = proposal.baseEdl?.version;
+  const hasValidBaseVersion = typeof baseVersion === 'number' && Number.isInteger(baseVersion) && baseVersion >= 0;
+  const hasValidCurrentVersion =
+    typeof currentEdlVersion === 'number' && Number.isInteger(currentEdlVersion) && currentEdlVersion >= 0;
+  const hashMismatch = Boolean(currentEdlHash && proposal.baseEdl.edlHash !== currentEdlHash);
+  const versionMismatch = Boolean(
+    currentEdlVersion !== undefined &&
+      currentEdlVersion !== null &&
+      hasValidBaseVersion &&
+      (!hasValidCurrentVersion || baseVersion !== currentEdlVersion)
+  );
+  const legacyMissingVersion = !isApplied && !hasValidBaseVersion;
 
   if (isApplied) {
     return { isStale: false, canApprove: false, canReject: false, canApply: false, reason: 'Proposal already applied.' };
   }
-  if (isStale) {
+  if (legacyMissingVersion) {
     return {
       isStale: true,
       canApprove: false,
       canReject: true,
       canApply: false,
-      reason: `Base EDL changed (expected #${proposal.baseEdl.edlHash}, current #${currentEdlHash}). Regenerate proposal.`
+      reason: 'Legacy proposal is missing base EDL version metadata and cannot be approved or applied. Regenerate proposal against the current EDL.'
+    };
+  }
+  if (hashMismatch) {
+    return {
+      isStale: true,
+      canApprove: false,
+      canReject: true,
+      canApply: false,
+      reason: `Base EDL hash changed (expected #${proposal.baseEdl.edlHash}, current #${currentEdlHash}). Regenerate proposal.`
+    };
+  }
+  if (versionMismatch) {
+    return {
+      isStale: true,
+      canApprove: false,
+      canReject: true,
+      canApply: false,
+      reason: `Base EDL version changed (expected v${baseVersion}, current v${hasValidCurrentVersion ? currentEdlVersion : 'unknown'}) even though content hash #${proposal.baseEdl.edlHash} matches. Regenerate proposal.`
     };
   }
   if (isRejected) {

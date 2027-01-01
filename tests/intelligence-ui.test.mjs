@@ -80,27 +80,50 @@ test('filterRecommendations filters by category, severity, status, and findingKi
   assert.deepEqual(filterRecommendations(recs, { category: 'visual', severity: 'all', status: 'all', findingKind: 'requires_review' }).map(r => r.id), ['r2']);
 });
 
-test('getProposalSafetyState blocks unapproved, rejected, applied, and stale proposals', () => {
+test('getProposalSafetyState blocks unapproved, rejected, applied, hash-stale, version-stale, and legacy missing-version proposals', () => {
   const base = { baseEdl: { version: 24, edlHash: 'abc123', approvalStatus: 'approved' } };
 
-  const pending = getProposalSafetyState({ ...base, status: 'pending_approval' }, 'abc123');
+  const pending = getProposalSafetyState({ ...base, status: 'pending_approval' }, 'abc123', 24);
   assert.equal(pending.canApprove, true);
   assert.equal(pending.canApply, false);
   assert.equal(pending.isStale, false);
 
-  const stale = getProposalSafetyState({ ...base, status: 'approved' }, 'different-hash');
-  assert.equal(stale.isStale, true);
-  assert.equal(stale.canApply, false);
-  assert.equal(stale.canApprove, false);
+  const hashStale = getProposalSafetyState({ ...base, status: 'approved' }, 'different-hash', 24);
+  assert.equal(hashStale.isStale, true);
+  assert.equal(hashStale.canApply, false);
+  assert.equal(hashStale.canApprove, false);
+  assert.equal(hashStale.canReject, true);
 
-  const approved = getProposalSafetyState({ ...base, status: 'approved' }, 'abc123');
+  // Same content hash, different EDL version (e.g., review-only apply bumped v24 -> v25) -> STALE
+  const versionStale = getProposalSafetyState({ ...base, status: 'approved' }, 'abc123', 25);
+  assert.equal(versionStale.isStale, true);
+  assert.equal(versionStale.canApply, false);
+  assert.equal(versionStale.canApprove, false);
+  assert.equal(versionStale.canReject, true);
+  assert.match(versionStale.reason, /v24/);
+  assert.match(versionStale.reason, /v25/);
+
+  // Legacy proposal missing baseEdl.version -> conservatively STALE
+  const legacyMissingVersion = getProposalSafetyState(
+    { baseEdl: { version: undefined, edlHash: 'abc123', approvalStatus: 'approved' }, status: 'pending_approval' },
+    'abc123',
+    24
+  );
+  assert.equal(legacyMissingVersion.isStale, true);
+  assert.equal(legacyMissingVersion.canApprove, false);
+  assert.equal(legacyMissingVersion.canApply, false);
+  assert.equal(legacyMissingVersion.canReject, true);
+  assert.match(legacyMissingVersion.reason, /Legacy proposal/i);
+
+  const approved = getProposalSafetyState({ ...base, status: 'approved' }, 'abc123', 24);
   assert.equal(approved.canApply, true);
+  assert.equal(approved.isStale, false);
 
-  const rejected = getProposalSafetyState({ ...base, status: 'rejected' }, 'abc123');
+  const rejected = getProposalSafetyState({ ...base, status: 'rejected' }, 'abc123', 24);
   assert.equal(rejected.canApply, false);
   assert.equal(rejected.canApprove, false);
 
-  const applied = getProposalSafetyState({ ...base, status: 'applied' }, 'new-hash');
+  const applied = getProposalSafetyState({ ...base, status: 'applied' }, 'new-hash', 25);
   assert.equal(applied.canApply, false);
   assert.equal(applied.isStale, false);
 });

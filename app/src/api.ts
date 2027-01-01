@@ -449,7 +449,10 @@ export const api = {
   getProposals: () =>
     request<{ proposals: ProposedEdlDocument[] }>('/api/edl/proposals'),
 
-  approveProposal: (proposalId: string, payload: { decision: 'approved' | 'rejected'; baseEdlHash: string; note?: string | null }) =>
+  approveProposal: (
+    proposalId: string,
+    payload: { decision: 'approved' | 'rejected'; baseEdlHash: string; baseEdlVersion?: number | null; note?: string | null }
+  ) =>
     request<{ proposal: ProposedEdlDocument }>(`/api/edl/proposals/${encodeURIComponent(proposalId)}/approve`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

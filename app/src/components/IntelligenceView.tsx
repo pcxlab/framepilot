@@ -430,6 +430,7 @@ export function IntelligenceView({
       const res = await api.approveProposal(proposal.proposalId, {
         decision,
         baseEdlHash: proposal.baseEdl.edlHash,
+        baseEdlVersion: proposal.baseEdl.version,
         note
       });
       setProposals(prev => prev.map(p => (p.proposalId === res.proposal.proposalId ? res.proposal : p)));
@@ -473,6 +474,7 @@ export function IntelligenceView({
   const jobDisplay = useMemo(() => formatIntelJobStatus(job), [job]);
   const isJobRunning = job?.status === 'running';
   const currentEdlHash = edl?.edlHash ?? null;
+  const currentEdlVersion = edl?.version ?? null;
 
   const silenceStatus = useMemo(
     () => formatIntelComponentStatus(intelligence, silenceFeature ?? { id: 'silence-detection', enabled: true, available: true, ready: true }),
@@ -1547,14 +1549,18 @@ export function IntelligenceView({
           ) : (
             <div className="intel-list">
               {proposals.map(prop => {
-                const safety = getProposalSafetyState(prop, currentEdlHash);
+                const safety = getProposalSafetyState(prop, currentEdlHash, currentEdlVersion);
+                const baseVersionLabel =
+                  typeof prop.baseEdl?.version === 'number' && Number.isInteger(prop.baseEdl.version) && prop.baseEdl.version >= 0
+                    ? `v${prop.baseEdl.version}`
+                    : 'v(missing)';
                 return (
                   <article key={prop.proposalId} className={`intel-rec-card ${safety.isStale ? 'is-stale' : ''}`}>
                     <div className="intel-rec-head">
                       <div>
                         <strong>Proposal {prop.proposalId.slice(0, 8)}</strong>
                         <span className="mono-meta">
-                          {' '}· Base v{prop.baseEdl.version} (#{prop.baseEdl.edlHash}) → Proposed v{prop.proposedEdl.version} (#{prop.proposedEdl.edlHash})
+                          {' '}· Base {baseVersionLabel} (#{prop.baseEdl.edlHash}) → Proposed v{prop.proposedEdl.version} (#{prop.proposedEdl.edlHash})
                         </span>
                       </div>
                       <span className={`state-tag tag-${prop.status === 'approved' || prop.status === 'applied' ? 'complete' : prop.status === 'rejected' ? 'rejected' : 'needs_input'}`}>

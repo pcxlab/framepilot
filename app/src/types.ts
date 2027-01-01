@@ -1463,6 +1463,10 @@ export type ProposedEdlDocument = {
   proposedEdl: EdlDocument;
   approval?: {
     status: 'approved' | 'rejected';
+    proposalId?: string;
+    baseEdlVersion?: number | null;
+    baseEdlHash?: string | null;
+    proposedEdlHash?: string | null;
     decidedAt: string;
     note: string | null;
   };

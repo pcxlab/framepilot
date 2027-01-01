@@ -606,11 +606,75 @@ export function buildProposedEdl({
   return proposal;
 }
 
+function hasValidBaseEdlVersion(val) {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 0;
+}
+
+/**
+ * Shared staleness check binding every proposal to BOTH its recorded base EDL
+ * content hash and base EDL version. Legacy proposals missing `baseEdl.version`
+ * are treated conservatively as stale so they can never be approved or applied
+ * silently against an unknown EDL version.
+ */
+export function evaluateProposalStaleness(proposal, currentEdl) {
+  if (!proposal || typeof proposal !== 'object') {
+    return { stale: true, reason: 'missing_proposal', message: 'Proposal is required.' };
+  }
+  const baseHash =
+    typeof proposal.baseEdl?.edlHash === 'string' && proposal.baseEdl.edlHash.trim()
+      ? proposal.baseEdl.edlHash.trim()
+      : null;
+  const baseVersion = proposal.baseEdl?.version;
+
+  if (!baseHash) {
+    return {
+      stale: true,
+      reason: 'missing_base_hash',
+      message: 'Proposal is missing base EDL hash metadata. Regenerate proposal against the latest EDL.'
+    };
+  }
+  if (!hasValidBaseEdlVersion(baseVersion)) {
+    return {
+      stale: true,
+      reason: 'legacy_missing_base_version',
+      message: 'Legacy proposal is missing base EDL version metadata and cannot be approved or applied. Regenerate proposal against the current EDL.'
+    };
+  }
+  if (!currentEdl || typeof currentEdl !== 'object') {
+    return {
+      stale: true,
+      reason: 'missing_current_edl',
+      message: 'Current EDL is unavailable to verify proposal freshness.'
+    };
+  }
+
+  const currentHash = typeof currentEdl.edlHash === 'string' && currentEdl.edlHash.trim()
+    ? currentEdl.edlHash.trim()
+    : null;
+  const currentVersion = currentEdl.version;
+
+  if (currentHash !== baseHash) {
+    return {
+      stale: true,
+      reason: 'hash_mismatch',
+      message: `Base EDL hash has changed since proposal was generated (expected #${baseHash}, found #${currentHash ?? 'none'}). Regenerate proposal against the latest EDL.`
+    };
+  }
+  if (!hasValidBaseEdlVersion(currentVersion) || currentVersion !== baseVersion) {
+    return {
+      stale: true,
+      reason: 'version_mismatch',
+      message: `Base EDL version has changed since proposal was generated (expected v${baseVersion}, found v${hasValidBaseEdlVersion(currentVersion) ? currentVersion : 'unknown'}) even though content hash #${baseHash} matches. Regenerate proposal against the latest EDL.`
+    };
+  }
+  return { stale: false, reason: null, message: null };
+}
+
 /**
  * Records explicit user approval or rejection on a pending proposal, bound strictly
- * to the exact `proposalId` and `baseEdlHash`.
+ * to the exact `proposalId`, `baseEdlHash`, and `baseEdlVersion`.
  */
-export function approveProposal(proposal, { decision, proposalId, baseEdlHash, note = null }) {
+export function approveProposal(proposal, { decision, proposalId, baseEdlHash, baseEdlVersion, currentEdl, note = null }) {
   if (!proposal || typeof proposal !== 'object') {
     throw new ProposedEdlError('Proposal is required.', 400, 'NO_PROPOSAL');
   }
@@ -620,11 +684,29 @@ export function approveProposal(proposal, { decision, proposalId, baseEdlHash, n
   if (proposalId && proposalId !== proposal.proposalId) {
     throw new ProposedEdlError('Proposal ID mismatch. Refresh before approving.', 409, 'PROPOSAL_MISMATCH');
   }
+  if (proposal.status === 'applied') {
+    throw new ProposedEdlError('Proposal has already been applied.', 409, 'ALREADY_APPLIED');
+  }
   if (baseEdlHash && baseEdlHash !== proposal.baseEdl?.edlHash) {
     throw new ProposedEdlError('Base EDL hash mismatch. Regenerate proposal against the latest EDL.', 409, 'STALE_PROPOSAL');
   }
-  if (proposal.status === 'applied') {
-    throw new ProposedEdlError('Proposal has already been applied.', 409, 'ALREADY_APPLIED');
+  if (baseEdlVersion !== undefined && baseEdlVersion !== null && baseEdlVersion !== proposal.baseEdl?.version) {
+    throw new ProposedEdlError('Base EDL version mismatch. Regenerate proposal against the latest EDL.', 409, 'STALE_PROPOSAL');
+  }
+  if (decision === 'approved') {
+    if (!hasValidBaseEdlVersion(proposal.baseEdl?.version)) {
+      throw new ProposedEdlError(
+        'Legacy proposal is missing base EDL version metadata and cannot be approved or applied. Regenerate proposal against the current EDL.',
+        409,
+        'STALE_PROPOSAL'
+      );
+    }
+    if (currentEdl !== undefined) {
+      const staleness = evaluateProposalStaleness(proposal, currentEdl);
+      if (staleness.stale) {
+        throw new ProposedEdlError(staleness.message, 409, 'STALE_PROPOSAL');
+      }
+    }
   }
   const now = new Date().toISOString();
   const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 400) : null;
@@ -633,8 +715,9 @@ export function approveProposal(proposal, { decision, proposalId, baseEdlHash, n
   updated.approval = {
     status: decision,
     proposalId: updated.proposalId,
-    baseEdlHash: updated.baseEdl.edlHash,
-    proposedEdlHash: updated.proposedEdl.edlHash,
+    baseEdlVersion: hasValidBaseEdlVersion(updated.baseEdl?.version) ? updated.baseEdl.version : null,
+    baseEdlHash: updated.baseEdl?.edlHash ?? null,
+    proposedEdlHash: updated.proposedEdl?.edlHash ?? null,
     decidedAt: now,
     note: cleanNote
   };
@@ -653,6 +736,9 @@ export function applyApprovedProposal({ project, proposal }) {
   if (!proposal || typeof proposal !== 'object') {
     throw new ProposedEdlError('Proposal is required.', 400, 'NO_PROPOSAL');
   }
+  if (proposal.status === 'applied') {
+    throw new ProposedEdlError('Proposal has already been applied.', 409, 'ALREADY_APPLIED');
+  }
   if (proposal.status !== 'approved' || proposal.approval?.status !== 'approved') {
     throw new ProposedEdlError(
       `Proposal must be explicitly approved before application (current status: "${proposal.status}").`,
@@ -669,9 +755,26 @@ export function applyApprovedProposal({ project, proposal }) {
     );
   }
   const currentEdl = project.edl;
-  if (currentEdl.edlHash !== proposal.baseEdl?.edlHash) {
+  const staleness = evaluateProposalStaleness(proposal, currentEdl);
+  if (staleness.stale) {
+    throw new ProposedEdlError(staleness.message, 409, 'STALE_PROPOSAL');
+  }
+  if (
+    proposal.approval?.baseEdlVersion !== undefined &&
+    proposal.approval.baseEdlVersion !== proposal.baseEdl.version
+  ) {
     throw new ProposedEdlError(
-      `Base EDL has changed since proposal was generated (expected #${proposal.baseEdl?.edlHash}, found #${currentEdl.edlHash}).`,
+      `Proposal approval version mismatch (approved v${proposal.approval.baseEdlVersion}, base v${proposal.baseEdl.version}). Regenerate proposal against the latest EDL.`,
+      409,
+      'STALE_PROPOSAL'
+    );
+  }
+  if (
+    proposal.approval?.baseEdlHash !== undefined &&
+    proposal.approval.baseEdlHash !== proposal.baseEdl.edlHash
+  ) {
+    throw new ProposedEdlError(
+      `Proposal approval hash mismatch (approved #${proposal.approval.baseEdlHash}, base #${proposal.baseEdl.edlHash}). Regenerate proposal against the latest EDL.`,
       409,
       'STALE_PROPOSAL'
     );

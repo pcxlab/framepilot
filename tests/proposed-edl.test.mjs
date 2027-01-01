@@ -13,6 +13,7 @@ import {
   buildProposedEdl,
   computeEdlDiff,
   computeProposalKey,
+  evaluateProposalStaleness,
   validateProposedEdlDocument
 } from '../server/proposed-edl.mjs';
 import { convertRecommendationsToProposedEdl } from '../server/recommendation-engine.mjs';
@@ -495,6 +496,257 @@ test('HTTP API: POST /api/edl/propose deduplicates deterministically, preserves 
 
     // Active EDL in project.json MUST remain byte-for-byte untouched
     assert.equal(await fs.readFile(projectFile, 'utf8'), projectBefore);
+  } finally {
+    if (srv && !srv.killed) srv.kill();
+    await new Promise(r => setTimeout(r, 200));
+    await fs.rm(tmpWs, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Milestone 5.1: version-and-hash staleness blocks sibling v13 proposals on v14 (identical hash), handles legacy missing version conservatively, and preserves invariants', async () => {
+  const baseV13 = makeBaseEdl();
+  baseV13.version = 13;
+  baseV13.edlHash = computeEdlHash(baseV13);
+  const project = {
+    id: 'proj-m51',
+    sync: { version: 2, status: 'complete', referenceStreamId: 'a1', results: { a1: { offsetSeconds: 0, status: 'reference' } } },
+    edl: structuredClone(baseV13)
+  };
+  const syncBefore = JSON.stringify(project.sync);
+
+  // Two sibling review-only proposals created against v13 (applying propA leaves edlHash identical!)
+  const propA = buildProposedEdl({
+    project,
+    baseEdl: project.edl,
+    recommendations: [{ id: 'rec-a', actionType: 'review_black', title: 'Inspect black', rationale: 'Check frame.', where: { timelineStartSeconds: 2, timelineEndSeconds: 3 } }],
+    approvedRecommendationIds: ['rec-a']
+  });
+  const propB = buildProposedEdl({
+    project,
+    baseEdl: project.edl,
+    recommendations: [{ id: 'rec-b', actionType: 'trim_pause', title: 'Review pause', rationale: 'Check silence.', where: { timelineStartSeconds: 4, timelineEndSeconds: 6 } }],
+    approvedRecommendationIds: ['rec-b']
+  });
+  const propBPreApproved = buildProposedEdl({
+    project,
+    baseEdl: project.edl,
+    recommendations: [{ id: 'rec-b2', actionType: 'trim_pause', title: 'Pre-approved pause', rationale: 'Check silence.', where: { timelineStartSeconds: 7, timelineEndSeconds: 9 } }],
+    approvedRecommendationIds: ['rec-b2']
+  });
+  assert.equal(propA.baseEdl.version, 13);
+  assert.equal(propB.baseEdl.version, 13);
+
+  // Approve propA and pre-approve propB2 against v13
+  const approvedA = approveProposal(propA, {
+    decision: 'approved',
+    proposalId: propA.proposalId,
+    baseEdlHash: baseV13.edlHash,
+    baseEdlVersion: 13,
+    currentEdl: project.edl,
+    note: 'Apply A'
+  });
+  assert.equal(approvedA.approval.baseEdlVersion, 13);
+  assert.equal(approvedA.approval.baseEdlHash, baseV13.edlHash);
+
+  const approvedB2 = approveProposal(propBPreApproved, {
+    decision: 'approved',
+    proposalId: propBPreApproved.proposalId,
+    baseEdlHash: baseV13.edlHash,
+    baseEdlVersion: 13,
+    currentEdl: project.edl,
+    note: 'Approved before A applied'
+  });
+
+  // Apply propA -> advances project.edl from v13 to v14 with IDENTICAL edlHash
+  const { newEdl: edlV14, proposal: appliedA } = applyApprovedProposal({ project, proposal: approvedA });
+  assert.equal(edlV14.version, 14);
+  assert.equal(edlV14.edlHash, baseV13.edlHash);
+  assert.equal(edlV14.approval.status, 'pending');
+  assert.equal(JSON.stringify(project.sync), syncBefore);
+  assert.equal(appliedA.status, 'applied');
+  project.edl = edlV14;
+
+  // Duplicate approve/apply on already-applied proposal stays blocked
+  assert.throws(
+    () => approveProposal(appliedA, { decision: 'approved', proposalId: appliedA.proposalId, baseEdlHash: baseV13.edlHash, baseEdlVersion: 13, currentEdl: project.edl }),
+    err => err.code === 'ALREADY_APPLIED' && err.statusCode === 409
+  );
+  assert.throws(
+    () => applyApprovedProposal({ project, proposal: appliedA }),
+    err => err.code === 'ALREADY_APPLIED' && err.statusCode === 409
+  );
+
+  // Sibling v13 proposal propB is STALE on v14 despite identical hash!
+  const staleCheckB = evaluateProposalStaleness(propB, project.edl);
+  assert.equal(staleCheckB.stale, true);
+  assert.equal(staleCheckB.reason, 'version_mismatch');
+  assert.match(staleCheckB.message, /v13/);
+  assert.match(staleCheckB.message, /v14/);
+  assert.throws(
+    () => approveProposal(propB, { decision: 'approved', proposalId: propB.proposalId, baseEdlHash: baseV13.edlHash, baseEdlVersion: 13, currentEdl: project.edl }),
+    err => err.code === 'STALE_PROPOSAL' && err.statusCode === 409
+  );
+
+  // Pre-approved sibling v13 proposal propB2 CANNOT be applied against v14!
+  assert.throws(
+    () => applyApprovedProposal({ project, proposal: approvedB2 }),
+    err => err.code === 'STALE_PROPOSAL' && err.statusCode === 409
+  );
+
+  // Tampered approval.baseEdlVersion is rejected even if baseEdl.version matches
+  const tamperedApproval = structuredClone(approvedA);
+  tamperedApproval.approval.baseEdlVersion = 12;
+  assert.throws(
+    () => applyApprovedProposal({ project: { ...project, edl: structuredClone(baseV13) }, proposal: tamperedApproval }),
+    err => err.code === 'STALE_PROPOSAL' && err.statusCode === 409
+  );
+
+  // Fresh proposal created against v14 (same hash) CAN be approved and applied -> v15
+  const propC = buildProposedEdl({
+    project,
+    baseEdl: project.edl,
+    recommendations: [{ id: 'rec-c', actionType: 'review_audio', title: 'Check audio', rationale: 'Confirm gap.', where: { timelineStartSeconds: 1, timelineEndSeconds: 2 } }],
+    approvedRecommendationIds: ['rec-c']
+  });
+  assert.equal(propC.baseEdl.version, 14);
+  assert.equal(evaluateProposalStaleness(propC, project.edl).stale, false);
+  const approvedC = approveProposal(propC, {
+    decision: 'approved',
+    proposalId: propC.proposalId,
+    baseEdlHash: edlV14.edlHash,
+    baseEdlVersion: 14,
+    currentEdl: project.edl,
+    note: 'Fresh on v14'
+  });
+  const { newEdl: edlV15 } = applyApprovedProposal({ project, proposal: approvedC });
+  assert.equal(edlV15.version, 15);
+  assert.equal(edlV15.approval.status, 'pending');
+  assert.ok(edlV15.history.some(h => h.version === 14));
+  assert.ok(edlV15.history.some(h => h.version === 13 && h.approvalStatus === 'approved'));
+
+  // Genuine content-hash mismatch remains stale even with matching version
+  const hashChangedEdl = { ...structuredClone(edlV14), edlHash: 'changed-hash-xyz' };
+  const hashCheck = evaluateProposalStaleness(propC, hashChangedEdl);
+  assert.equal(hashCheck.stale, true);
+  assert.equal(hashCheck.reason, 'hash_mismatch');
+
+  // Legacy proposals without valid baseEdl.version are treated conservatively as stale
+  for (const badVersion of [undefined, null, '14', -1, 14.5]) {
+    const legacy = structuredClone(propC);
+    if (badVersion === undefined) delete legacy.baseEdl.version;
+    else legacy.baseEdl.version = badVersion;
+    const legacyCheck = evaluateProposalStaleness(legacy, edlV14);
+    assert.equal(legacyCheck.stale, true);
+    assert.equal(legacyCheck.reason, 'legacy_missing_base_version');
+    assert.throws(
+      () => approveProposal(legacy, { decision: 'approved', proposalId: legacy.proposalId, baseEdlHash: legacy.baseEdl.edlHash, currentEdl: edlV14 }),
+      err => err.code === 'STALE_PROPOSAL' && err.statusCode === 409
+    );
+    const legacyApproved = { ...structuredClone(legacy), status: 'approved', approval: { status: 'approved', decidedAt: new Date().toISOString(), note: null } };
+    assert.throws(
+      () => applyApprovedProposal({ project: { ...project, edl: edlV14 }, proposal: legacyApproved }),
+      err => err.code === 'STALE_PROPOSAL' && err.statusCode === 409
+    );
+    // Still allow explicit rejection to dismiss stale legacy entries cleanly
+    const rejectedLegacy = approveProposal(legacy, { decision: 'rejected', proposalId: legacy.proposalId, baseEdlHash: legacy.baseEdl.edlHash, note: 'Legacy superseded' });
+    assert.equal(rejectedLegacy.status, 'rejected');
+    assert.equal(rejectedLegacy.approval.note, 'Legacy superseded');
+  }
+
+  // HTTP API end-to-end check for sibling v13 -> v14 staleness, fresh v14 -> v15, and legacy persisted proposal
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'fp-m51-api-'));
+  const port = 4531;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let srv = null;
+
+  try {
+    const apiProj = {
+      id: 'proj-m51-api',
+      name: 'M5.1 API Test',
+      media: [],
+      deliverables: [],
+      sync: { version: 2, status: 'complete', referenceStreamId: 'a1', results: { a1: { offsetSeconds: 0, status: 'reference' } } },
+      edl: structuredClone(baseV13)
+    };
+    await fs.writeFile(path.join(tmpWs, 'project.json'), JSON.stringify(apiProj, null, 2), 'utf8');
+    await fs.mkdir(path.join(tmpWs, apiProj.id), { recursive: true });
+
+    srv = spawn(process.execPath, [path.join(rootDir, 'server', 'index.mjs')], {
+      cwd: rootDir,
+      windowsHide: true,
+      env: { ...process.env, FRAMEPILOT_TEST_MODE: '1', FRAMEPILOT_WORKSPACE_DIR: tmpWs, PORT: String(port) },
+      stdio: 'ignore'
+    });
+    await waitForServer(baseUrl);
+
+    const postJson = (p, body) =>
+      fetch(`${baseUrl}${p}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+
+    // Create sibling proposals A and B against v13
+    const pARes = await (await postJson('/api/edl/propose', {
+      recommendations: [{ id: 'api-rec-a', actionType: 'review_black', title: 'Black A', rationale: 'Check A.', where: { timelineStartSeconds: 1, timelineEndSeconds: 2 } }],
+      approvedRecommendationIds: ['api-rec-a']
+    })).json();
+    const pBRes = await (await postJson('/api/edl/propose', {
+      recommendations: [{ id: 'api-rec-b', actionType: 'trim_pause', title: 'Pause B', rationale: 'Check B.', where: { timelineStartSeconds: 3, timelineEndSeconds: 5 } }],
+      approvedRecommendationIds: ['api-rec-b']
+    })).json();
+    const pA = pARes.proposal;
+    const pB = pBRes.proposal;
+    assert.equal(pA.baseEdl.version, 13);
+    assert.equal(pB.baseEdl.version, 13);
+
+    // Unapproved apply rejected
+    const unappRes = await postJson(`/api/edl/proposals/${encodeURIComponent(pA.proposalId)}/apply`, {});
+    assert.equal(unappRes.status, 409);
+    assert.equal((await unappRes.json()).code, 'PROPOSAL_NOT_APPROVED');
+
+    // Approve and apply A -> v14 with identical hash
+    const appA = await postJson(`/api/edl/proposals/${encodeURIComponent(pA.proposalId)}/approve`, {
+      decision: 'approved',
+      baseEdlHash: baseV13.edlHash,
+      baseEdlVersion: 13,
+      note: 'Approve A'
+    });
+    assert.equal(appA.status, 200);
+    const applyA = await postJson(`/api/edl/proposals/${encodeURIComponent(pA.proposalId)}/apply`, {});
+    assert.equal(applyA.status, 200);
+    const applyABody = await applyA.json();
+    assert.equal(applyABody.edl.version, 14);
+    assert.equal(applyABody.edl.edlHash, baseV13.edlHash);
+
+    // Duplicate apply of A rejected
+    const dupApplyA = await postJson(`/api/edl/proposals/${encodeURIComponent(pA.proposalId)}/apply`, {});
+    assert.equal(dupApplyA.status, 409);
+    assert.equal((await dupApplyA.json()).code, 'ALREADY_APPLIED');
+
+    // Sibling v13 proposal B MUST be rejected on approve (even when baseEdlVersion is omitted!)
+    const appB = await postJson(`/api/edl/proposals/${encodeURIComponent(pB.proposalId)}/approve`, {
+      decision: 'approved',
+      baseEdlHash: baseV13.edlHash
+    });
+    assert.equal(appB.status, 409);
+    assert.equal((await appB.json()).code, 'STALE_PROPOSAL');
+
+    // Fresh proposal C against v14 succeeds through approve + apply -> v15
+    const pCRes = await (await postJson('/api/edl/propose', {
+      recommendations: [{ id: 'api-rec-c', actionType: 'review_audio', title: 'Audio C', rationale: 'Check C.', where: { timelineStartSeconds: 2, timelineEndSeconds: 3 } }],
+      approvedRecommendationIds: ['api-rec-c']
+    })).json();
+    assert.equal(pCRes.proposal.baseEdl.version, 14);
+    const appC = await postJson(`/api/edl/proposals/${encodeURIComponent(pCRes.proposal.proposalId)}/approve`, {
+      decision: 'approved',
+      baseEdlHash: applyABody.edl.edlHash,
+      baseEdlVersion: 14
+    });
+    assert.equal(appC.status, 200);
+    const applyC = await postJson(`/api/edl/proposals/${encodeURIComponent(pCRes.proposal.proposalId)}/apply`, {});
+    assert.equal(applyC.status, 200);
+    assert.equal((await applyC.json()).edl.version, 15);
   } finally {
     if (srv && !srv.killed) srv.kill();
     await new Promise(r => setTimeout(r, 200));

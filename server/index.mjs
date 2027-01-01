@@ -993,6 +993,8 @@ const server = http.createServer(async (req, res) => {
         decision: body.decision,
         proposalId,
         baseEdlHash: body.baseEdlHash,
+        baseEdlVersion: body.baseEdlVersion,
+        currentEdl: project.edl,
         note: body.note ?? null
       });
       list[idx] = updated;
