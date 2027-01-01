@@ -76,6 +76,14 @@ import {
   listContentProviders,
   understandProjectContent
 } from './content-intel.mjs';
+import {
+  RECOMMENDATIONS_FLAG_ENV,
+  RECOMMENDATIONS_SCHEMA_VERSION,
+  RecommendationError,
+  generateRecommendations,
+  isRecommendationsEnabled,
+  listRecommenders
+} from './recommendations.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -950,6 +958,48 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, result);
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/recommend/status') {
+      return send(res, 200, {
+        enabled: isRecommendationsEnabled(),
+        flagEnv: RECOMMENDATIONS_FLAG_ENV,
+        schemaVersion: RECOMMENDATIONS_SCHEMA_VERSION,
+        defaultRecommender: 'mock',
+        recommenders: listRecommenders(),
+        guarantees: {
+          noAutoApply: true,
+          readOnly: true,
+          requiresUserApproval: true
+        }
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/recommend') {
+      if (!isRecommendationsEnabled()) {
+        return send(res, 403, {
+          error: `Recommendations are disabled. Set ${RECOMMENDATIONS_FLAG_ENV}=1 to enable them.`,
+          enabled: false
+        });
+      }
+      const body = await readJson(req);
+      const intelligence = await loadProjectIntelligence(workspace, project);
+      let understanding = body.understanding && typeof body.understanding === 'object' ? body.understanding : null;
+      if (!understanding && body.useMockUnderstanding === true) {
+        understanding = await understandProjectContent({
+          project,
+          intelligence,
+          providerId: 'mock',
+          options: body.understandingOptions && typeof body.understandingOptions === 'object' ? body.understandingOptions : {}
+        });
+      }
+      const result = await generateRecommendations({
+        project,
+        understanding,
+        intelligence,
+        recommenderId: typeof body.recommenderId === 'string' && body.recommenderId.trim() ? body.recommenderId.trim() : 'mock'
+      });
+      return send(res, 200, result);
+    }
+
     const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/video$/);
     if ((req.method === 'GET' || req.method === 'HEAD') && deliverableVideoMatch) {
       const deliverableId = decodeURIComponent(deliverableVideoMatch[1]);
@@ -985,7 +1035,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {
