@@ -67,6 +67,7 @@ import {
   projectVisualAnalysisToTimeline,
   runVisualIntelligence
 } from './visual-intel.mjs';
+import { buildFeatureRegistryReport } from './features.mjs';
 import {
   CONTENT_UNDERSTANDING_FLAG_ENV,
   ContentIntelError,
@@ -235,6 +236,19 @@ const server = http.createServer(async (req, res) => {
   }
   try {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+
+    if (req.method === 'GET' && url.pathname === '/api/features') {
+      const [ffprobe, ffmpeg] = await Promise.all([
+        commandExists('ffprobe'),
+        commandExists('ffmpeg')
+      ]);
+      const report = buildFeatureRegistryReport({
+        project,
+        ffmpegAvailable: ffmpeg,
+        ffprobeAvailable: ffprobe
+      });
+      return send(res, 200, report);
+    }
 
     if (req.method === 'GET' && url.pathname === '/api/health') {
       const [ffprobe, ffmpeg, freeDiskBytes] = await Promise.all([
