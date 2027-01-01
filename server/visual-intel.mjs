@@ -7,7 +7,7 @@ import {
   extractStreamSyncMapping,
   intelligenceFilePath,
   saveProjectIntelligence
-} from './audio-intel.mjs';
+} from './intelligence-store.mjs';
 import { resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
 
 const VISUAL_INTEL_LIMITS = resolveResourceLimits();

@@ -4,12 +4,23 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { classifySyncVerification } from './sync.mjs';
-import { atomicWriteJson, resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+import { resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+import {
+  INTELLIGENCE_SCHEMA_VERSION,
+  extractStreamSyncMapping,
+  intelligenceFilePath,
+  saveProjectIntelligence
+} from './intelligence-store.mjs';
+
+export {
+  INTELLIGENCE_SCHEMA_VERSION,
+  extractStreamSyncMapping,
+  intelligenceFilePath,
+  saveProjectIntelligence
+};
 
 const AUDIO_INTEL_LIMITS = resolveResourceLimits();
 
-export const INTELLIGENCE_SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_WHISPER_MODEL_FILE = 'ggml-base.en.bin';
 export const SILENCE_DETECTION_FEATURE_ID = 'silence-detection';
 
@@ -53,10 +64,6 @@ export function resolveWhisperModelPath(customPath = null) {
     return path.resolve(process.env.WHISPER_MODEL_PATH.trim());
   }
   return path.join(resolveDefaultModelsDir(), DEFAULT_WHISPER_MODEL_FILE);
-}
-
-export function intelligenceFilePath(workspaceDir, projectId) {
-  return path.join(workspaceDir, projectId, 'intelligence.json');
 }
 
 /**
@@ -103,39 +110,6 @@ export function computeAudioSourceFingerprint(media, stream) {
     syncReference: Boolean(stream.syncReference)
   };
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
-}
-
-/**
- * Builds sync projection metadata from the current project sync state WITHOUT modifying sync records.
- */
-export function extractStreamSyncMapping(project, streamId) {
-  const syncState = project?.sync;
-  const res = streamId ? syncState?.results?.[streamId] ?? null : null;
-  if (!res || typeof res.offsetSeconds !== 'number' || !Number.isFinite(res.offsetSeconds)) {
-    return {
-      aligned: false,
-      offsetSeconds: null,
-      status: res?.status ?? 'missing',
-      verificationState: classifySyncVerification(res),
-      manual: Boolean(res?.manual),
-      confidence: res?.confidence ?? 0,
-      referenceStreamId: syncState?.referenceStreamId ?? null,
-      note: 'No verified synchronization offset saved; timeline timestamps remain null until synchronized.'
-    };
-  }
-  return {
-    aligned: true,
-    offsetSeconds: res.offsetSeconds,
-    status: res.status,
-    verificationState: classifySyncVerification(res),
-    manual: Boolean(res.manual),
-    confidence: res.confidence ?? 0,
-    referenceStreamId: res.referenceStreamId ?? syncState?.referenceStreamId ?? null,
-    note:
-      classifySyncVerification(res) === 'manual_unverified'
-        ? 'Timeline timestamps projected from a manually entered, unverified offset.'
-        : null
-  };
 }
 
 /**
@@ -410,26 +384,6 @@ export async function loadProjectIntelligence(workspaceDir, project) {
   } catch {
     return null;
   }
-}
-
-export async function saveProjectIntelligence(workspaceDir, projectId, data) {
-  const dir = path.join(workspaceDir, projectId);
-  await fs.mkdir(dir, { recursive: true });
-  const fp = intelligenceFilePath(workspaceDir, projectId);
-  // Preserve visualAnalysis when audio-only writers save without passing it
-  let payload = data;
-  if (data && !Object.prototype.hasOwnProperty.call(data, 'visualAnalysis')) {
-    try {
-      const existing = JSON.parse(await fs.readFile(fp, 'utf8'));
-      if (existing?.visualAnalysis !== undefined) {
-        payload = { ...data, visualAnalysis: existing.visualAnalysis };
-      }
-    } catch {
-      // No existing sidecar yet
-    }
-  }
-  await atomicWriteJson(fp, payload);
-  return payload;
 }
 
 /**

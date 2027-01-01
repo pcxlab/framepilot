@@ -13,7 +13,7 @@ import {
   selectAnalysisVideoSources,
   selectKeyframeTargets
 } from '../server/visual-intel.mjs';
-import { saveProjectIntelligence } from '../server/audio-intel.mjs';
+import { saveProjectIntelligence } from '../server/intelligence-store.mjs';
 
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
