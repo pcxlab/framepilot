@@ -3,10 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
+  OUTPUT_FORMATS,
   buildRenderPlan,
   executeRenderJob,
   normalizeRenderOptions,
   resolvePresenterPipGeometry,
+  validateOutputFormatForEdl,
   validateRenderReadiness
 } from './render.mjs';
 import { GRAPHIC_TYPES, validateGraphics } from './graphics.mjs';
@@ -302,6 +304,8 @@ export function buildExecutionPlan(project, rawOptions = {}) {
     throw new ExecutionError('No EDL exists for this project. Generate and approve an EDL first.', 400, 'NO_EDL');
   }
   const options = normalizeRenderOptions(rawOptions);
+  const spec = OUTPUT_FORMATS[options.outputFormat];
+  const isAudioOnly = spec.kind === 'audio';
   const mediaById = new Map((project.media ?? []).map(m => [m.id, m]));
   const syncResults = project.sync?.results ?? {};
   const orderedSegments = [...(edl.segments ?? [])].sort((a, b) => a.timelineIn - b.timelineIn);
@@ -507,22 +511,30 @@ export function buildExecutionPlan(project, rawOptions = {}) {
     generatedAt: new Date().toISOString(),
     totalDurationSeconds: edl.totalDurationSeconds,
     hasAudio,
-    hasGraphics,
-    hasPresenterPip,
+    hasVideo: !isAudioOnly,
+    hasGraphics: !isAudioOnly && hasGraphics,
+    hasPresenterPip: !isAudioOnly && hasPresenterPip,
+    outputFormat: spec.id,
+    mimeType: spec.mimeType,
     output: {
-      width: outW,
-      height: outH,
-      aspectRatio: edl.output?.aspectRatio ?? `${outW}:${outH}`,
-      frameRate: fps,
-      container: edl.output?.container ?? 'mp4',
-      videoCodec: edl.output?.videoCodec ?? 'libx264',
-      audioCodec: edl.output?.audioCodec ?? 'aac',
+      width: isAudioOnly ? null : outW,
+      height: isAudioOnly ? null : outH,
+      aspectRatio: isAudioOnly ? null : (edl.output?.aspectRatio ?? `${outW}:${outH}`),
+      frameRate: isAudioOnly ? null : fps,
+      container: spec.id,
+      mimeType: spec.mimeType,
+      videoCodec: isAudioOnly ? null : (edl.output?.videoCodec ?? 'libx264'),
+      audioCodec: isAudioOnly
+        ? (spec.id === 'wav' ? (options.audioBitDepth === 24 ? 'pcm_s24le' : 'pcm_s16le') : 'aac')
+        : (edl.output?.audioCodec ?? 'aac'),
       audioSampleRate: audioRate,
       audioChannels: audioCh,
       audioChannelLayout: audioLayout,
-      pixelFormat: 'yuv420p',
-      colorSpace: 'bt709',
-      colorRange: 'tv'
+      audioBitDepth: isAudioOnly && spec.id === 'wav' ? options.audioBitDepth : null,
+      audioBitrate: isAudioOnly && spec.id === 'm4a' ? options.audioBitrate : null,
+      pixelFormat: isAudioOnly ? null : 'yuv420p',
+      colorSpace: isAudioOnly ? null : 'bt709',
+      colorRange: isAudioOnly ? null : 'tv'
     },
     audioProcessing: {
       normalizeAudio: options.normalizeAudio,
@@ -566,8 +578,9 @@ export function buildExecutionPlan(project, rawOptions = {}) {
  * Validates that a project's approved EDL is safe to execute and matches any requested
  * version/hash binding. Never mutates the EDL or sync state.
  */
-export async function validateExecutionRequest(project, binding = {}) {
+export async function validateExecutionRequest(project, binding = {}, rawOptions = {}) {
   const { edl, mediaById } = await validateRenderReadiness(project);
+  validateOutputFormatForEdl(edl, rawOptions);
 
   if (binding.edlVersion !== undefined && binding.edlVersion !== null && Number(binding.edlVersion) !== edl.version) {
     throw new ExecutionError(
@@ -822,8 +835,17 @@ export async function validateRenderedOutputQuality({
   const measuredFps = parseFrameRate(vStream?.r_frame_rate);
   const expectedOut = plan?.output ?? {};
 
-  // Video stream check
-  if (!vStream) {
+  // Video stream check (or strict no-video check for audio-only deliverables)
+  if (plan?.hasVideo === false) {
+    checks.push({
+      id: 'no_video_stream',
+      label: 'No video stream in audio-only export',
+      status: !vStream ? 'pass' : 'fail',
+      detail: !vStream
+        ? 'Confirmed 0 video streams.'
+        : `Unexpected video stream present (${vStream.codec_name}).`
+    });
+  } else if (!vStream) {
     checks.push({
       id: 'video_stream',
       label: 'Video stream codec, resolution & pixel format',
@@ -846,8 +868,8 @@ export async function validateRenderedOutputQuality({
     });
   }
 
-  // Frame rate check
-  if (expectedOut.frameRate && measuredFps !== null) {
+  // Frame rate check (video only)
+  if (plan?.hasVideo !== false && expectedOut.frameRate && measuredFps !== null) {
     const fpsDelta = Math.abs(measuredFps - expectedOut.frameRate);
     const fpsStatus = fpsDelta <= 0.1 ? 'pass' : 'warn';
     if (fpsStatus === 'warn') warnings.push(`Output frame rate ${measuredFps.toFixed(2)} differs from planned ${expectedOut.frameRate}.`);
@@ -883,9 +905,11 @@ export async function validateRenderedOutputQuality({
         detail: 'Expected audio stream is missing from rendered output.'
       });
     } else {
+      const expectedCodec = expectedOut.audioCodec || 'aac';
+      const codecOk = aStream.codec_name === expectedCodec;
       const rateOk = !expectedOut.audioSampleRate || Number(aStream.sample_rate) === expectedOut.audioSampleRate;
       const chOk = !expectedOut.audioChannels || Number(aStream.channels) === expectedOut.audioChannels;
-      const status = aStream.codec_name === 'aac' && rateOk && chOk ? 'pass' : 'fail';
+      const status = codecOk && rateOk && chOk ? 'pass' : 'fail';
       checks.push({
         id: 'audio_stream',
         label: 'Audio stream present & format valid',
@@ -894,7 +918,7 @@ export async function validateRenderedOutputQuality({
       });
     }
 
-    if (avDurationDeltaSeconds !== null) {
+    if (plan?.hasVideo !== false && avDurationDeltaSeconds !== null) {
       const avStatus =
         avDurationDeltaSeconds <= cfg.avSyncToleranceSeconds
           ? 'pass'
@@ -911,8 +935,30 @@ export async function validateRenderedOutputQuality({
     }
   }
 
-  // FFmpeg defect scan: blackdetect + freezedetect (and silencedetect when audio expected)
-  if (vStream) {
+  // Audio-only silence scan (skip video-only blackdetect/freezedetect)
+  if (!vStream && aStream && plan?.hasAudio) {
+    const scanRes = await runCommand(
+      ffmpegBin,
+      ['-hide_banner', '-nostats', '-i', outputPath, '-af', `silencedetect=noise=${cfg.silenceNoiseDb}dB:d=${cfg.silenceMinDurationSeconds}`, '-f', 'null', '-'],
+      { signal }
+    );
+    if (scanRes.code === 0) {
+      findings.audioSilences = parseSilenceDetect(scanRes.stderr, durationSeconds);
+      const silStatus = findings.audioSilences.length === 0 ? 'pass' : 'warn';
+      if (findings.audioSilences.length > 0) {
+        warnings.push(`Detected ${findings.audioSilences.length} extended audio silence interval(s) (>= ${cfg.silenceMinDurationSeconds}s).`);
+      }
+      checks.push({
+        id: 'audio_discontinuities',
+        label: 'Audio continuity / silence scan',
+        status: silStatus,
+        detail:
+          findings.audioSilences.length === 0
+            ? 'No extended silence gaps detected.'
+            : `${findings.audioSilences.length} silence interval(s) detected.`
+      });
+    }
+  } else if (vStream) {
     const scanArgs = [
       '-hide_banner',
       '-nostats',
@@ -1137,7 +1183,7 @@ export async function executeOrchestratedRender({
       outcome: 'accepted',
       reason: 'Execution validation and rendering started.'
     }).catch(() => {});
-    await validateExecutionRequest(project, binding);
+    await validateExecutionRequest(project, binding, options);
 
     const plan = buildExecutionPlan(project, options);
     const planWarnings = plan.qualityChecks.map(q => q.message);

@@ -1139,17 +1139,32 @@ export async function runQualityAssurance({
     throw new QaError('No rendered output path specified for QA.', 400, 'MISSING_OUTPUT_PATH');
   }
 
+  const outExt = path.extname(targetOutput).toLowerCase();
+  const declaredFormat =
+    execution?.compositionMetadata?.output?.format ??
+    execution?.options?.outputFormat ??
+    (outExt === '.wav' ? 'wav' : outExt === '.m4a' ? 'm4a' : 'mp4');
+  const isAudioOnly = declaredFormat === 'wav' || declaredFormat === 'm4a';
+  const expectedAudioCodec =
+    execution?.compositionMetadata?.output?.audioCodec ??
+    (declaredFormat === 'wav'
+      ? (execution?.options?.audioBitDepth === 24 ? 'pcm_s24le' : 'pcm_s16le')
+      : 'aac');
+
   const outW = edl.output?.width || 1920;
   const outH = edl.output?.height || 1080;
   const hasAudioExpected = (edl.segments ?? []).some(s => s.audio && !s.audio.muted && s.audio.mediaId);
   const planLike = {
     totalDurationSeconds: edl.totalDurationSeconds,
     hasAudio: hasAudioExpected,
+    hasVideo: !isAudioOnly,
+    outputFormat: declaredFormat,
     output: {
-      width: outW,
-      height: outH,
-      frameRate: edl.output?.frameRate || 30,
-      videoCodec: edl.output?.videoCodec || 'libx264',
+      width: isAudioOnly ? null : outW,
+      height: isAudioOnly ? null : outH,
+      frameRate: isAudioOnly ? null : (edl.output?.frameRate || 30),
+      videoCodec: isAudioOnly ? null : (edl.output?.videoCodec || 'libx264'),
+      audioCodec: expectedAudioCodec,
       audioSampleRate: edl.output?.audioSampleRate || 48000,
       audioChannels: edl.output?.audioChannels || 1
     }
@@ -1205,10 +1220,10 @@ export async function runQualityAssurance({
     await fs.mkdir(framesDir, { recursive: true });
   }
 
-  // 2. Frame-level visual, presenter & graphics inspection (only if file is readable)
+  // 2. Frame-level visual, presenter & graphics inspection (skip for native audio-only deliverables)
   const durationForSampling = tech.metrics?.durationSeconds || edl.totalDurationSeconds || 0;
   const planSamples =
-    technicallyValid || (tech.metrics?.width && durationForSampling > 0)
+    !isAudioOnly && (technicallyValid || (tech.metrics?.width && durationForSampling > 0))
       ? buildSamplePlan({
           durationSeconds: durationForSampling,
           edl,
@@ -1285,7 +1300,32 @@ export async function runQualityAssurance({
   const decodedSamples = sampledFrames.filter(f => f.decodeOk);
 
   // Frame sampling summary check
-  if (decodedSamples.length === 0) {
+  if (isAudioOnly) {
+    visualChecks.push({
+      id: 'frame_sampling',
+      category: 'visual',
+      label: 'Frame-level visual sampling',
+      status: 'not_applicable',
+      confidence: 'high',
+      detail: `Native ${declaredFormat.toUpperCase()} audio-only deliverable has no video stream.`
+    });
+    visualChecks.push({
+      id: 'sampled_black_frames',
+      category: 'visual',
+      label: 'Sampled black / blank frame check',
+      status: 'not_applicable',
+      confidence: 'high',
+      detail: 'Not applicable to audio-only deliverables.'
+    });
+    visualChecks.push({
+      id: 'framing_bars',
+      category: 'visual',
+      label: 'Letterboxing / pillarboxing check',
+      status: 'not_applicable',
+      confidence: 'high',
+      detail: 'Not applicable to audio-only deliverables.'
+    });
+  } else if (decodedSamples.length === 0) {
     visualChecks.push({
       id: 'frame_sampling',
       category: 'visual',
@@ -1367,16 +1407,18 @@ export async function runQualityAssurance({
   }
 
   // 3. Presenter composition verification
-  const pipSegments = (edl.segments ?? []).filter(s => s.presenter?.visible);
+  const pipSegments = isAudioOnly ? [] : (edl.segments ?? []).filter(s => s.presenter?.visible);
   const presenterMaskResults = [];
-  if (pipSegments.length === 0) {
+  if (isAudioOnly || pipSegments.length === 0) {
     visualChecks.push({
       id: 'presenter_composition',
       category: 'visual',
       label: 'Presenter PiP composition',
       status: 'not_applicable',
       confidence: 'high',
-      detail: 'No visible Presenter PiP segments defined in approved EDL.'
+      detail: isAudioOnly
+        ? 'Not applicable to audio-only deliverables.'
+        : 'No visible Presenter PiP segments defined in approved EDL.'
     });
   } else {
     let pipStatus = 'pass';
@@ -1501,15 +1543,17 @@ export async function runQualityAssurance({
   }
 
   // 4. Graphics placement, bounds, overlaps & pixel presence checks
-  const graphics = Array.isArray(edl.graphics) ? edl.graphics : [];
-  if (graphics.length === 0) {
+  const graphics = isAudioOnly ? [] : (Array.isArray(edl.graphics) ? edl.graphics : []);
+  if (isAudioOnly || graphics.length === 0) {
     visualChecks.push({
       id: 'graphics_validation',
       category: 'visual',
       label: 'Motion graphics placement & timing',
       status: 'not_applicable',
       confidence: 'high',
-      detail: 'No graphics overlays defined in approved EDL.'
+      detail: isAudioOnly
+        ? 'Not applicable to audio-only deliverables.'
+        : 'No graphics overlays defined in approved EDL.'
     });
   } else {
     let gfxStatus = 'pass';
@@ -1681,14 +1725,28 @@ export async function runQualityAssurance({
   syncChecks.push(waveformResult.check);
   if (waveformResult.finding) findings.push(waveformResult.finding);
 
-  // 6. Caption validation (supports burned-in ASS verification + safe-area pixel check)
-  const renderedWithCaptions = Boolean(execution?.compositionMetadata?.captions?.rendered === true);
-  const captionResult = validateCaptionsForQa({
-    edl,
-    outW,
-    outH,
-    renderedWithCaptions
-  });
+  // 6. Caption validation (not applicable for audio-only deliverables)
+  const renderedWithCaptions = !isAudioOnly && Boolean(execution?.compositionMetadata?.captions?.rendered === true);
+  const captionResult = isAudioOnly
+    ? {
+        check: {
+          id: 'captions',
+          category: 'captions',
+          label: 'Caption rendering & validation',
+          status: 'not_applicable',
+          confidence: 'high',
+          detail: 'Not applicable to audio-only deliverables.'
+        },
+        findings: [],
+        supported: false,
+        missingSchemaFields: MISSING_CAPTION_SCHEMA_FIELDS
+      }
+    : validateCaptionsForQa({
+        edl,
+        outW,
+        outH,
+        renderedWithCaptions
+      });
 
   // Also check canonical schema & layout collisions when captions are rendered with Milestone 9 model
   if (Array.isArray(edl.captions) && edl.captions.length > 0 && renderedWithCaptions) {
@@ -1796,13 +1854,15 @@ export async function runQualityAssurance({
     overallStatus = 'pass';
   }
 
-  const visualStatus = visualChecks.some(c => c.status === 'fail')
-    ? 'fail'
-    : visualChecks.some(c => c.status === 'needs_review' || c.status === 'not_verified')
-      ? 'needs_review'
-      : visualChecks.some(c => c.status === 'warning')
-        ? 'warning'
-        : 'pass';
+  const visualStatus = isAudioOnly
+    ? 'not_applicable'
+    : visualChecks.some(c => c.status === 'fail')
+      ? 'fail'
+      : visualChecks.some(c => c.status === 'needs_review' || c.status === 'not_verified')
+        ? 'needs_review'
+        : visualChecks.some(c => c.status === 'warning')
+          ? 'warning'
+          : 'pass';
 
   const report = {
     schemaVersion: QA_SCHEMA_VERSION,

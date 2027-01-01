@@ -57,6 +57,8 @@ export function DeliverablesView({
   const [normalizeAudio, setNormalizeAudio] = useState(true);
   const [targetLufs, setTargetLufs] = useState('-16');
   const [targetTruePeak, setTargetTruePeak] = useState('-1.5');
+  const [outputFormat, setOutputFormat] = useState<'mp4' | 'wav' | 'm4a'>('mp4');
+  const [audioBitDepth, setAudioBitDepth] = useState<16 | 24>(16);
   const [history, setHistory] = useState<ExecutionJobRecord[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
@@ -70,6 +72,17 @@ export function DeliverablesView({
   const deliverables: Deliverable[] = project.deliverables ?? [];
   const stats = computeInventoryStats(project);
   const edl = project.edl ?? null;
+  const edlHasVisual = Boolean(
+    edl &&
+      (edl.segments.some(s => Boolean(s.video) || Boolean(s.presenter?.visible)) ||
+        (edl.graphics?.length ?? 0) > 0 ||
+        (edl.captions?.length ?? 0) > 0)
+  );
+  const effectiveFormat: 'mp4' | 'wav' | 'm4a' = edlHasVisual
+    ? 'mp4'
+    : outputFormat === 'mp4'
+      ? 'wav'
+      : outputFormat;
   const edlApproved = Boolean(edl && edl.approval?.status === 'approved' && !edl.stale);
   const isRendering = renderJob?.status === 'queued' || renderJob?.status === 'running';
   const activeStage = renderJob?.stage ?? renderJob?.phase ?? null;
@@ -225,6 +238,8 @@ export function DeliverablesView({
     const parsedLufs = Number(targetLufs);
     const parsedTp = Number(targetTruePeak);
     onStartRender({
+      outputFormat: effectiveFormat,
+      ...(effectiveFormat === 'wav' ? { audioBitDepth } : {}),
       normalizeAudio,
       targetLufs: Number.isFinite(parsedLufs) ? parsedLufs : -16,
       targetTruePeak: Number.isFinite(parsedTp) ? parsedTp : -1.5,
@@ -324,6 +339,36 @@ export function DeliverablesView({
 
             {!isRendering && (
               <div className="render-options-row">
+                <label className="render-option-fields">
+                  <span>Format</span>
+                  <select
+                    value={effectiveFormat}
+                    onChange={e => setOutputFormat(e.target.value as 'mp4' | 'wav' | 'm4a')}
+                    disabled={edlHasVisual}
+                    title={edlHasVisual ? 'Audiovisual EDLs render as MP4.' : 'Choose native audio-only export format.'}
+                  >
+                    {edlHasVisual ? (
+                      <option value="mp4">MP4 (video + audio)</option>
+                    ) : (
+                      <>
+                        <option value="wav">WAV (lossless PCM)</option>
+                        <option value="m4a">M4A (AAC)</option>
+                      </>
+                    )}
+                  </select>
+                </label>
+                {effectiveFormat === 'wav' && (
+                  <label className="render-option-fields">
+                    <span>Bit depth</span>
+                    <select
+                      value={audioBitDepth}
+                      onChange={e => setAudioBitDepth(Number(e.target.value) as 16 | 24)}
+                    >
+                      <option value={16}>16-bit</option>
+                      <option value={24}>24-bit</option>
+                    </select>
+                  </label>
+                )}
                 <label className="render-option-toggle">
                   <input
                     type="checkbox"
@@ -418,6 +463,10 @@ export function DeliverablesView({
                         <span className="mono-meta">
                           {output.version ? `${output.version} · ` : ''}
                           {fmtRelativeTime(output.createdAt)}
+                          {output.outputFormat ? ` · ${output.outputFormat.toUpperCase()}` : ''}
+                          {output.audioCodec ? ` · ${output.audioCodec}` : ''}
+                          {output.audioSampleRate ? ` · ${output.audioSampleRate} Hz` : ''}
+                          {output.audioChannels ? ` · ${output.audioChannels}ch` : ''}
                           {output.resolution ? ` · ${output.resolution}` : ''}
                           {output.pixelFormat ? ` · ${output.pixelFormat}` : ''}
                           {output.durationSeconds != null ? ` · ${fmtDuration(output.durationSeconds)}` : ''}
@@ -460,7 +509,11 @@ export function DeliverablesView({
                     )}
 
                     {videoUrl && (
-                      <video className="output-preview" controls src={videoUrl} preload="metadata" />
+                      output.outputFormat === 'wav' || output.outputFormat === 'm4a' || output.hasVideo === false ? (
+                        <audio className="output-audio-preview" controls src={videoUrl} preload="metadata" style={{ width: '100%' }} />
+                      ) : (
+                        <video className="output-preview" controls src={videoUrl} preload="metadata" />
+                      )
                     )}
 
                     {output.verification && output.verification.length > 0 && (

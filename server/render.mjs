@@ -11,7 +11,36 @@ import {
   validateCaptions
 } from './captions.mjs';
 
+export const OUTPUT_FORMATS = {
+  mp4: {
+    id: 'mp4',
+    extension: '.mp4',
+    muxer: 'mp4',
+    mimeType: 'video/mp4',
+    kind: 'video'
+  },
+  wav: {
+    id: 'wav',
+    extension: '.wav',
+    muxer: 'wav',
+    mimeType: 'audio/wav',
+    kind: 'audio'
+  },
+  m4a: {
+    id: 'm4a',
+    extension: '.m4a',
+    muxer: 'ipod',
+    mimeType: 'audio/mp4',
+    kind: 'audio'
+  }
+};
+
+export const SUPPORTED_AUDIO_BIT_DEPTHS = new Set([16, 24]);
+
 export const DEFAULT_RENDER_OPTIONS = {
+  outputFormat: 'mp4',
+  audioOnlyExtract: false,
+  audioBitDepth: 16,
   normalizeAudio: true,
   targetLufs: -16,
   targetTruePeak: -1.5,
@@ -31,6 +60,20 @@ export class RenderError extends Error {
 }
 
 export function normalizeRenderOptions(raw = {}) {
+  const rawFormat = raw.outputFormat != null ? String(raw.outputFormat).trim().toLowerCase() : DEFAULT_RENDER_OPTIONS.outputFormat;
+  if (!OUTPUT_FORMATS[rawFormat]) {
+    throw new RenderError(
+      `Unsupported outputFormat "${raw.outputFormat}". Expected one of: ${Object.keys(OUTPUT_FORMATS).join(', ')}.`,
+      400,
+      'INVALID_OUTPUT_FORMAT'
+    );
+  }
+  const outputFormat = rawFormat;
+  const audioOnlyExtract = Boolean(raw.audioOnlyExtract);
+  const rawDepth = raw.audioBitDepth != null ? Number(raw.audioBitDepth) : DEFAULT_RENDER_OPTIONS.audioBitDepth;
+  if (!SUPPORTED_AUDIO_BIT_DEPTHS.has(rawDepth)) {
+    throw new RenderError('audioBitDepth must be 16 or 24 for WAV export.', 400, 'INVALID_OPTIONS');
+  }
   const normalizeAudio = raw.normalizeAudio !== false;
   const targetLufs = raw.targetLufs != null ? Number(raw.targetLufs) : DEFAULT_RENDER_OPTIONS.targetLufs;
   const targetTruePeak = raw.targetTruePeak != null ? Number(raw.targetTruePeak) : DEFAULT_RENDER_OPTIONS.targetTruePeak;
@@ -54,6 +97,9 @@ export function normalizeRenderOptions(raw = {}) {
       : DEFAULT_RENDER_OPTIONS.videoCrf;
 
   return {
+    outputFormat,
+    audioOnlyExtract,
+    audioBitDepth: rawDepth,
     normalizeAudio,
     targetLufs,
     targetTruePeak,
@@ -64,6 +110,46 @@ export function normalizeRenderOptions(raw = {}) {
       ? raw.audioBitrate
       : DEFAULT_RENDER_OPTIONS.audioBitrate
   };
+}
+
+/**
+ * Checks whether an EDL contains visual composition elements (base video, presenter PiP, graphics, or captions).
+ */
+export function edlHasVisualComposition(edl) {
+  const segs = Array.isArray(edl?.segments) ? edl.segments : [];
+  if (segs.some(s => Boolean(s.video) || Boolean(s.presenter?.visible))) return true;
+  if (Array.isArray(edl?.graphics) && edl.graphics.length > 0) return true;
+  if (Array.isArray(edl?.captions) && edl.captions.length > 0) return true;
+  return false;
+}
+
+/**
+ * Validates that a requested outputFormat is compatible with the EDL's actual streams.
+ * Prevents silently discarding video from audiovisual compositions.
+ */
+export function validateOutputFormatForEdl(edl, rawOptions = {}) {
+  const options = normalizeRenderOptions(rawOptions);
+  const spec = OUTPUT_FORMATS[options.outputFormat];
+  const hasVisual = edlHasVisualComposition(edl);
+  const hasAudio = (edl?.segments ?? []).some(s => s.audio && !s.audio.muted && s.audio.mediaId);
+
+  if (spec.kind === 'audio') {
+    if (!hasAudio) {
+      throw new RenderError(
+        `Cannot export ${spec.id.toUpperCase()}: EDL contains no active non-muted audio stream.`,
+        400,
+        'NO_AUDIO_STREAM'
+      );
+    }
+    if (hasVisual && !options.audioOnlyExtract) {
+      throw new RenderError(
+        `Output format "${spec.id}" is audio-only, but EDL v${edl.version} contains video/visual composition. Use "mp4" or pass audioOnlyExtract: true to explicitly extract audio only.`,
+        400,
+        'INCOMPATIBLE_OUTPUT_FORMAT'
+      );
+    }
+  }
+  return { options, spec, hasVisual, hasAudio };
 }
 
 /**
@@ -175,8 +261,8 @@ export async function validateRenderReadiness(project) {
  * filter graph, and encoding arguments. Exported for unit testing.
  */
 export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath = null, graphicAssets = [], captionAssPath = null } = {}) {
-  const options = normalizeRenderOptions(rawOptions);
   const edl = project.edl;
+  const { options, spec } = validateOutputFormatForEdl(edl, rawOptions);
   const mediaById = new Map((project.media ?? []).map(m => [m.id, m]));
 
   const outW = edl.output.width || 1920;
@@ -188,6 +274,20 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
   const audioLayout = edl.output.audioChannelLayout || (audioCh === 1 ? 'mono' : 'stereo');
 
   const orderedSegments = [...edl.segments].sort((a, b) => a.timelineIn - b.timelineIn);
+
+  if (spec.kind === 'audio') {
+    return buildAudioOnlyRenderPlan({
+      orderedSegments,
+      mediaById,
+      options,
+      spec,
+      outputPath,
+      totalDur,
+      audioRate,
+      audioCh,
+      audioLayout
+    });
+  }
   const videoStreamIds = new Set(orderedSegments.map(s => s.video?.streamId).filter(Boolean));
   const audioStreamIds = new Set(orderedSegments.filter(s => s.audio && !s.audio.muted && s.audio.mediaId).map(s => s.audio.streamId));
   const hasGapSegment = orderedSegments.some(s => !s.video);
@@ -367,6 +467,180 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     audioLayout,
     outputPath
   });
+}
+
+function buildAudioOnlyRenderPlan({
+  orderedSegments,
+  mediaById,
+  options,
+  spec,
+  outputPath,
+  totalDur,
+  audioRate,
+  audioCh,
+  audioLayout
+}) {
+  const inputs = [];
+  const inputIndexByMediaId = new Map();
+  const getInputIndex = mediaId => {
+    if (inputIndexByMediaId.has(mediaId)) return inputIndexByMediaId.get(mediaId);
+    const m = mediaById.get(mediaId);
+    if (!m?.path) throw new RenderError(`Media file missing for ${mediaId}.`, 400, 'MISSING_MEDIA');
+    const idx = inputs.length;
+    inputs.push(m.path);
+    inputIndexByMediaId.set(mediaId, idx);
+    return idx;
+  };
+
+  const audioSpans = mergeContiguousAudioSpans(orderedSegments);
+  if (!audioSpans.some(s => !s.muted && s.mediaId)) {
+    throw new RenderError('Approved EDL has no active audio stream to export.', 400, 'NO_AUDIO_STREAM');
+  }
+
+  const audioUseCounts = new Map();
+  for (const span of audioSpans) {
+    if (!span.muted && span.mediaId) {
+      const idx = getInputIndex(span.mediaId);
+      const key = `${idx}:${span.streamIndex}`;
+      audioUseCounts.set(key, (audioUseCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  const filterParts = [];
+  const audioBranchPool = new Map();
+  for (const [key, count] of audioUseCounts.entries()) {
+    if (count > 1) {
+      const safe = key.replace(':', '_');
+      const labels = Array.from({ length: count }, (_, i) => `asrc_${safe}_${i}`);
+      filterParts.push(`[${key}]asplit=${count}${labels.map(l => `[${l}]`).join('')}`);
+      audioBranchPool.set(key, labels);
+    }
+  }
+  const takeAudioInput = (mediaId, streamIndex) => {
+    const idx = getInputIndex(mediaId);
+    const key = `${idx}:${streamIndex}`;
+    const pool = audioBranchPool.get(key);
+    return pool ? pool.shift() : key;
+  };
+
+  const loudnorm = options.normalizeAudio
+    ? `,loudnorm=I=${options.targetLufs}:TP=${options.targetTruePeak}:LRA=${options.targetLra},aresample=${audioRate}`
+    : '';
+
+  if (audioSpans.length === 1) {
+    const span = audioSpans[0];
+    const aRef = takeAudioInput(span.mediaId, span.streamIndex);
+    const srcIn = roundSec(span.sourceIn ?? 0);
+    const srcOut = roundSec(
+      span.sourceOut != null && span.sourceOut > srcIn ? span.sourceOut : srcIn + totalDur
+    );
+    const gainFilter =
+      typeof span.gainDb === 'number' && span.gainDb !== 0 ? `,volume=${span.gainDb}dB` : '';
+    filterParts.push(
+      `[${aRef}]atrim=${srcIn}:${srcOut},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter},apad=whole_dur=${totalDur},atrim=0:${totalDur},asetpts=PTS-STARTPTS${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+    );
+  } else {
+    const aLabels = [];
+    const aDurs = [];
+    audioSpans.forEach((span, idx) => {
+      const dur = Math.max(0.02, roundSec(span.timelineOut - span.timelineIn));
+      aDurs.push(dur);
+      const label = `aseg${idx}`;
+      aLabels.push(label);
+
+      if (span.muted || !span.mediaId) {
+        filterParts.push(
+          `anullsrc=r=${audioRate}:cl=${audioLayout},atrim=0:${dur},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[${label}]`
+        );
+        return;
+      }
+      const aRef = takeAudioInput(span.mediaId, span.streamIndex);
+      const srcIn = roundSec(span.sourceIn ?? 0);
+      const srcOut = roundSec(
+        span.sourceOut != null && span.sourceOut > srcIn ? span.sourceOut : srcIn + dur
+      );
+      const gainFilter =
+        typeof span.gainDb === 'number' && span.gainDb !== 0 ? `,volume=${span.gainDb}dB` : '';
+      filterParts.push(
+        `[${aRef}]atrim=${srcIn}:${srcOut},asetpts=PTS-STARTPTS,aresample=${audioRate}${gainFilter},apad=whole_dur=${dur},atrim=0:${dur},asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[${label}]`
+      );
+    });
+
+    let curAudio = aLabels[0];
+    let accAudioDur = aDurs[0];
+    for (let i = 1; i < audioSpans.length; i++) {
+      const span = audioSpans[i];
+      const nextAudio = aLabels[i];
+      const curDur = aDurs[i];
+      const outAudio = `ajoin${i}`;
+      const rawFade =
+        span.transitionIn?.type === 'crossfade' && span.transitionIn.durationSeconds > 0
+          ? span.transitionIn.durationSeconds
+          : 0;
+      const fadeDur = rawFade > 0 ? roundSec(Math.min(rawFade, accAudioDur / 2, curDur / 2)) : 0;
+
+      if (fadeDur >= 0.01) {
+        const padAudio = `apad${i}`;
+        filterParts.push(
+          `[${curAudio}]apad=pad_dur=${fadeDur},atrim=0:${roundSec(accAudioDur + fadeDur)},asetpts=PTS-STARTPTS[${padAudio}]`
+        );
+        filterParts.push(`[${padAudio}][${nextAudio}]acrossfade=d=${fadeDur}:c1=tri:c2=tri[${outAudio}]`);
+      } else {
+        filterParts.push(`[${curAudio}][${nextAudio}]concat=n=2:v=0:a=1[${outAudio}]`);
+      }
+      curAudio = outAudio;
+      accAudioDur = roundSec(accAudioDur + curDur);
+    }
+    filterParts.push(
+      `[${curAudio}]apad=whole_dur=${totalDur},atrim=0:${totalDur},asetpts=PTS-STARTPTS${loudnorm},aformat=sample_fmts=fltp:channel_layouts=${audioLayout}[aout]`
+    );
+  }
+
+  const filterGraph = filterParts.join(';');
+  const args = ['-y', '-hide_banner', '-progress', 'pipe:1', '-nostats'];
+  for (const inp of inputs) args.push('-i', inp);
+  args.push('-filter_complex', filterGraph, '-map', '[aout]', '-vn');
+
+  const audioCodec = spec.id === 'wav'
+    ? (options.audioBitDepth === 24 ? 'pcm_s24le' : 'pcm_s16le')
+    : 'aac';
+
+  args.push('-c:a', audioCodec, '-ar', String(audioRate), '-ac', String(audioCh));
+  if (spec.id === 'm4a') {
+    args.push('-b:a', options.audioBitrate, '-movflags', '+faststart');
+  }
+  args.push('-t', String(totalDur), '-f', spec.muxer);
+  if (outputPath) args.push(outputPath);
+
+  return {
+    inputs,
+    filterGraph,
+    args,
+    maskConfig: null,
+    masks: [],
+    presenterLayouts: [],
+    compositionMode: `audio-only-${spec.id}`,
+    outputFormat: spec.id,
+    mimeType: spec.mimeType,
+    extension: spec.extension,
+    options,
+    hasAudio: true,
+    hasVideo: false,
+    totalDurationSeconds: totalDur,
+    expectedOutput: {
+      format: spec.id,
+      muxer: spec.muxer,
+      audioCodec,
+      audioRate,
+      audioCh,
+      audioLayout,
+      audioBitDepth: spec.id === 'wav' ? options.audioBitDepth : null,
+      audioBitrate: spec.id === 'm4a' ? options.audioBitrate : null,
+      width: null,
+      height: null,
+      fps: null
+    }
+  };
 }
 
 function buildMultiSegmentRenderPlan({
@@ -988,10 +1262,14 @@ function finalizeRenderPlan({
     masks,
     presenterLayouts,
     compositionMode,
+    outputFormat: 'mp4',
+    mimeType: 'video/mp4',
+    extension: '.mp4',
     options,
     hasAudio,
+    hasVideo: true,
     totalDurationSeconds: totalDur,
-    expectedOutput: { width: outW, height: outH, fps, audioRate, audioCh, audioLayout }
+    expectedOutput: { format: 'mp4', width: outW, height: outH, fps, audioRate, audioCh, audioLayout }
   };
 }
 
@@ -1066,22 +1344,23 @@ export async function executeRenderJob({
   ffprobeBin = 'ffprobe'
 }) {
   const { edl } = await validateRenderReadiness(project);
-  const options = normalizeRenderOptions(rawOptions);
+  const { options, spec } = validateOutputFormatForEdl(edl, rawOptions);
+  const isAudioOnly = spec.kind === 'audio';
   await fs.mkdir(deliverablesDir, { recursive: true });
 
   const deliverableId = randomUUID();
   const slug = sanitizeSlug(project.name || 'framepilot');
   const normTag = options.normalizeAudio ? `lufs${Math.abs(options.targetLufs)}` : 'nonorm';
   const baseName = `${slug}-edl-v${edl.version}-${edl.edlHash}-${normTag}-${deliverableId.slice(0, 8)}`;
-  const partPath = path.join(deliverablesDir, `${baseName}.mp4.part`);
-  const finalPath = path.join(deliverablesDir, `${baseName}.mp4`);
+  const partPath = path.join(deliverablesDir, `${baseName}${spec.extension}.part`);
+  const finalPath = path.join(deliverablesDir, `${baseName}${spec.extension}`);
   const logPath = path.join(deliverablesDir, `${baseName}.render.log`);
   const maskPath = path.join(deliverablesDir, `${baseName}.pip-mask.png`);
   const gfxRootDir = path.join(deliverablesDir, `${baseName}.gfx`);
   const captionAssPath = path.join(deliverablesDir, `${baseName}.captions.ass`);
 
-  const hasGraphics = Array.isArray(edl.graphics) && edl.graphics.length > 0;
-  const hasCaptions = Array.isArray(edl.captions) && edl.captions.length > 0;
+  const hasGraphics = !isAudioOnly && Array.isArray(edl.graphics) && edl.graphics.length > 0;
+  const hasCaptions = !isAudioOnly && Array.isArray(edl.captions) && edl.captions.length > 0;
   const captionStyle = hasCaptions ? normalizeCaptionStyle(edl.overrides?.captionStyle) : null;
   const startedAt = Date.now();
   const logStream = createWriteStream(logPath, { flags: 'w' });
@@ -1242,13 +1521,27 @@ export async function executeRenderJob({
 
     const verification = await verifyRenderedOutput(finalPath, plan, ffprobeBin);
     logStream.write(`\nVerification: ${JSON.stringify(verification.checks, null, 2)}\n`);
+    if (verification.checks.some(c => c.status === 'fail')) {
+      const reasons = verification.checks.filter(c => c.status === 'fail').map(c => `${c.label}: ${c.detail}`);
+      throw new RenderError(`Rendered output failed FFprobe verification: ${reasons.join('; ')}`, 500, 'VERIFY_FAILED');
+    }
 
     return {
       id: deliverableId,
-      name: `${baseName}.mp4`,
+      name: `${baseName}${spec.extension}`,
       version: `EDL v${edl.version} (#${edl.edlHash})`,
       edlVersion: edl.version,
       edlHash: edl.edlHash,
+      outputFormat: spec.id,
+      container: verification.formatName ?? spec.muxer,
+      mimeType: spec.mimeType,
+      hasVideo: !isAudioOnly,
+      hasAudio: Boolean(plan.hasAudio),
+      audioCodec: verification.audioCodec ?? plan.expectedOutput?.audioCodec ?? null,
+      audioSampleRate: verification.sampleRate ?? plan.expectedOutput?.audioRate ?? null,
+      audioChannels: verification.channels ?? plan.expectedOutput?.audioCh ?? null,
+      audioBitDepth: isAudioOnly && spec.id === 'wav' ? options.audioBitDepth : null,
+      audioBitrate: isAudioOnly && spec.id === 'm4a' ? options.audioBitrate : null,
       compositionMode: plan.compositionMode,
       compositionMetadata: {
         output: plan.expectedOutput,
@@ -1321,16 +1614,63 @@ async function verifyRenderedOutput(filePath, plan, ffprobeBin = 'ffprobe') {
   const probe = JSON.parse(stdout);
   const vStream = (probe.streams ?? []).find(s => s.codec_type === 'video');
   const aStream = (probe.streams ?? []).find(s => s.codec_type === 'audio');
+  const formatName = probe.format?.format_name ?? null;
   const sizeBytes = Number(probe.format?.size ?? 0);
   const durationSeconds = Number(probe.format?.duration ?? 0);
   const durDelta = Math.abs(durationSeconds - plan.totalDurationSeconds);
   const expected = plan.expectedOutput;
 
+  if (plan.hasVideo === false) {
+    const isWav = plan.outputFormat === 'wav';
+    const expectedFmtOk = isWav
+      ? typeof formatName === 'string' && formatName.split(',').includes('wav')
+      : typeof formatName === 'string' && (formatName.includes('m4a') || formatName.includes('mp4') || formatName.includes('mov'));
+    const expectedCodec = expected.audioCodec;
+    const checks = [
+      {
+        label: 'Container & file non-empty',
+        status: sizeBytes > 0 && expectedFmtOk ? 'pass' : 'fail',
+        detail: `${formatName ?? 'unknown'} · ${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`
+      },
+      {
+        label: 'No video stream in audio-only export',
+        status: !vStream ? 'pass' : 'fail',
+        detail: !vStream ? 'Confirmed 0 video streams.' : `Unexpected video stream present (${vStream.codec_name}).`
+      },
+      {
+        label: 'Audio codec, sample rate & channels',
+        status:
+          aStream?.codec_name === expectedCodec &&
+          Number(aStream?.sample_rate) === expected.audioRate &&
+          Number(aStream?.channels) === expected.audioCh
+            ? 'pass'
+            : 'fail',
+        detail: `${aStream?.codec_name ?? '?'} ${aStream?.sample_rate ?? '?'} Hz ${aStream?.channels ?? '?'} ch (${aStream?.channel_layout ?? '?'})`
+      },
+      {
+        label: 'Timeline duration match',
+        status: durDelta <= (isWav ? 0.15 : 0.25) ? 'pass' : 'warn',
+        detail: `actual ${durationSeconds.toFixed(3)}s vs planned ${plan.totalDurationSeconds.toFixed(3)}s (delta ${durDelta.toFixed(3)}s)`
+      }
+    ];
+    return {
+      formatName,
+      sizeBytes,
+      durationSeconds,
+      resolution: null,
+      pixelFormat: null,
+      audioCodec: aStream?.codec_name ?? null,
+      sampleRate: aStream?.sample_rate ? Number(aStream.sample_rate) : null,
+      channels: aStream?.channels ? Number(aStream.channels) : null,
+      checks
+    };
+  }
+
   const checks = [
     {
       label: 'Container & file non-empty',
       status: sizeBytes > 0 ? 'pass' : 'fail',
-      detail: `${probe.format?.format_name ?? 'mp4'} · ${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`
+      detail: `${formatName ?? 'mp4'} · ${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`
     },
     {
       label: 'Video codec, resolution & yuv420p',
@@ -1366,10 +1706,14 @@ async function verifyRenderedOutput(filePath, plan, ffprobeBin = 'ffprobe') {
   }
 
   return {
+    formatName,
     sizeBytes,
     durationSeconds,
     resolution: vStream ? `${vStream.width}×${vStream.height}` : null,
     pixelFormat: vStream?.pix_fmt ?? null,
+    audioCodec: aStream?.codec_name ?? null,
+    sampleRate: aStream?.sample_rate ? Number(aStream.sample_rate) : null,
+    channels: aStream?.channels ? Number(aStream.channels) : null,
     checks
   };
 }

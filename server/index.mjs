@@ -911,7 +911,7 @@ const server = http.createServer(async (req, res) => {
           edlHash: body?.edlHash
         };
         try {
-          await validateExecutionRequest(project, binding);
+          await validateExecutionRequest(project, binding, options);
         } catch (valErr) {
           await appendAuditEvent(workspace, {
             eventType: 'execution.rejected',
@@ -1742,17 +1742,21 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, result);
     }
 
-    const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/video$/);
+    const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/(video|media)$/);
     if ((req.method === 'GET' || req.method === 'HEAD') && deliverableVideoMatch) {
       const deliverableId = decodeURIComponent(deliverableVideoMatch[1]);
       const deliverable = (project.deliverables ?? []).find(d => d.id === deliverableId);
       if (!deliverable) return send(res, 404, { error: 'Deliverable not found.' });
       const safePath = resolveSafeWorkspacePath(workspace, deliverable.outputPath);
-      if (!safePath) return send(res, 404, { error: 'Deliverable video path is unavailable.' });
+      if (!safePath) return send(res, 404, { error: 'Deliverable path is unavailable.' });
+      const ext = path.extname(safePath).toLowerCase();
+      const mimeType =
+        deliverable.mimeType ||
+        (ext === '.wav' ? 'audio/wav' : ext === '.m4a' ? 'audio/mp4' : 'video/mp4');
       try {
-        await streamLocalFileWithRange(req, res, safePath, 'video/mp4');
+        await streamLocalFileWithRange(req, res, safePath, mimeType);
       } catch (streamErr) {
-        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Deliverable video file is missing on disk.' });
+        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Deliverable file is missing on disk.' });
         throw streamErr;
       }
       return;

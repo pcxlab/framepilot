@@ -192,7 +192,12 @@ export type PlanHistoryEntry = {
   stats?: AgentPlanStats;
 };
 
+export type OutputFormat = 'mp4' | 'wav' | 'm4a';
+
 export type RenderOptions = {
+  outputFormat?: OutputFormat;
+  audioOnlyExtract?: boolean;
+  audioBitDepth?: 16 | 24;
   normalizeAudio?: boolean;
   targetLufs?: number;
   targetTruePeak?: number;
@@ -483,7 +488,17 @@ export type Deliverable = {
   version?: string;
   edlVersion?: number;
   edlHash?: string;
-  compositionMode?: 'continuous-base' | 'multi-segment';
+  outputFormat?: OutputFormat;
+  container?: string | null;
+  mimeType?: string | null;
+  hasVideo?: boolean;
+  hasAudio?: boolean;
+  audioCodec?: string | null;
+  audioSampleRate?: number | null;
+  audioChannels?: number | null;
+  audioBitDepth?: number | null;
+  audioBitrate?: string | null;
+  compositionMode?: string;
   status: 'ready' | 'rendering' | 'failed' | 'queued';
   progress?: number;
   createdAt: string;
