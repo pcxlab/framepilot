@@ -17,13 +17,19 @@ import {
   computeIntelligenceOverview,
   filterRecommendations,
   filterTranscriptSegments,
+  findMatchingEdlSegments,
+  findProposalsForRecommendation,
   fmtTimecode,
   formatExecutionModeLabel,
   formatIntelComponentStatus,
   formatIntelJobStatus,
+  formatProposalStatusBadge,
   formatSyncProvenanceLabel,
   getProposalSafetyState,
-  summarizeRecommendationSafety
+  summarizeRecommendationSafety,
+  type EditingIntelligenceFocusTarget,
+  type EdlRangeFocusTarget,
+  type IntelTabKey
 } from '../intelligencePresentation';
 import { fmtRelativeTime } from '../format';
 import {
@@ -37,11 +43,16 @@ import {
   SparkIcon
 } from './Icons';
 
-type IntelTab = 'overview' | 'transcript' | 'visual' | 'audio' | 'recommendations' | 'proposals';
+type IntelTab = IntelTabKey;
 
 type IntelligenceViewProps = {
   project: Project;
   edl: EdlDocument | null;
+  initialTab?: IntelTabKey;
+  focusTarget?: EditingIntelligenceFocusTarget | null;
+  onTabChange?: (tab: IntelTabKey) => void;
+  onFocusConsumed?: () => void;
+  onInspectEdlRange?: (range: EdlRangeFocusTarget) => void;
   onProjectUpdated: () => Promise<void>;
   onGoToEdl: () => void;
   onGoToDeliverables: () => void;
@@ -50,11 +61,31 @@ type IntelligenceViewProps = {
 export function IntelligenceView({
   project,
   edl,
+  initialTab = 'overview',
+  focusTarget = null,
+  onTabChange,
+  onFocusConsumed,
+  onInspectEdlRange,
   onProjectUpdated,
   onGoToEdl,
   onGoToDeliverables
 }: IntelligenceViewProps) {
-  const [tab, setTab] = useState<IntelTab>('overview');
+  const [tab, setTabState] = useState<IntelTab>(initialTab);
+  const [highlightedRecId, setHighlightedRecId] = useState<string | null>(focusTarget?.recId ?? null);
+  const [highlightedProposalId, setHighlightedProposalId] = useState<string | null>(focusTarget?.proposalId ?? null);
+
+  function setTab(next: IntelTab) {
+    setTabState(next);
+    onTabChange?.(next);
+  }
+
+  useEffect(() => {
+    if (!focusTarget) return;
+    if (focusTarget.tab) setTabState(focusTarget.tab);
+    if (focusTarget.recId) setHighlightedRecId(focusTarget.recId);
+    if (focusTarget.proposalId) setHighlightedProposalId(focusTarget.proposalId);
+    onFocusConsumed?.();
+  }, [focusTarget, onFocusConsumed]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1283,7 +1314,7 @@ export function IntelligenceView({
           <div className="panel-head-inline">
             <div className="panel-head-title">
               <h2>Editing Recommendations</h2>
-              <span className="mono-meta">{filteredRecs.length} shown · Advisory only — does not alter the timeline</span>
+              <span className="mono-meta">{filteredRecs.length} shown · Advisory review only — never modifies the active EDL</span>
             </div>
             <div className="intel-actions-row">
               <button
@@ -1383,8 +1414,11 @@ export function IntelligenceView({
                 const expanded = expandedEvidenceId === rec.id;
                 const execInfo = formatExecutionModeLabel(rec);
                 const safetyTags = summarizeRecommendationSafety(rec);
+                const linkedProposals = findProposalsForRecommendation(proposals, rec.id);
+                const matchingSegments = findMatchingEdlSegments(edl, rec.startTime, rec.endTime);
+                const isRecFocused = highlightedRecId === rec.id;
                 return (
-                  <article key={rec.id} className={`intel-rec-card ${selected ? 'is-selected' : ''}`}>
+                  <article key={rec.id} className={`intel-rec-card ${selected ? 'is-selected' : ''} ${isRecFocused ? 'is-focused' : ''}`}>
                     <div className="intel-rec-head">
                       <label className="intel-rec-select">
                         <input
@@ -1420,6 +1454,24 @@ export function IntelligenceView({
                         <span className="mini-pill pill-muted" title={`Confidence basis: ${rec.confidence.basis}`}>
                           conf: {rec.confidence.score !== null ? `${Math.round(rec.confidence.score * 100)}%` : rec.confidence.level}
                         </span>
+                        {linkedProposals.length > 0 && (() => {
+                          const latest = linkedProposals[0];
+                          const latestSafety = getProposalSafetyState(latest, currentEdlHash, currentEdlVersion);
+                          const badge = formatProposalStatusBadge(latest, latestSafety);
+                          return (
+                            <button
+                              type="button"
+                              className={`mini-pill ${badge.isStale || latest.status === 'rejected' ? 'pill-warn' : 'pill-selected'}`}
+                              title={`Jump to proposal ${latest.proposalId.slice(0, 8)}`}
+                              onClick={() => {
+                                setHighlightedProposalId(latest.proposalId);
+                                setTab('proposals');
+                              }}
+                            >
+                              Proposal: {badge.label}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           className="intel-ts-btn"
@@ -1456,6 +1508,28 @@ export function IntelligenceView({
                         {' '}· autoApply: false
                       </span>
                       <div className="intel-actions-row">
+                        {onInspectEdlRange && edl && rec.startTime !== null && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            title={
+                              matchingSegments.length > 0
+                                ? `Inspect on EDL Plan (${matchingSegments.map(s => s.id).join(', ')})`
+                                : 'Open EDL Plan at this range'
+                            }
+                            onClick={() =>
+                              onInspectEdlRange({
+                                startSeconds: rec.startTime!,
+                                endSeconds: rec.endTime ?? rec.startTime!,
+                                label: rec.title,
+                                source: 'recommendation',
+                                refId: rec.id
+                              })
+                            }
+                          >
+                            Inspect on EDL{matchingSegments.length > 0 ? ` (${matchingSegments.length})` : ''}
+                          </button>
+                        )}
                         {rec.status !== 'reviewed' && (
                           <button
                             type="button"
@@ -1539,6 +1613,9 @@ export function IntelligenceView({
               Current EDL: {edl ? `v${edl.version} (#${edl.edlHash})` : 'None'}
             </span>
           </div>
+          <p className="mono-meta intel-workflow-hint">
+            Separate steps: 1) Recommendation review (advisory) → 2) Proposal approval (bound to base EDL version &amp; hash) → 3) Apply (creates pending vN+1; never auto-approves).
+          </p>
 
           {proposals.length === 0 ? (
             <div className="empty-state">
@@ -1550,12 +1627,14 @@ export function IntelligenceView({
             <div className="intel-list">
               {proposals.map(prop => {
                 const safety = getProposalSafetyState(prop, currentEdlHash, currentEdlVersion);
+                const statusBadge = formatProposalStatusBadge(prop, safety);
+                const isPropFocused = highlightedProposalId === prop.proposalId;
                 const baseVersionLabel =
                   typeof prop.baseEdl?.version === 'number' && Number.isInteger(prop.baseEdl.version) && prop.baseEdl.version >= 0
                     ? `v${prop.baseEdl.version}`
                     : 'v(missing)';
                 return (
-                  <article key={prop.proposalId} className={`intel-rec-card ${safety.isStale ? 'is-stale' : ''}`}>
+                  <article key={prop.proposalId} className={`intel-rec-card ${safety.isStale ? 'is-stale' : ''} ${isPropFocused ? 'is-focused' : ''}`}>
                     <div className="intel-rec-head">
                       <div>
                         <strong>Proposal {prop.proposalId.slice(0, 8)}</strong>
@@ -1563,8 +1642,8 @@ export function IntelligenceView({
                           {' '}· Base {baseVersionLabel} (#{prop.baseEdl.edlHash}) → Proposed v{prop.proposedEdl.version} (#{prop.proposedEdl.edlHash})
                         </span>
                       </div>
-                      <span className={`state-tag tag-${prop.status === 'approved' || prop.status === 'applied' ? 'complete' : prop.status === 'rejected' ? 'rejected' : 'needs_input'}`}>
-                        {prop.status.toUpperCase()}
+                      <span className={`state-tag ${statusBadge.tagClass}`}>
+                        {statusBadge.label}
                       </span>
                     </div>
 
@@ -1580,7 +1659,11 @@ export function IntelligenceView({
                     )}
 
                     <div className="intel-evidence-box">
-                      {prop.operations.map(op => (
+                      {prop.operations.map(op => {
+                        const opStart = op.target?.timelineStartSeconds;
+                        const opEnd = op.target?.timelineEndSeconds;
+                        const opSegments = findMatchingEdlSegments(edl, opStart, opEnd);
+                        return (
                         <div key={op.id} className="intel-proposal-op">
                           <div className="intel-proposal-op-head">
                             <strong>{op.actionType}</strong>
@@ -1589,6 +1672,23 @@ export function IntelligenceView({
                               <span className={`mini-pill ${op.visualActivityAssessment.trimEligible ? 'pill-selected' : 'pill-warn'}`}>
                                 {op.visualActivityAssessment.classification.replace(/_/g, ' ')}
                               </span>
+                            )}
+                            {onInspectEdlRange && edl && typeof opStart === 'number' && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                onClick={() =>
+                                  onInspectEdlRange({
+                                    startSeconds: opStart,
+                                    endSeconds: typeof opEnd === 'number' ? opEnd : opStart,
+                                    label: `${op.actionType} (${op.recommendationId})`,
+                                    source: 'proposal',
+                                    refId: prop.proposalId
+                                  })
+                                }
+                              >
+                                Inspect on EDL{opSegments.length > 0 ? ` (${opSegments.map(s => s.id).join(', ')})` : ''}
+                              </button>
                             )}
                           </div>
                           <div className="intel-proposal-op-line">{op.description}</div>
@@ -1622,7 +1722,8 @@ export function IntelligenceView({
                             <div className="intel-proposal-op-line">Review guidance: {op.reviewGuidance}</div>
                           )}
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     {prop.status === 'applied' && prop.applied && (
@@ -1662,7 +1763,7 @@ export function IntelligenceView({
                           type="button"
                           className="btn btn-primary btn-xs"
                           disabled={busyAction || !safety.canApply}
-                          title={`Creates pending EDL v${(edl?.version ?? prop.baseEdl.version) + 1} without modifying v${prop.baseEdl.version}.`}
+                          title={`Creates pending EDL v${(edl?.version ?? (typeof prop.baseEdl?.version === 'number' ? prop.baseEdl.version : 0)) + 1} without modifying ${baseVersionLabel}.`}
                           onClick={() => void handleApplyProposal(prop)}
                         >
                           Apply Approved Proposal (New v{(edl?.version ?? prop.baseEdl.version) + 1})

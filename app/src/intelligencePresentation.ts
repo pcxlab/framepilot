@@ -694,3 +694,201 @@ export function buildIntelSourceRows(intelligence: IntelligenceDocument | null |
 
   return rows;
 }
+
+export type IntelTabKey = 'overview' | 'transcript' | 'visual' | 'audio' | 'recommendations' | 'proposals';
+
+export type EditingIntelligenceFocusTarget = {
+  tab?: IntelTabKey;
+  proposalId?: string;
+  recId?: string;
+};
+
+export type EdlRangeFocusTarget = {
+  startSeconds: number;
+  endSeconds: number;
+  label: string;
+  source: 'recommendation' | 'proposal';
+  refId: string;
+};
+
+/**
+ * Returns EDL segments overlapping `[startSeconds, endSeconds]` using the existing
+ * EDL segment timeline without creating a competing timeline model.
+ */
+export function findMatchingEdlSegments(
+  edl: EdlDocument | null | undefined,
+  startSeconds: number | null | undefined,
+  endSeconds?: number | null
+) {
+  if (!edl?.segments?.length || typeof startSeconds !== 'number' || !Number.isFinite(startSeconds)) {
+    return [];
+  }
+  const s = Math.max(0, startSeconds);
+  const e =
+    typeof endSeconds === 'number' && Number.isFinite(endSeconds) && endSeconds >= s
+      ? endSeconds
+      : s;
+  return edl.segments.filter(seg => {
+    if (s === e) return s >= seg.timelineIn && s <= seg.timelineOut;
+    return seg.timelineOut > s && seg.timelineIn < e;
+  });
+}
+
+/**
+ * Finds proposals that reference a given recommendation ID, newest first.
+ */
+export function findProposalsForRecommendation(
+  proposals: ProposedEdlDocument[],
+  recId: string
+): ProposedEdlDocument[] {
+  if (!recId || !Array.isArray(proposals)) return [];
+  return proposals
+    .filter(
+      p =>
+        (Array.isArray(p.approvedRecommendationIds) && p.approvedRecommendationIds.includes(recId)) ||
+        (Array.isArray(p.operations) && p.operations.some(op => op.recommendationId === recId))
+    )
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+
+/**
+ * Clear, consistent proposal lifecycle label including staleness (version or hash mismatch).
+ */
+export function formatProposalStatusBadge(
+  proposal: ProposedEdlDocument,
+  safety: ReturnType<typeof getProposalSafetyState>
+): { label: string; tagClass: string; isStale: boolean } {
+  if (proposal.status === 'applied') {
+    return { label: 'APPLIED', tagClass: 'tag-complete', isStale: false };
+  }
+  if (safety.isStale) {
+    const prior =
+      proposal.status === 'approved'
+        ? 'WAS APPROVED'
+        : proposal.status === 'rejected'
+          ? 'WAS REJECTED'
+          : 'WAS PENDING';
+    return { label: `STALE · ${prior}`, tagClass: 'tag-rejected', isStale: true };
+  }
+  if (proposal.status === 'approved') {
+    return { label: 'APPROVED', tagClass: 'tag-complete', isStale: false };
+  }
+  if (proposal.status === 'rejected') {
+    return { label: 'REJECTED', tagClass: 'tag-rejected', isStale: false };
+  }
+  return { label: 'PENDING REVIEW', tagClass: 'tag-needs_input', isStale: false };
+}
+
+export type EditingIntelligenceSummary = {
+  analysisStatus: 'not_run' | 'complete' | 'partial' | 'failed' | 'stale' | 'no_audio';
+  analysisLabel: string;
+  analysisTone: IntelDisplayTone;
+  languageWarning: string | null;
+  recEnabled: boolean;
+  recTotal: number;
+  recPending: number;
+  recReviewed: number;
+  recDismissed: number;
+  proposalTotal: number;
+  proposalPending: number;
+  proposalApproved: number;
+  proposalStale: number;
+  proposalRejected: number;
+  proposalApplied: number;
+};
+
+/**
+ * Compact, grounded summary of intelligence, recommendations, and proposals
+ * for display inside the EDL editing view without duplicating backend logic.
+ */
+export function buildEditingIntelligenceSummary(input: {
+  intelligence: IntelligenceDocument | null;
+  recommendations: EngineRecommendation[];
+  proposals: ProposedEdlDocument[];
+  currentEdlHash: string | null | undefined;
+  currentEdlVersion: number | null | undefined;
+  recEnabled: boolean;
+}): EditingIntelligenceSummary {
+  const { intelligence, recommendations, proposals, currentEdlHash, currentEdlVersion, recEnabled } = input;
+  const va = intelligence?.visualAnalysis ?? null;
+  const hasAny = Boolean(intelligence);
+  const isStale = Boolean(intelligence?.stale || va?.stale);
+  const isFailed =
+    intelligence?.status === 'failed' ||
+    (intelligence?.silence?.status === 'failed' && intelligence?.transcription?.status === 'failed');
+  const isPartial =
+    intelligence?.status === 'partial' ||
+    va?.status === 'partial' ||
+    intelligence?.silence?.status === 'failed' ||
+    intelligence?.transcription?.status === 'failed' ||
+    va?.status === 'failed';
+
+  let analysisStatus: EditingIntelligenceSummary['analysisStatus'] = 'not_run';
+  let analysisLabel = 'Not run';
+  let analysisTone: IntelDisplayTone = 'neutral';
+
+  if (hasAny) {
+    if (isStale) {
+      analysisStatus = 'stale';
+      analysisLabel = 'Stale';
+      analysisTone = 'warn';
+    } else if (intelligence?.status === 'no_audio' && !va) {
+      analysisStatus = 'no_audio';
+      analysisLabel = 'No audio';
+      analysisTone = 'muted';
+    } else if (isFailed) {
+      analysisStatus = 'failed';
+      analysisLabel = 'Failed';
+      analysisTone = 'error';
+    } else if (isPartial) {
+      analysisStatus = 'partial';
+      analysisLabel = 'Partial';
+      analysisTone = 'warn';
+    } else {
+      analysisStatus = 'complete';
+      analysisLabel = 'Complete';
+      analysisTone = 'ok';
+    }
+  }
+
+  let recPending = 0;
+  let recReviewed = 0;
+  let recDismissed = 0;
+  for (const r of recommendations) {
+    if (r.status === 'reviewed') recReviewed++;
+    else if (r.status === 'dismissed') recDismissed++;
+    else recPending++;
+  }
+
+  let proposalPending = 0;
+  let proposalApproved = 0;
+  let proposalStale = 0;
+  let proposalRejected = 0;
+  let proposalApplied = 0;
+  for (const p of proposals) {
+    const safety = getProposalSafetyState(p, currentEdlHash, currentEdlVersion);
+    if (p.status === 'applied') proposalApplied++;
+    else if (safety.isStale) proposalStale++;
+    else if (p.status === 'approved') proposalApproved++;
+    else if (p.status === 'rejected') proposalRejected++;
+    else proposalPending++;
+  }
+
+  return {
+    analysisStatus,
+    analysisLabel,
+    analysisTone,
+    languageWarning: intelligence?.transcription?.languageCompatibility?.warning ?? null,
+    recEnabled,
+    recTotal: recommendations.length,
+    recPending,
+    recReviewed,
+    recDismissed,
+    proposalTotal: proposals.length,
+    proposalPending,
+    proposalApproved,
+    proposalStale,
+    proposalRejected,
+    proposalApplied
+  };
+}

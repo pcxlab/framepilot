@@ -2528,6 +2528,51 @@ label.upload-trigger:focus-within {
   display: block;
   overflow-wrap: anywhere;
 }
+.intel-workflow-hint {
+  margin-bottom: 10px;
+}
+.edl-intel-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+}
+.edl-intel-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+.edl-intel-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.edl-focus-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft, rgba(163, 230, 53, 0.08));
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.edl-segment-card.is-focused,
+.intel-rec-card.is-focused {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
 .intel-proposal-actions {
   display: flex;
   align-items: center;

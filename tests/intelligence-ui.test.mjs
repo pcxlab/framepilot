@@ -5,13 +5,17 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildAppliedHistoryRows,
+  buildEditingIntelligenceSummary,
   buildIntelSourceRows,
   computeIntelligenceOverview,
   filterRecommendations,
   filterTranscriptSegments,
+  findMatchingEdlSegments,
+  findProposalsForRecommendation,
   fmtTimecode,
   formatIntelComponentStatus,
   formatIntelJobStatus,
+  formatProposalStatusBadge,
   formatSyncProvenanceLabel,
   getProposalSafetyState
 } from '../app/src/intelligencePresentation.ts';
@@ -523,4 +527,141 @@ test('IntelligenceView wires all Stage 2 helpers, project-switch guards, busyOth
   assert.ok(viewSrc.includes('canRetryCurrentJob'));
   assert.ok(viewSrc.includes('jobDisplay.canCancel'));
   assert.ok(viewSrc.includes('jobDisplay.canRetry'));
+});
+
+test('Milestone 6: editing-intelligence helpers map EDL segments, link proposals, label stale states, and summarize honestly', () => {
+  const edl = {
+    version: 14,
+    edlHash: 'hash14',
+    segments: [
+      { id: 'seg-1', timelineIn: 0, timelineOut: 5 },
+      { id: 'seg-2', timelineIn: 5, timelineOut: 12 },
+      { id: 'seg-3', timelineIn: 12, timelineOut: 20 }
+    ]
+  };
+  assert.deepEqual(findMatchingEdlSegments(edl, 2, 4).map(s => s.id), ['seg-1']);
+  assert.deepEqual(findMatchingEdlSegments(edl, 4, 8).map(s => s.id), ['seg-1', 'seg-2']);
+  assert.deepEqual(findMatchingEdlSegments(edl, 12, 12).map(s => s.id), ['seg-2', 'seg-3']);
+  assert.deepEqual(findMatchingEdlSegments(edl, 25, 30), []);
+  assert.deepEqual(findMatchingEdlSegments(null, 0, 5), []);
+
+  const proposals = [
+    {
+      proposalId: 'p-old',
+      createdAt: '2027-01-01T10:00:00Z',
+      baseEdl: { version: 13, edlHash: 'hash14', approvalStatus: 'approved' },
+      status: 'approved',
+      approvedRecommendationIds: ['rec-1'],
+      operations: []
+    },
+    {
+      proposalId: 'p-new',
+      createdAt: '2027-01-01T11:00:00Z',
+      baseEdl: { version: 14, edlHash: 'hash14', approvalStatus: 'pending' },
+      status: 'pending_approval',
+      approvedRecommendationIds: [],
+      operations: [{ recommendationId: 'rec-1' }]
+    },
+    {
+      proposalId: 'p-other',
+      createdAt: '2027-01-01T12:00:00Z',
+      baseEdl: { version: 14, edlHash: 'hash14', approvalStatus: 'pending' },
+      status: 'rejected',
+      approvedRecommendationIds: ['rec-2'],
+      operations: []
+    },
+    {
+      proposalId: 'p-applied',
+      createdAt: '2027-01-01T09:00:00Z',
+      baseEdl: { version: 12, edlHash: 'hash12', approvalStatus: 'approved' },
+      status: 'applied',
+      approvedRecommendationIds: ['rec-3'],
+      operations: []
+    }
+  ];
+
+  // Linked proposals sorted newest first
+  assert.deepEqual(findProposalsForRecommendation(proposals, 'rec-1').map(p => p.proposalId), ['p-new', 'p-old']);
+  assert.deepEqual(findProposalsForRecommendation(proposals, 'rec-none'), []);
+
+  // Consistent proposal lifecycle badges (including version-stale with identical hash)
+  assert.equal(formatProposalStatusBadge(proposals[0], getProposalSafetyState(proposals[0], 'hash14', 14)).label, 'STALE · WAS APPROVED');
+  assert.equal(formatProposalStatusBadge(proposals[1], getProposalSafetyState(proposals[1], 'hash14', 14)).label, 'PENDING REVIEW');
+  assert.equal(formatProposalStatusBadge(proposals[2], getProposalSafetyState(proposals[2], 'hash14', 14)).label, 'REJECTED');
+  assert.equal(formatProposalStatusBadge(proposals[3], getProposalSafetyState(proposals[3], 'hash14', 14)).label, 'APPLIED');
+
+  const recs = [
+    { id: 'rec-1', status: 'pending' },
+    { id: 'rec-2', status: 'reviewed' },
+    { id: 'rec-3', status: 'dismissed' }
+  ];
+
+  // Summary keeps recommendation review distinct from proposal states
+  const complete = buildEditingIntelligenceSummary({
+    intelligence: { status: 'complete', stale: false, transcription: { languageCompatibility: { warning: 'English-only model warning' } } },
+    recommendations: recs,
+    proposals,
+    currentEdlHash: 'hash14',
+    currentEdlVersion: 14,
+    recEnabled: true
+  });
+  assert.equal(complete.analysisStatus, 'complete');
+  assert.equal(complete.languageWarning, 'English-only model warning');
+  assert.equal(complete.recPending, 1);
+  assert.equal(complete.recReviewed, 1);
+  assert.equal(complete.recDismissed, 1);
+  assert.equal(complete.proposalPending, 1);
+  assert.equal(complete.proposalStale, 1);
+  assert.equal(complete.proposalRejected, 1);
+  assert.equal(complete.proposalApplied, 1);
+
+  assert.equal(
+    buildEditingIntelligenceSummary({ intelligence: null, recommendations: [], proposals: [], currentEdlHash: 'hash14', currentEdlVersion: 14, recEnabled: false }).analysisStatus,
+    'not_run'
+  );
+  assert.equal(
+    buildEditingIntelligenceSummary({ intelligence: { status: 'partial' }, recommendations: [], proposals: [], currentEdlHash: 'hash14', currentEdlVersion: 14, recEnabled: true }).analysisStatus,
+    'partial'
+  );
+  assert.equal(
+    buildEditingIntelligenceSummary({ intelligence: { status: 'failed' }, recommendations: [], proposals: [], currentEdlHash: 'hash14', currentEdlVersion: 14, recEnabled: true }).analysisStatus,
+    'failed'
+  );
+  assert.equal(
+    buildEditingIntelligenceSummary({ intelligence: { status: 'complete', stale: true }, recommendations: [], proposals: [], currentEdlHash: 'hash14', currentEdlVersion: 14, recEnabled: true }).analysisStatus,
+    'stale'
+  );
+});
+
+test('Milestone 6: EdlView, IntelligenceView, and App wire cohesive editing-to-intelligence navigation without duplicating state', async () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const [appSrc, edlSrc, intelSrc] = await Promise.all([
+    fs.readFile(path.join(rootDir, 'app', 'src', 'App.tsx'), 'utf8'),
+    fs.readFile(path.join(rootDir, 'app', 'src', 'components', 'EdlView.tsx'), 'utf8'),
+    fs.readFile(path.join(rootDir, 'app', 'src', 'components', 'IntelligenceView.tsx'), 'utf8')
+  ]);
+
+  // App preserves focus/tab within active project and clears on project switch/create
+  assert.ok(appSrc.includes('lastIntelTab'));
+  assert.ok(appSrc.includes('intelFocus'));
+  assert.ok(appSrc.includes('edlFocus'));
+  assert.ok(appSrc.includes('onInspectEdlRange'));
+  assert.ok(appSrc.includes('onGoToIntelligence'));
+
+  // EdlView surfaces intelligence entry point, compact status strip, timeline focus banner, and sync provenance
+  assert.ok(edlSrc.includes('buildEditingIntelligenceSummary'));
+  assert.ok(edlSrc.includes('findMatchingEdlSegments'));
+  assert.ok(edlSrc.includes('formatSyncProvenanceLabel'));
+  assert.ok(edlSrc.includes('edl-intel-strip'));
+  assert.ok(edlSrc.includes('edl-focus-banner'));
+  assert.ok(edlSrc.includes('English-only model warning'));
+
+  // IntelligenceView links recommendations -> proposals -> EDL and keeps the 3 lifecycle steps distinct
+  assert.ok(intelSrc.includes('findProposalsForRecommendation'));
+  assert.ok(intelSrc.includes('formatProposalStatusBadge'));
+  assert.ok(intelSrc.includes('findMatchingEdlSegments'));
+  assert.ok(intelSrc.includes('Inspect on EDL'));
+  assert.ok(intelSrc.includes('getProposalSafetyState(prop, currentEdlHash, currentEdlVersion)'));
+  assert.match(intelSrc, /Separate steps: 1\) Recommendation review/i);
+  assert.match(intelSrc, /never modifies the active EDL/i);
 });

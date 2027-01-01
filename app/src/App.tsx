@@ -25,6 +25,11 @@ import { EdlView } from './components/EdlView';
 import { IntelligenceView } from './components/IntelligenceView';
 import { DeliverablesView } from './components/DeliverablesView';
 import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
+import type {
+  EditingIntelligenceFocusTarget,
+  EdlRangeFocusTarget,
+  IntelTabKey
+} from './intelligencePresentation';
 
 export default function App() {
   const [view, setView] = useState<WorkspaceView>('workspace');
@@ -37,6 +42,9 @@ export default function App() {
   const [syncRunning, setSyncRunning] = useState(false);
   const [renderJob, setRenderJob] = useState<RenderJobStatus | null>(null);
   const [startingRender, setStartingRender] = useState(false);
+  const [lastIntelTab, setLastIntelTab] = useState<IntelTabKey>('overview');
+  const [intelFocus, setIntelFocus] = useState<EditingIntelligenceFocusTarget | null>(null);
+  const [edlFocus, setEdlFocus] = useState<EdlRangeFocusTarget | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   const renderPollFailuresRef = useRef(0);
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -124,6 +132,9 @@ export default function App() {
       setSync(created.sync ?? null);
       setEdl(null);
       setEffectiveReference(null);
+      setLastIntelTab('overview');
+      setIntelFocus(null);
+      setEdlFocus(null);
       setDraftName(created.name);
       await Promise.all([refreshProjectsList(), refreshSync()]);
       setView('workspace');
@@ -143,6 +154,9 @@ export default function App() {
       setRenderJob(null);
       setProject(loaded);
       setPlan(loaded.agentState?.lastPlan ?? null);
+      setLastIntelTab('overview');
+      setIntelFocus(null);
+      setEdlFocus(null);
       setDraftName(loaded.name);
       await Promise.all([refreshProjectsList(), refreshSync()]);
       setView('workspace');
@@ -603,16 +617,31 @@ export default function App() {
             project={project}
             edl={edl}
             busy={busy}
+            edlFocus={edlFocus}
+            onClearEdlFocus={() => setEdlFocus(null)}
             onGenerateEdl={handleGenerateEdl}
             onUpdateEdl={handleUpdateEdl}
             onDecideApproval={handleDecideEdlApproval}
             onGoToSync={() => setView('sync')}
             onGoToWorkspace={() => setView('workspace')}
+            onGoToIntelligence={target => {
+              if (target?.tab) setLastIntelTab(target.tab);
+              setIntelFocus(target ?? { tab: lastIntelTab });
+              setView('intelligence');
+            }}
           />
         ) : view === 'intelligence' && project ? (
           <IntelligenceView
             project={project}
             edl={edl}
+            initialTab={intelFocus?.tab ?? lastIntelTab}
+            focusTarget={intelFocus}
+            onTabChange={nextTab => setLastIntelTab(nextTab)}
+            onFocusConsumed={() => setIntelFocus(null)}
+            onInspectEdlRange={range => {
+              setEdlFocus(range);
+              setView('edl');
+            }}
             onProjectUpdated={async () => {
               const refreshed = await api.getProject();
               setProject(refreshed);

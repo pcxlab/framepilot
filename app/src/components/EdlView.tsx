@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
 import type {
   EdlDocument,
   EdlGapFallback,
@@ -8,9 +9,19 @@ import type {
   EdlPipShape,
   EdlPresenterMode,
   EdlTransitionStyle,
-  Project
+  EngineRecommendation,
+  IntelligenceDocument,
+  Project,
+  ProposedEdlDocument
 } from '../types';
 import { fmtDuration, fmtRelativeTime } from '../format';
+import {
+  buildEditingIntelligenceSummary,
+  findMatchingEdlSegments,
+  formatSyncProvenanceLabel,
+  type EditingIntelligenceFocusTarget,
+  type EdlRangeFocusTarget
+} from '../intelligencePresentation';
 import {
   AlertIcon,
   CheckIcon,
@@ -27,11 +38,14 @@ type EdlViewProps = {
   project: Project;
   edl: EdlDocument | null;
   busy: boolean;
+  edlFocus?: EdlRangeFocusTarget | null;
+  onClearEdlFocus?: () => void;
   onGenerateEdl: (payload?: { instruction?: string; resetOverrides?: boolean }) => Promise<void>;
   onUpdateEdl: (overrides: EdlOverrides) => Promise<void>;
   onDecideApproval: (decision: 'approved' | 'rejected', note?: string | null) => Promise<void>;
   onGoToSync: () => void;
   onGoToWorkspace: () => void;
+  onGoToIntelligence?: (target?: EditingIntelligenceFocusTarget) => void;
 };
 
 function fmtTimecode(sec: number | null | undefined): string {
@@ -52,16 +66,97 @@ export function EdlView({
   project,
   edl,
   busy,
+  edlFocus = null,
+  onClearEdlFocus,
   onGenerateEdl,
   onUpdateEdl,
   onDecideApproval,
   onGoToSync,
-  onGoToWorkspace
+  onGoToWorkspace,
+  onGoToIntelligence
 }: EdlViewProps) {
   const [showJson, setShowJson] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
   const [borderError, setBorderError] = useState<string | null>(null);
   const [borderColorDraft, setBorderColorDraft] = useState<string | null>(null);
+
+  const [intelState, setIntelState] = useState<{
+    loading: boolean;
+    error: string | null;
+    intelligence: IntelligenceDocument | null;
+    recEnabled: boolean;
+    recommendations: EngineRecommendation[];
+    proposals: ProposedEdlDocument[];
+  }>({
+    loading: true,
+    error: null,
+    intelligence: null,
+    recEnabled: false,
+    recommendations: [],
+    proposals: []
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    setIntelState(prev => ({ ...prev, loading: true, error: null }));
+    async function loadIntelSummary() {
+      try {
+        const [intelRes, recStatus, propRes] = await Promise.all([
+          api.getIntelligence(),
+          api.getRecommendStatus(),
+          api.getProposals()
+        ]);
+        const recsRes = recStatus.enabled
+          ? await api.getRecommendations()
+          : { recommendations: [] as EngineRecommendation[] };
+        if (cancelled) return;
+        setIntelState({
+          loading: false,
+          error: null,
+          intelligence: intelRes.intelligence,
+          recEnabled: Boolean(recStatus.enabled),
+          recommendations: recsRes.recommendations ?? [],
+          proposals: propRes.proposals ?? []
+        });
+      } catch (err) {
+        if (cancelled) return;
+        setIntelState(prev => ({
+          ...prev,
+          loading: false,
+          error: (err as Error).message || 'Could not load intelligence status.'
+        }));
+      }
+    }
+    void loadIntelSummary();
+    return () => {
+      cancelled = true;
+    };
+  }, [project.id, edl?.version, edl?.edlHash]);
+
+  const intelSummary = useMemo(
+    () =>
+      buildEditingIntelligenceSummary({
+        intelligence: intelState.intelligence,
+        recommendations: intelState.recommendations,
+        proposals: intelState.proposals,
+        currentEdlHash: edl?.edlHash ?? null,
+        currentEdlVersion: edl?.version ?? null,
+        recEnabled: intelState.recEnabled
+      }),
+    [intelState, edl?.edlHash, edl?.version]
+  );
+
+  const focusedSegmentIds = useMemo(() => {
+    if (!edlFocus) return new Set<string>();
+    return new Set(findMatchingEdlSegments(edl, edlFocus.startSeconds, edlFocus.endSeconds).map(s => s.id));
+  }, [edl, edlFocus]);
+
+  const focusedSegRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (edlFocus && focusedSegRef.current) {
+      focusedSegRef.current.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }
+  }, [edlFocus, focusedSegmentIds.size]);
 
   const pipShape: EdlPipShape = edl?.overrides?.pipShape ?? edl?.strategy?.pipShape ?? 'rounded-rect';
   const pipBorder: EdlPipBorder = edl?.overrides?.pipBorder ?? edl?.strategy?.pipBorder ?? {
@@ -137,6 +232,12 @@ export function EdlView({
           <button type="button" className="btn btn-secondary" onClick={onGoToSync}>
             Sync
           </button>
+          {onGoToIntelligence && (
+            <button type="button" className="btn btn-secondary" onClick={() => onGoToIntelligence()}>
+              <SparkIcon size={14} />
+              <span>Intelligence</span>
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-primary"
@@ -267,6 +368,72 @@ export function EdlView({
               </div>
             </div>
           </section>
+
+          {/* Compact Intelligence Context Strip (read-only link to Intelligence workflow) */}
+          {onGoToIntelligence && (
+            <section className="edl-intel-strip" aria-label="Project intelligence status">
+              <div className="edl-intel-strip-main">
+                <span className="stat-label">INTELLIGENCE</span>
+                {intelState.loading ? (
+                  <span className="mono-meta">Checking analysis &amp; proposals…</span>
+                ) : intelState.error ? (
+                  <span className="mono-meta intel-risk-line">Status unavailable: {intelState.error}</span>
+                ) : (
+                  <>
+                    <span
+                      className={`mini-pill ${
+                        intelSummary.analysisTone === 'ok'
+                          ? 'pill-ready'
+                          : intelSummary.analysisTone === 'warn' || intelSummary.analysisTone === 'error'
+                            ? 'pill-warn'
+                            : 'pill-muted'
+                      }`}
+                    >
+                      Analysis: {intelSummary.analysisLabel}
+                    </span>
+                    <span className="mono-meta">
+                      {intelSummary.recEnabled
+                        ? `Recs: ${intelSummary.recPending} pending · ${intelSummary.recReviewed} reviewed`
+                        : 'Recs: disabled (FRAMEPILOT_RECOMMENDATIONS)'}
+                    </span>
+                    <span className="mono-meta">
+                      Proposals: {intelSummary.proposalPending} pending · {intelSummary.proposalApproved} approved
+                      {intelSummary.proposalStale > 0 ? ` · ${intelSummary.proposalStale} stale` : ''}
+                      {intelSummary.proposalApplied > 0 ? ` · ${intelSummary.proposalApplied} applied` : ''}
+                    </span>
+                    {intelSummary.languageWarning && (
+                      <span className="mini-pill pill-warn" title={intelSummary.languageWarning}>
+                        English-only model warning
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+              <div className="edl-intel-strip-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => onGoToIntelligence({ tab: 'recommendations' })}
+                >
+                  Recommendations ({intelSummary.recTotal})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => onGoToIntelligence({ tab: 'proposals' })}
+                >
+                  Proposals ({intelSummary.proposalTotal})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => onGoToIntelligence({ tab: 'overview' })}
+                >
+                  Overview
+                </button>
+              </div>
+            </section>
+          )}
 
           {/* Metrics Row */}
           <div className="sync-summary-metrics">
@@ -558,6 +725,39 @@ export function EdlView({
               </span>
             </div>
 
+            {edlFocus && (
+              <div className="edl-focus-banner" role="status" aria-live="polite">
+                <span>
+                  Inspecting {edlFocus.source} range <strong>{fmtTimecode(edlFocus.startSeconds)} → {fmtTimecode(edlFocus.endSeconds)}</strong> ({edlFocus.label}) ·{' '}
+                  {focusedSegmentIds.size > 0
+                    ? `${focusedSegmentIds.size} overlapping segment(s) highlighted`
+                    : 'no overlapping active EDL segment'}
+                </span>
+                <div className="edl-intel-strip-actions">
+                  {onGoToIntelligence && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      onClick={() =>
+                        onGoToIntelligence(
+                          edlFocus.source === 'proposal'
+                            ? { tab: 'proposals', proposalId: edlFocus.refId }
+                            : { tab: 'recommendations', recId: edlFocus.refId }
+                        )
+                      }
+                    >
+                      Back to {edlFocus.source}
+                    </button>
+                  )}
+                  {onClearEdlFocus && (
+                    <button type="button" className="btn btn-ghost btn-xs" onClick={onClearEdlFocus}>
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {edl.segments.length === 0 ? (
               <div className="empty-state">
                 <LockIcon size={22} className="empty-icon-svg" />
@@ -566,8 +766,17 @@ export function EdlView({
               </div>
             ) : (
               <div className="edl-segment-list">
-                {edl.segments.map(seg => (
-                  <article key={seg.id} className={`edl-segment-card ${seg.warnings.length ? 'has-warning' : ''}`}>
+                {edl.segments.map(seg => {
+                  const isFocused = focusedSegmentIds.has(seg.id);
+                  const isFirstFocused = isFocused && seg.id === edl.segments.find(s => focusedSegmentIds.has(s.id))?.id;
+                  const videoProv = seg.video ? formatSyncProvenanceLabel(seg.video.verificationState ?? seg.video.syncStatus) : null;
+                  const presenterProv = seg.presenter ? formatSyncProvenanceLabel(seg.presenter.verificationState ?? seg.presenter.syncStatus) : null;
+                  return (
+                  <article
+                    key={seg.id}
+                    ref={isFirstFocused ? el => { focusedSegRef.current = el; } : undefined}
+                    className={`edl-segment-card ${seg.warnings.length ? 'has-warning' : ''} ${isFocused ? 'is-focused' : ''}`}
+                  >
                     <div className="edl-seg-head">
                       <div className="edl-seg-title">
                         <span className="seg-idx">#{seg.index}</span>
@@ -605,8 +814,8 @@ export function EdlView({
                         {seg.video ? (
                           <div className="edl-seg-val">
                             <strong>{seg.video.sourceLabel || seg.video.mediaName}</strong>
-                            <span className="mono-meta">
-                              src {fmtTimecode(seg.video.sourceIn)}→{fmtTimecode(seg.video.sourceOut)} · off {fmtOffset(seg.video.offsetSeconds)} · {seg.video.syncStatus}
+                            <span className="mono-meta" title={videoProv?.detail}>
+                              src {fmtTimecode(seg.video.sourceIn)}→{fmtTimecode(seg.video.sourceOut)} · off {fmtOffset(seg.video.offsetSeconds)} · {videoProv?.label ?? seg.video.syncStatus}
                             </span>
                           </div>
                         ) : (
@@ -621,8 +830,8 @@ export function EdlView({
                             <strong>
                               {seg.presenter.visible ? 'Shown' : 'Hidden'} — {seg.presenter.sourceLabel || seg.presenter.mediaName}
                             </strong>
-                            <span className="mono-meta">
-                              {seg.presenter.placement.position} · src {fmtTimecode(seg.presenter.sourceIn)}→{fmtTimecode(seg.presenter.sourceOut)} · {seg.presenter.syncStatus}
+                            <span className="mono-meta" title={presenterProv?.detail}>
+                              {seg.presenter.placement.position} · src {fmtTimecode(seg.presenter.sourceIn)}→{fmtTimecode(seg.presenter.sourceOut)} · {presenterProv?.label ?? seg.presenter.syncStatus}
                             </span>
                           </div>
                         ) : (
@@ -695,7 +904,8 @@ export function EdlView({
                       </div>
                     )}
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
