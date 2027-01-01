@@ -1333,15 +1333,21 @@ export function IntelligenceView({
             </select>
           </div>
 
-          {recUpstreamStatus && (recUpstreamStatus.stale || recUpstreamStatus.partial || recUpstreamStatus.warnings.length > 0) && (
-            <div className="sync-stale-banner" role="status">
-              <AlertIcon size={14} />
-              <span>
-                Upstream analysis warning ({recUpstreamStatus.stale ? 'stale' : ''}{recUpstreamStatus.stale && recUpstreamStatus.partial ? ', ' : ''}{recUpstreamStatus.partial ? 'partial/incomplete' : ''}):{' '}
-                {recUpstreamStatus.warnings.length > 0 ? recUpstreamStatus.warnings.join(' · ') : 'Review upstream audio/visual status before acting on recommendations.'}
-              </span>
-            </div>
-          )}
+          {recUpstreamStatus && (recUpstreamStatus.stale || recUpstreamStatus.partial || recUpstreamStatus.warnings.length > 0) && (() => {
+            const flags = [
+              recUpstreamStatus.stale ? 'stale' : null,
+              recUpstreamStatus.partial ? 'partial/incomplete' : null
+            ].filter(Boolean);
+            return (
+              <div className="sync-stale-banner" role="status">
+                <AlertIcon size={14} />
+                <span>
+                  Upstream analysis warning{flags.length > 0 ? ` (${flags.join(', ')})` : ''}:{' '}
+                  {recUpstreamStatus.warnings.length > 0 ? recUpstreamStatus.warnings.join(' · ') : 'Review upstream audio/visual status before acting on recommendations.'}
+                </span>
+              </div>
+            );
+          })()}
 
           {!recStatus?.enabled ? (
             <div className="empty-state">
@@ -1569,26 +1575,45 @@ export function IntelligenceView({
 
                     <div className="intel-evidence-box">
                       {prop.operations.map(op => (
-                        <div key={op.id} className="mono-meta">
-                          <strong>{op.actionType}</strong> (rec: <code>{op.recommendationId}</code>): {op.description}
-                          {op.visualActivityAssessment && (
-                            <>
-                              {' '}·{' '}
+                        <div key={op.id} className="intel-proposal-op">
+                          <div className="intel-proposal-op-head">
+                            <strong>{op.actionType}</strong>
+                            <span className="mono-meta">rec: <code>{op.recommendationId}</code></span>
+                            {op.visualActivityAssessment && (
                               <span className={`mini-pill ${op.visualActivityAssessment.trimEligible ? 'pill-selected' : 'pill-warn'}`}>
                                 {op.visualActivityAssessment.classification.replace(/_/g, ' ')}
-                              </span>{' '}
-                              <span>({op.visualActivityAssessment.reason})</span>
-                            </>
-                          )}
-                          {op.sourceRange && op.sourceRange.sourceStartSeconds != null && (
-                            <div>
-                              Source range: {fmtTimecode(op.sourceRange.sourceStartSeconds)}→{fmtTimecode(op.sourceRange.sourceEndSeconds)}
-                              {op.confidence ? ` · conf: ${op.confidence.score !== null ? `${Math.round(op.confidence.score * 100)}%` : op.confidence.level} (${op.confidence.basis})` : ''}
+                              </span>
+                            )}
+                          </div>
+                          <div className="intel-proposal-op-line">{op.description}</div>
+                          {op.visualActivityAssessment?.reason && (
+                            <div className="intel-proposal-op-line">
+                              Visual activity: {op.visualActivityAssessment.reason}
                             </div>
                           )}
-                          {op.expectedEffect && <div>Expected effect: {op.expectedEffect}</div>}
+                          {(op.sourceRange?.sourceStartSeconds != null || op.confidence) && (
+                            <div className="intel-proposal-op-line">
+                              {op.sourceRange && op.sourceRange.sourceStartSeconds != null && (
+                                <span>
+                                  Source range: {fmtTimecode(op.sourceRange.sourceStartSeconds)}→{fmtTimecode(op.sourceRange.sourceEndSeconds)}
+                                </span>
+                              )}
+                              {op.sourceRange?.sourceStartSeconds != null && op.confidence ? ' · ' : null}
+                              {op.confidence && (
+                                <span>
+                                  Confidence: {op.confidence.score !== null ? `${Math.round(op.confidence.score * 100)}%` : op.confidence.level} ({op.confidence.basis})
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {op.expectedEffect && (
+                            <div className="intel-proposal-op-line">Expected effect: {op.expectedEffect}</div>
+                          )}
                           {op.risks && op.risks.length > 0 && (
-                            <div className="intel-risk-line">Risks: {op.risks.join(' · ')}</div>
+                            <div className="intel-proposal-op-line intel-risk-line">Risks: {op.risks.join(' · ')}</div>
+                          )}
+                          {op.reviewGuidance && (
+                            <div className="intel-proposal-op-line">Review guidance: {op.reviewGuidance}</div>
                           )}
                         </div>
                       ))}
