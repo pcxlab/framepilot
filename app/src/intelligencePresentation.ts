@@ -146,3 +146,34 @@ export function buildAppliedHistoryRows(edl: EdlDocument | null | undefined) {
       };
     });
 }
+
+export function formatExecutionModeLabel(rec: Pick<EngineRecommendation, 'actionSupported' | 'executionMode'>): {
+  label: string;
+  tone: 'supported' | 'review' | 'unsupported';
+} {
+  if (rec.actionSupported === false || rec.executionMode === 'unsupported') {
+    return { label: 'Unsupported action', tone: 'unsupported' };
+  }
+  if (rec.executionMode === 'edl_graphic_patch') {
+    return { label: 'Direct EDL graphic patch', tone: 'supported' };
+  }
+  return { label: 'Manual review only', tone: 'review' };
+}
+
+export function summarizeRecommendationSafety(rec: EngineRecommendation): string[] {
+  const tags: string[] = [];
+  if (rec.deliberatePause?.likelyDeliberate) tags.push('Possible deliberate pause');
+  if ((rec.contextDependencies?.length ?? 0) > 0) tags.push(`${rec.contextDependencies!.length} context dep(s)`);
+  if (rec.safeTrimWindow) {
+    tags.push(
+      rec.safeTrimWindow.safe
+        ? `Safe trim: ${fmtTimecode(rec.safeTrimWindow.trimStartSeconds)}→${fmtTimecode(rec.safeTrimWindow.trimEndSeconds)}`
+        : 'Cut unsafe (speech/padding)'
+    );
+  }
+  if (rec.noisyVisualBurst) tags.push('Noisy visual burst');
+  if (rec.timeMapping?.status === 'outside_edl_trim') tags.push('Outside EDL trim');
+  if (rec.timeMapping?.status === 'source_only_unmapped') tags.push('Unmapped source time');
+  if ((rec.conflictsWith?.length ?? 0) > 0) tags.push(`${rec.conflictsWith!.length} conflict(s)`);
+  return tags;
+}

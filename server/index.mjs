@@ -1664,7 +1664,9 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, {
         projectId: project.id,
         recommendations: saved?.recommendations ?? [],
-        stats: saved?.stats ?? { total: 0, generatedThisRun: 0, addedThisRun: 0, duplicatesSkipped: 0 },
+        stats: saved?.stats ?? { total: 0, generatedThisRun: 0, addedThisRun: 0, duplicatesSkipped: 0, requiresReviewCount: 0, conflictCount: 0 },
+        noRecommendationReasons: saved?.noRecommendationReasons ?? [],
+        qualityModel: saved?.qualityModel ?? null,
         updatedAt: saved?.updatedAt ?? null,
         provider: saved?.provider ?? null,
         guarantees: saved?.guarantees ?? { noAutoApply: true, readOnlyOnEdl: true, requiresExplicitApproval: true }

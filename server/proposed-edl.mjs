@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { computeEdlHash, validateEdl } from './edl.mjs';
 import { validateGraphics } from './graphics.mjs';
+import { SUPPORTED_PROPOSED_ACTIONS } from './editing-quality.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
 
@@ -205,6 +206,14 @@ export function buildProposedEdl({
 
   for (let i = 0; i < approvedRecs.length; i++) {
     const rec = approvedRecs[i];
+    const actionType = rec.actionType ?? '';
+    if (!Object.hasOwn(SUPPORTED_PROPOSED_ACTIONS, actionType)) {
+      throw new ProposedEdlError(
+        `Unsupported actionType "${actionType}" for recommendation "${rec.id}". Allowed actions: ${Object.keys(SUPPORTED_PROPOSED_ACTIONS).join(', ')}.`,
+        400,
+        'UNSUPPORTED_ACTION_TYPE'
+      );
+    }
     const opId = `op-${String(i + 1).padStart(4, '0')}`;
     const start = clampTime(rec.where?.timelineStartSeconds ?? 0, 0, Math.max(0, totalDur - 0.5));
     const rawEnd = rec.where?.timelineEndSeconds ?? start + 3.0;

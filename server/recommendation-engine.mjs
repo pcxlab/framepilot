@@ -4,8 +4,23 @@ import { createHash } from 'node:crypto';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
 import { buildProposedEdl } from './proposed-edl.mjs';
 import { classifySyncVerification } from './sync.mjs';
+import {
+  EDITING_QUALITY_DIMENSIONS,
+  EDITING_QUALITY_MODEL_VERSION,
+  assessDeliberatePause,
+  buildNoRecommendationReasons,
+  computePriorityRanking,
+  computeSafeTrimWindow,
+  describeActionSupport,
+  detectCompositionOverlapRisks,
+  detectContextDependencies,
+  detectNoisySceneBursts,
+  detectRecommendationConflicts,
+  detectRepetitionAndRecaps,
+  resolveEventTimeMapping
+} from './editing-quality.mjs';
 
-export const RECOMMENDATION_ENGINE_SCHEMA_VERSION = '1.0.0';
+export const RECOMMENDATION_ENGINE_SCHEMA_VERSION = '1.1.0';
 export const ENGINE_CATEGORIES = ['pacing', 'audio', 'visual', 'presentation', 'timeline_sync'];
 export const ENGINE_SEVERITIES = ['info', 'low', 'medium', 'high'];
 export const ENGINE_FINDING_KINDS = ['verified', 'inferred', 'requires_review'];
@@ -47,6 +62,9 @@ export function createDeterministicRecommendationProvider(options = {}) {
   const freezeThreshold = options.freezeSeconds ?? 2.5;
   const longFreezeThreshold = options.longFreezeSeconds ?? 6.0;
   const presenterGapThreshold = options.presenterGapSeconds ?? 5.0;
+  const leadPadSeconds = options.leadingPadSeconds ?? 0.2;
+  const trailPadSeconds = options.trailingPadSeconds ?? 0.2;
+  const repetitionMinJaccard = options.repetitionMinJaccard ?? 0.6;
 
   return {
     id: 'deterministic',
@@ -57,6 +75,10 @@ export function createDeterministicRecommendationProvider(options = {}) {
       const now = new Date().toISOString();
       const recs = [];
       const streamLookup = buildStreamLookup(project);
+      const speechEvents = (understanding.audioEvents ?? []).filter(e => e.eventType === 'speech');
+      const captions = understanding.captions ?? [];
+      const shots = understanding.shotBoundaries ?? [];
+      const noisyBurstIds = detectNoisySceneBursts(shots);
 
       const makeRec = ({
         category,
@@ -71,25 +93,97 @@ export function createDeterministicRecommendationProvider(options = {}) {
         endTime,
         rationale,
         evidence,
-        sourceReferences = []
+        sourceReferences = [],
+        timeMapping = null,
+        safeTrimWindow = null,
+        contextDependencies = [],
+        deliberatePause = null,
+        noisyVisualBurst = false,
+        expectedEffect = null,
+        risks = [],
+        reviewGuidance = null
       }) => {
         const sTime = roundSecOrNull(startTime);
         const eTime = roundSecOrNull(endTime);
         const refIds = evidence.map(e => e.refId);
+        const support = describeActionSupport(actionType);
+        const combinedRisks = [...risks];
+        const compRisks = detectCompositionOverlapRisks({
+          actionType,
+          startTime: sTime,
+          endTime: eTime,
+          edl: project?.edl ?? null
+        });
+        combinedRisks.push(...compRisks);
+
+        if (timeMapping?.status === 'outside_edl_trim') {
+          combinedRisks.push('Source event lies outside the active EDL trim range; no direct timeline edit applies.');
+        } else if (timeMapping?.status === 'source_only_unmapped') {
+          combinedRisks.push('Unmapped source timestamp: verify sync offset before acting on this item.');
+        }
+        if (contextDependencies.length > 0) {
+          combinedRisks.push(`Nearby context dependency: ${contextDependencies.map(c => c.label).slice(0, 2).join('; ')}.`);
+        }
+        if (deliberatePause?.likelyDeliberate) {
+          combinedRisks.push(...deliberatePause.reasons);
+        }
+        if (safeTrimWindow && safeTrimWindow.safe === false && (actionType === 'trim_pause' || actionType === 'trim_freeze')) {
+          combinedRisks.push(safeTrimWindow.reason);
+        }
+
+        // Low/uncalibrated confidence or continuity uncertainty must always remain requires_review
+        let effectiveFindingKind = findingKind;
+        if (
+          confidence?.level === 'low' ||
+          confidence?.level === 'uncalibrated' ||
+          contextDependencies.length > 0 ||
+          deliberatePause?.likelyDeliberate ||
+          noisyVisualBurst ||
+          timeMapping?.status === 'source_only_unmapped' ||
+          timeMapping?.status === 'outside_edl_trim' ||
+          ((actionType === 'trim_pause' || actionType === 'trim_freeze') && safeTrimWindow?.safe === false)
+        ) {
+          if (effectiveFindingKind === 'verified' && (timeMapping?.status === 'source_only_unmapped' || timeMapping?.status === 'outside_edl_trim' || (actionType === 'trim_pause' && safeTrimWindow?.safe === false) || contextDependencies.length > 0 || deliberatePause?.likelyDeliberate)) {
+            effectiveFindingKind = 'requires_review';
+          } else if (effectiveFindingKind === 'inferred') {
+            effectiveFindingKind = 'requires_review';
+          }
+        }
+
         recs.push({
           id: deterministicRecId({ projectId, category, type, startTime: sTime, endTime: eTime, refIds }),
           projectId,
           category,
           type,
           actionType,
+          actionSupported: support.actionSupported,
+          executionMode: support.executionMode,
           title,
           description,
           severity,
           confidence,
-          findingKind,
+          findingKind: effectiveFindingKind,
           startTime: sTime,
           endTime: eTime,
           rationale,
+          expectedEffect: expectedEffect ?? defaultExpectedEffect(actionType, support.directEdlPatch),
+          risks: dedupeStrings(combinedRisks),
+          contextDependencies,
+          ...(deliberatePause ? { deliberatePause } : {}),
+          ...(safeTrimWindow ? { safeTrimWindow } : {}),
+          ...(timeMapping ? { timeMapping } : {}),
+          ...(noisyVisualBurst ? { noisyVisualBurst: true } : {}),
+          conflictsWith: [],
+          reviewGuidance:
+            reviewGuidance ??
+            defaultReviewGuidance({
+              actionType,
+              findingKind: effectiveFindingKind,
+              safeTrimWindow,
+              contextDependencies,
+              deliberatePause,
+              support
+            }),
           evidence,
           sourceReferences,
           status: 'pending',
@@ -98,54 +192,91 @@ export function createDeterministicRecommendationProvider(options = {}) {
         });
       };
 
-      // A. Silence and pacing
+      // A. Silence and pacing (with EDL time mapping, speech-boundary padding, deliberate-pause & context checks)
       const pauses = (understanding.audioEvents ?? []).filter(e => e.eventType === 'pause');
       for (const p of pauses) {
         const dur = Number(p.durationSeconds ?? 0);
-        if (dur >= longSilenceThreshold) {
-          makeRec({
-            category: 'pacing',
-            type: 'long_silence',
-            actionType: 'trim_pause',
-            title: `Tighten ${roundSec(dur)}s silence`,
-            description: `Detected silence lasting ${roundSec(dur)}s in the analyzed audio stream.`,
-            severity: dur >= 4.0 ? 'high' : 'medium',
-            confidence: { level: 'high', score: 0.85, basis: 'deterministic-silencedetect-duration' },
-            findingKind: 'verified',
-            startTime: p.timelineStartSeconds ?? p.sourceStartSeconds,
-            endTime: p.timelineEndSeconds ?? p.sourceEndSeconds,
-            rationale: 'Long silent intervals can stall tutorial pacing; verify before trimming.',
-            evidence: [makeAudioEvidence('audioEvent', p, `silence/pause ${roundSec(dur)}s (${p.method})`)],
-            sourceReferences: lookupRef(streamLookup, p.sourceId, p.streamId)
-          });
-        } else if (dur >= excessPauseThreshold) {
-          makeRec({
-            category: 'pacing',
-            type: 'excessive_pause',
-            actionType: 'trim_pause',
-            title: `Review ${roundSec(dur)}s pause`,
-            description: `Pause of ${roundSec(dur)}s detected between speech segments.`,
-            severity: 'low',
-            confidence: { level: 'medium', score: 0.65, basis: 'deterministic-silencedetect-threshold' },
-            findingKind: 'inferred',
-            startTime: p.timelineStartSeconds ?? p.sourceStartSeconds,
-            endTime: p.timelineEndSeconds ?? p.sourceEndSeconds,
-            rationale: 'Multiple moderate pauses may reduce flow depending on speaking style.',
-            evidence: [makeAudioEvidence('audioEvent', p, `pause ${roundSec(dur)}s (${p.method})`)],
-            sourceReferences: lookupRef(streamLookup, p.sourceId, p.streamId)
-          });
-        }
+        if (dur < excessPauseThreshold) continue;
+
+        const timeMapping = resolveEventTimeMapping(p, { project, kind: 'interval' });
+        const tlStart = timeMapping.timelineStartSeconds;
+        const tlEnd = timeMapping.timelineEndSeconds;
+        const mappedDur = tlStart != null && tlEnd != null && tlEnd > tlStart ? roundSec(tlEnd - tlStart) : dur;
+        const isLong = mappedDur >= longSilenceThreshold;
+
+        const safeTrimWindow = computeSafeTrimWindow({
+          startTime: tlStart,
+          endTime: tlEnd,
+          speechIntervals: speechEvents,
+          captions,
+          leadingPadSeconds: leadPadSeconds,
+          trailingPadSeconds: trailPadSeconds
+        });
+        const contextDependencies = detectContextDependencies({
+          startTime: tlStart,
+          endTime: tlEnd,
+          captions
+        });
+        const deliberatePause = assessDeliberatePause({
+          startTime: tlStart,
+          endTime: tlEnd,
+          captions,
+          shotBoundaries: shots
+        });
+
+        const baseTitle = isLong ? `Tighten ${roundSec(mappedDur)}s silence` : `Review ${roundSec(mappedDur)}s pause`;
+        const title = deliberatePause.likelyDeliberate ? `${baseTitle} (possible deliberate pause)` : baseTitle;
+        const severity =
+          deliberatePause.likelyDeliberate || !safeTrimWindow.safe
+            ? isLong
+              ? 'low'
+              : 'info'
+            : isLong
+              ? mappedDur >= 4.0
+                ? 'high'
+                : 'medium'
+              : 'low';
+
+        makeRec({
+          category: 'pacing',
+          type: isLong ? 'long_silence' : 'excessive_pause',
+          actionType: 'trim_pause',
+          title,
+          description: deliberatePause.likelyDeliberate
+            ? `Detected ${roundSec(mappedDur)}s silence, but nearby cues suggest it may be intentional.`
+            : `Detected silence lasting ${roundSec(mappedDur)}s in the analyzed audio stream.`,
+          severity,
+          confidence: isLong
+            ? { level: 'high', score: 0.85, basis: 'deterministic-silencedetect-duration' }
+            : { level: 'medium', score: 0.65, basis: 'deterministic-silencedetect-threshold' },
+          findingKind: isLong ? 'verified' : 'inferred',
+          startTime: tlStart,
+          endTime: tlEnd,
+          rationale: deliberatePause.likelyDeliberate
+            ? 'Pause follows a question, recap cue, or scene transition; retain if it aids comprehension.'
+            : isLong
+              ? 'Long silent intervals can stall tutorial pacing; trim only the safe interior window after verification.'
+              : 'Multiple moderate pauses may reduce flow depending on speaking style.',
+          evidence: [makeAudioEvidence('audioEvent', p, `silence/pause ${roundSec(dur)}s (${p.method})`, timeMapping)],
+          sourceReferences: lookupRef(streamLookup, p.sourceId, p.streamId),
+          timeMapping,
+          safeTrimWindow,
+          contextDependencies,
+          deliberatePause,
+          expectedEffect: safeTrimWindow.safe
+            ? `Would tighten up to ${safeTrimWindow.removableSeconds}s while keeping speech-boundary padding.`
+            : 'Review only — no safe automatic cut range without risking speech clipping or continuity.'
+        });
       }
 
       // Check overall pause-density pacing concern only when enough audio evidence exists
-      const speechEvents = (understanding.audioEvents ?? []).filter(e => e.eventType === 'speech');
       if (pauses.length >= 4 && speechEvents.length > 0) {
         const totalPause = pauses.reduce((acc, p) => acc + Number(p.durationSeconds ?? 0), 0);
         const totalSpeech = speechEvents.reduce((acc, s) => acc + Number(s.durationSeconds ?? 0), 0);
         const total = totalPause + totalSpeech;
         if (total >= 15 && totalPause / total >= 0.35) {
-          const firstStart = pauses[0].timelineStartSeconds ?? pauses[0].sourceStartSeconds;
-          const lastEnd = pauses[pauses.length - 1].timelineEndSeconds ?? pauses[pauses.length - 1].sourceEndSeconds;
+          const firstMap = resolveEventTimeMapping(pauses[0], { project, kind: 'interval' });
+          const lastMap = resolveEventTimeMapping(pauses[pauses.length - 1], { project, kind: 'interval' });
           makeRec({
             category: 'pacing',
             type: 'poor_pacing_density',
@@ -155,11 +286,13 @@ export function createDeterministicRecommendationProvider(options = {}) {
             severity: 'medium',
             confidence: { level: 'medium', score: 0.6, basis: 'speech-to-silence-ratio' },
             findingKind: 'inferred',
-            startTime: firstStart,
-            endTime: lastEnd,
+            startTime: firstMap.timelineStartSeconds,
+            endTime: lastMap.timelineEndSeconds,
             rationale: 'High silence ratio can indicate dead air or hesitant takes worth reviewing for pacing edits.',
             evidence: pauses.slice(0, 5).map(p => makeAudioEvidence('audioEvent', p, `pause ${roundSec(p.durationSeconds)}s`)),
-            sourceReferences: lookupRef(streamLookup, pauses[0].sourceId, pauses[0].streamId)
+            sourceReferences: lookupRef(streamLookup, pauses[0].sourceId, pauses[0].streamId),
+            timeMapping: firstMap,
+            risks: ['Macro pacing summary spans multiple pauses; review individual pause recommendations before trimming.']
           });
         }
       }
@@ -218,46 +351,73 @@ export function createDeterministicRecommendationProvider(options = {}) {
                 timelineEndSeconds: seg.timelineOut,
                 detail: `audio.muted=true in ${seg.id}`
               }],
-              sourceReferences: []
+              sourceReferences: [],
+              expectedEffect: 'Flags silent gap for manual audio restoration or confirmation.'
             });
           }
         }
       }
 
-      // C. Visual
+      // C. Visual (with EDL mapping, speech/context protection on freezes, and noisy-burst detection on scdet)
       for (const fr of understanding.freezes ?? []) {
         const dur = Number(fr.durationSeconds ?? 0);
-        if (dur >= freezeThreshold) {
-          makeRec({
-            category: 'visual',
-            type: 'freeze_frame',
-            actionType: 'trim_freeze',
-            title: `Review static visual section (${roundSec(dur)}s)`,
-            description: `Frame remained virtually static for ${roundSec(dur)}s.`,
-            severity: dur >= longFreezeThreshold ? 'medium' : 'low',
-            confidence: { level: 'high', score: 0.8, basis: 'deterministic-freezedetect-duration' },
-            findingKind: 'requires_review',
-            startTime: fr.timelineStartSeconds ?? fr.sourceStartSeconds,
-            endTime: fr.timelineEndSeconds ?? fr.sourceEndSeconds,
-            rationale: 'Static sections may be intentional slides/reading time or idle waits; review in context.',
-            evidence: [{
-              kind: 'freeze',
-              refId: fr.id,
-              sourceId: fr.sourceId,
-              streamId: fr.streamId,
-              sourceStartSeconds: fr.sourceStartSeconds,
-              sourceEndSeconds: fr.sourceEndSeconds,
-              timelineStartSeconds: fr.timelineStartSeconds ?? null,
-              timelineEndSeconds: fr.timelineEndSeconds ?? null,
-              detail: `freeze ${roundSec(dur)}s (${fr.method})`
-            }],
-            sourceReferences: lookupRef(streamLookup, fr.sourceId, fr.streamId)
-          });
-        }
+        if (dur < freezeThreshold) continue;
+        const timeMapping = resolveEventTimeMapping(fr, { project, kind: 'interval' });
+        const tlStart = timeMapping.timelineStartSeconds;
+        const tlEnd = timeMapping.timelineEndSeconds;
+        const safeTrimWindow = computeSafeTrimWindow({
+          startTime: tlStart,
+          endTime: tlEnd,
+          speechIntervals: speechEvents,
+          captions,
+          leadingPadSeconds: leadPadSeconds,
+          trailingPadSeconds: trailPadSeconds
+        });
+        const contextDependencies = detectContextDependencies({
+          startTime: tlStart,
+          endTime: tlEnd,
+          captions
+        });
+        makeRec({
+          category: 'visual',
+          type: 'freeze_frame',
+          actionType: 'trim_freeze',
+          title: `Review static visual section (${roundSec(dur)}s)`,
+          description: safeTrimWindow.speechOverlap
+            ? `Frame remained static for ${roundSec(dur)}s while narration/speech appears active.`
+            : `Frame remained virtually static for ${roundSec(dur)}s.`,
+          severity: safeTrimWindow.speechOverlap ? 'info' : dur >= longFreezeThreshold ? 'medium' : 'low',
+          confidence: { level: 'high', score: 0.8, basis: 'deterministic-freezedetect-duration' },
+          findingKind: 'requires_review',
+          startTime: tlStart,
+          endTime: tlEnd,
+          rationale: safeTrimWindow.speechOverlap
+            ? 'Static frame overlaps spoken explanation (likely a slide, code view, or diagram). Do not trim without checking audio.'
+            : 'Static sections may be intentional slides/reading time or idle waits; review in context.',
+          evidence: [{
+            kind: 'freeze',
+            refId: fr.id,
+            sourceId: fr.sourceId,
+            streamId: fr.streamId,
+            sourceStartSeconds: fr.sourceStartSeconds,
+            sourceEndSeconds: fr.sourceEndSeconds,
+            timelineStartSeconds: tlStart,
+            timelineEndSeconds: tlEnd,
+            detail: `freeze ${roundSec(dur)}s (${fr.method})`
+          }],
+          sourceReferences: lookupRef(streamLookup, fr.sourceId, fr.streamId),
+          timeMapping,
+          safeTrimWindow,
+          contextDependencies,
+          risks: safeTrimWindow.speechOverlap
+            ? ['Cutting this static visual section would interrupt active narration.']
+            : []
+        });
       }
 
       for (const blk of understanding.blacks ?? []) {
         const dur = Number(blk.durationSeconds ?? 0);
+        const timeMapping = resolveEventTimeMapping(blk, { project, kind: 'interval' });
         makeRec({
           category: 'visual',
           type: 'black_frame',
@@ -267,8 +427,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
           severity: dur >= 1.0 ? 'high' : 'medium',
           confidence: { level: 'high', score: 0.9, basis: 'deterministic-blackdetect' },
           findingKind: 'verified',
-          startTime: blk.timelineStartSeconds ?? blk.sourceStartSeconds,
-          endTime: blk.timelineEndSeconds ?? blk.sourceEndSeconds,
+          startTime: timeMapping.timelineStartSeconds,
+          endTime: timeMapping.timelineEndSeconds,
           rationale: 'Unintended black frames look like render errors or missing source coverage.',
           evidence: [{
             kind: 'black',
@@ -277,29 +437,40 @@ export function createDeterministicRecommendationProvider(options = {}) {
             streamId: blk.streamId,
             sourceStartSeconds: blk.sourceStartSeconds,
             sourceEndSeconds: blk.sourceEndSeconds,
-            timelineStartSeconds: blk.timelineStartSeconds ?? null,
-            timelineEndSeconds: blk.timelineEndSeconds ?? null,
+            timelineStartSeconds: timeMapping.timelineStartSeconds,
+            timelineEndSeconds: timeMapping.timelineEndSeconds,
             detail: `black ${roundSec(dur)}s (${blk.method})`
           }],
-          sourceReferences: lookupRef(streamLookup, blk.sourceId, blk.streamId)
+          sourceReferences: lookupRef(streamLookup, blk.sourceId, blk.streamId),
+          timeMapping,
+          expectedEffect: 'Flags black frames for manual inspection before final render approval.'
         });
       }
 
-      const shots = understanding.shotBoundaries ?? [];
       for (const sb of shots) {
         if (typeof sb.score === 'number' && sb.score >= 18) {
+          const isNoisy = noisyBurstIds.has(sb.id);
+          const timeMapping = resolveEventTimeMapping(sb, { project, kind: 'point' });
           makeRec({
             category: 'visual',
             type: 'scene_transition',
             actionType: 'review_transition',
-            title: `Major visual change (score ${roundSec(sb.score)})`,
-            description: `Strong scene change detected at ${roundSec(sb.timelineTimeSeconds ?? sb.sourceTimeSeconds)}s.`,
+            title: isNoisy
+              ? `Rapid visual change burst (score ${roundSec(sb.score)})`
+              : `Major visual change (score ${roundSec(sb.score)})`,
+            description: isNoisy
+              ? `Scene change at ${roundSec(timeMapping.timelineStartSeconds ?? sb.sourceTimeSeconds)}s occurred inside a rapid burst of visual updates.`
+              : `Strong scene change detected at ${roundSec(timeMapping.timelineStartSeconds ?? sb.sourceTimeSeconds)}s.`,
             severity: 'info',
-            confidence: { level: 'medium', score: Math.min(0.95, roundSec(sb.score / 50)), basis: 'ffmpeg-scdet-score' },
-            findingKind: 'inferred',
-            startTime: sb.timelineTimeSeconds ?? sb.sourceTimeSeconds,
-            endTime: sb.timelineTimeSeconds ?? sb.sourceTimeSeconds,
-            rationale: 'Significant screen/camera transitions often mark natural edit boundaries or chapter starts.',
+            confidence: isNoisy
+              ? { level: 'low', score: Math.min(0.45, roundSec(sb.score / 80)), basis: 'ffmpeg-scdet-noisy-burst' }
+              : { level: 'medium', score: Math.min(0.95, roundSec(sb.score / 50)), basis: 'ffmpeg-scdet-score' },
+            findingKind: isNoisy ? 'requires_review' : 'inferred',
+            startTime: timeMapping.timelineStartSeconds,
+            endTime: timeMapping.timelineEndSeconds,
+            rationale: isNoisy
+              ? 'Clustered transitions often reflect scrolling, animation, or UI flicker rather than a real topic boundary.'
+              : 'Significant screen/camera transitions often mark natural edit boundaries or chapter starts.',
             evidence: [{
               kind: 'shotBoundary',
               refId: sb.id,
@@ -307,20 +478,23 @@ export function createDeterministicRecommendationProvider(options = {}) {
               streamId: sb.streamId,
               sourceStartSeconds: sb.sourceTimeSeconds,
               sourceEndSeconds: sb.sourceTimeSeconds,
-              timelineStartSeconds: sb.timelineTimeSeconds ?? null,
-              timelineEndSeconds: sb.timelineTimeSeconds ?? null,
-              detail: `scdet score ${roundSec(sb.score)} (${sb.method})`
+              timelineStartSeconds: timeMapping.timelineStartSeconds,
+              timelineEndSeconds: timeMapping.timelineEndSeconds,
+              detail: `scdet score ${roundSec(sb.score)} (${sb.method})${isNoisy ? ' [rapid burst]' : ''}`
             }],
-            sourceReferences: lookupRef(streamLookup, sb.sourceId, sb.streamId)
+            sourceReferences: lookupRef(streamLookup, sb.sourceId, sb.streamId),
+            timeMapping,
+            noisyVisualBurst: isNoisy,
+            risks: isNoisy ? ['Likely non-editorial visual churn (scroll/animation); confirm before placing a cut or chapter.'] : []
           });
         }
       }
 
-      // D. Presentation (presenter gaps, lower-third/callout/highlight opportunities)
+      // D. Presentation (presenter gaps, chapters, highlights, and lexical repetition vs recap)
       if (project?.edl?.segments) {
         for (const seg of project.edl.segments) {
           const segDur = Number(seg.durationSeconds ?? (seg.timelineOut - seg.timelineIn));
-          if (seg.layout === 'screen-full' && !seg.presenter?.visible && segDur >= presenterGapThreshold) {
+          if (seg.video && seg.layout === 'screen-full' && !seg.presenter?.visible && segDur >= presenterGapThreshold) {
             makeRec({
               category: 'presentation',
               type: 'presenter_gap',
@@ -348,6 +522,59 @@ export function createDeterministicRecommendationProvider(options = {}) {
             });
           }
         }
+      }
+
+      // Lexical repetition vs deliberate recap (honest low/uncalibrated confidence, review-only)
+      const repFindings = detectRepetitionAndRecaps(captions, { minJaccard: repetitionMinJaccard });
+      for (const rf of repFindings) {
+        const curMap = resolveEventTimeMapping(rf.current, { project, kind: 'interval' });
+        const contextDependencies = detectContextDependencies({
+          startTime: curMap.timelineStartSeconds ?? rf.timelineStartSeconds,
+          endTime: curMap.timelineEndSeconds ?? rf.timelineEndSeconds,
+          captions
+        });
+        const isRecap = rf.kind === 'deliberate_recap';
+        makeRec({
+          category: 'presentation',
+          type: isRecap ? 'deliberate_recap_note' : 'repetition_candidate',
+          actionType: 'review_repetition',
+          title: isRecap
+            ? `Possible deliberate recap (${Math.round(rf.jaccard * 100)}% overlap)`
+            : `Possible repeated explanation (${Math.round(rf.jaccard * 100)}% overlap)`,
+          description: isRecap
+            ? `Repeats ${rf.sharedTokens} terms from ${roundSec(rf.priorStartSeconds)}s with a recap cue ("${rf.current.text.slice(0, 60)}").`
+            : `High lexical overlap (${rf.sharedTokens} shared terms) with earlier segment at ${roundSec(rf.priorStartSeconds)}s.`,
+          severity: isRecap ? 'info' : 'low',
+          confidence: { level: 'low', score: null, basis: 'lexical-token-overlap' },
+          findingKind: 'requires_review',
+          startTime: curMap.timelineStartSeconds ?? rf.timelineStartSeconds,
+          endTime: curMap.timelineEndSeconds ?? rf.timelineEndSeconds,
+          rationale: isRecap
+            ? 'Recap cues often reinforce key takeaways intentionally; keep unless redundant.'
+            : 'Lexical similarity cannot confirm whether this is a mistaken retake or an intentional clarification. Human review required.',
+          evidence: [
+            {
+              kind: 'transcript_similarity',
+              refId: rf.current.id ?? `rep-${roundSec(rf.timelineStartSeconds)}`,
+              sourceId: rf.current.sourceId ?? null,
+              streamId: rf.current.streamId ?? null,
+              sourceStartSeconds: rf.current.sourceStartSeconds ?? null,
+              sourceEndSeconds: rf.current.sourceEndSeconds ?? null,
+              timelineStartSeconds: curMap.timelineStartSeconds ?? rf.timelineStartSeconds,
+              timelineEndSeconds: curMap.timelineEndSeconds ?? rf.timelineEndSeconds,
+              detail: `jaccard=${rf.jaccard}, shared=${rf.sharedTokens}, prior=${rf.prior.id ?? roundSec(rf.priorStartSeconds)}`
+            }
+          ],
+          sourceReferences: lookupRef(streamLookup, rf.current.sourceId, rf.current.streamId),
+          timeMapping: curMap,
+          contextDependencies,
+          risks: isRecap
+            ? ['Removing a deliberate recap may weaken viewer comprehension of key takeaways.']
+            : ['Lexical overlap only; verify manually before cutting to avoid removing added nuance or corrections.'],
+          reviewGuidance: isRecap
+            ? 'Confirm whether keeping this summary helps narrative closure.'
+            : 'Compare both spoken segments side-by-side to distinguish a retake from an intentional clarification.'
+        });
       }
 
       for (const topic of understanding.topics ?? []) {
@@ -437,7 +664,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
                 timelineEndSeconds: null,
                 detail: `verificationState=${state}, method=${sr.method ?? 'unknown'}, offset=${sr.offsetSeconds ?? 'null'}`
               }],
-              sourceReferences: lookupRef(streamLookup, sr.mediaId, streamId)
+              sourceReferences: lookupRef(streamLookup, sr.mediaId, streamId),
+              expectedEffect: 'Prevents premature cuts or renders against unverified alignment offsets.'
             });
           }
         }
@@ -476,6 +704,18 @@ export function createDeterministicRecommendationProvider(options = {}) {
             });
           }
         }
+      }
+
+      // Cross-recommendation reconciliation: detect overlaps, contradictions, and sync blockers
+      const conflictMap = detectRecommendationConflicts(recs);
+      for (const rec of recs) {
+        const conflicts = conflictMap.get(rec.id) ?? [];
+        rec.conflictsWith = conflicts;
+        if (conflicts.some(c => c.kind === 'blocked_by_sync')) {
+          rec.findingKind = 'requires_review';
+          rec.risks = dedupeStrings([...rec.risks, 'Overlaps an unverified/ambiguous sync range; resolve sync uncertainty before trimming.']);
+        }
+        rec.ranking = computePriorityRanking(rec);
       }
 
       return recs;
@@ -664,15 +904,31 @@ export async function runRecommendationEngine({
     addedCount++;
   }
 
-  const mergedRecommendations = Array.from(byId.values()).sort(
-    (a, b) => (a.startTime ?? -1) - (b.startTime ?? -1) || a.id.localeCompare(b.id)
-  );
+  const mergedRecommendations = Array.from(byId.values()).sort((a, b) => {
+    const rankA = a.ranking?.priorityIndex ?? -1;
+    const rankB = b.ranking?.priorityIndex ?? -1;
+    if (rankB !== rankA) return rankB - rankA;
+    return (a.startTime ?? Number.POSITIVE_INFINITY) - (b.startTime ?? Number.POSITIVE_INFINITY) || a.id.localeCompare(b.id);
+  });
+
+  const noRecommendationReasons =
+    mergedRecommendations.length === 0
+      ? buildNoRecommendationReasons({ understanding: inputUnderstanding, project })
+      : [];
+
+  const conflictCount = mergedRecommendations.filter(r => (r.conflictsWith?.length ?? 0) > 0).length;
+  const requiresReviewCount = mergedRecommendations.filter(r => r.findingKind === 'requires_review').length;
 
   const doc = {
     schemaVersion: RECOMMENDATION_ENGINE_SCHEMA_VERSION,
     projectId: project.id,
     updatedAt: new Date().toISOString(),
     provider: { id: active.id, kind: active.kind, label: active.label },
+    qualityModel: {
+      version: EDITING_QUALITY_MODEL_VERSION,
+      rankingNote: 'priorityIndex (0-100) orders human review only; it is not an AI probability or subjective quality score.',
+      dimensions: EDITING_QUALITY_DIMENSIONS
+    },
     guarantees: {
       noAutoApply: true,
       readOnlyOnEdl: true,
@@ -682,8 +938,11 @@ export async function runRecommendationEngine({
       total: mergedRecommendations.length,
       generatedThisRun: generated.length,
       addedThisRun: addedCount,
-      duplicatesSkipped: duplicateCount
+      duplicatesSkipped: duplicateCount,
+      requiresReviewCount,
+      conflictCount
     },
+    noRecommendationReasons,
     recommendations: mergedRecommendations
   };
 
@@ -746,9 +1005,50 @@ function mapTypeToAction(type) {
       return 'add_highlight';
     case 'sync_uncertainty':
       return 'review_sync';
+    case 'repetition_candidate':
+    case 'deliberate_recap_note':
+      return 'review_repetition';
     default:
       return 'review_transition';
   }
+}
+
+function dedupeStrings(items) {
+  return [...new Set(items.filter(s => typeof s === 'string' && s.trim()))];
+}
+
+function defaultExpectedEffect(actionType, directEdlPatch) {
+  if (directEdlPatch) {
+    return `Adds a reviewable ${actionType.replace('add_', '').replace('_', ' ')} overlay inside the Proposed EDL (requires approval).`;
+  }
+  switch (actionType) {
+    case 'trim_pause':
+    case 'trim_freeze':
+      return 'Review-only candidate for manual timeline tightening; does not rewrite synced segments automatically.';
+    case 'review_black':
+      return 'Flags potential black frames for manual inspection before rendering.';
+    case 'review_sync':
+      return 'Flags unverified alignment so offsets are confirmed before editing or rendering.';
+    case 'review_repetition':
+      return 'Highlights possible repeated narration for side-by-side human review.';
+    case 'add_chapter':
+      return 'Records a candidate chapter marker for manual review.';
+    default:
+      return 'Review-only editing note; no automatic EDL mutation occurs.';
+  }
+}
+
+function defaultReviewGuidance({ actionType, findingKind, safeTrimWindow, contextDependencies, deliberatePause, support }) {
+  if (!support.actionSupported) return 'Action is not supported by the current EDL/render pipeline.';
+  if (deliberatePause?.likelyDeliberate) return 'Listen in context before removing — this pause may be intentional.';
+  if (contextDependencies?.length > 0) return 'Check referenced prior/visual context before trimming nearby segments.';
+  if ((actionType === 'trim_pause' || actionType === 'trim_freeze') && safeTrimWindow?.safe === false) {
+    return 'Avoid automatic cut; inspect speech waveform and transcript boundaries manually.';
+  }
+  if (findingKind === 'requires_review') return 'Requires human judgment before approval or manual editing.';
+  return support.directEdlPatch
+    ? 'Select and create a Proposed EDL to review placement and approve explicitly.'
+    : 'Review evidence and apply manually on the timeline if appropriate.';
 }
 
 function buildStreamLookup(project) {
@@ -772,7 +1072,7 @@ function lookupRef(map, mediaId, streamId) {
   return [{ mediaId: mediaId ?? null, streamId: streamId ?? null, streamIndex: null, label: null }];
 }
 
-function makeAudioEvidence(kind, ev, detail) {
+function makeAudioEvidence(kind, ev, detail, timeMapping = null) {
   return {
     kind,
     refId: ev.id,
@@ -780,8 +1080,8 @@ function makeAudioEvidence(kind, ev, detail) {
     streamId: ev.streamId ?? null,
     sourceStartSeconds: ev.sourceStartSeconds ?? null,
     sourceEndSeconds: ev.sourceEndSeconds ?? null,
-    timelineStartSeconds: ev.timelineStartSeconds ?? null,
-    timelineEndSeconds: ev.timelineEndSeconds ?? null,
+    timelineStartSeconds: timeMapping ? timeMapping.timelineStartSeconds : (ev.timelineStartSeconds ?? null),
+    timelineEndSeconds: timeMapping ? timeMapping.timelineEndSeconds : (ev.timelineEndSeconds ?? null),
     detail
   };
 }

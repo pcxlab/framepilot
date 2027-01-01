@@ -1216,6 +1216,8 @@ export type EngineRecommendation = {
   category: 'pacing' | 'audio' | 'visual' | 'presentation' | 'timeline_sync';
   type: string;
   actionType?: string;
+  actionSupported?: boolean;
+  executionMode?: 'edl_graphic_patch' | 'manual_review_operation' | 'unsupported';
   title: string;
   description: string;
   severity: 'info' | 'low' | 'medium' | 'high';
@@ -1224,6 +1226,48 @@ export type EngineRecommendation = {
   startTime: number | null;
   endTime: number | null;
   rationale: string;
+  expectedEffect?: string;
+  risks?: string[];
+  contextDependencies?: Array<{
+    kind: string;
+    label: string;
+    matchedText: string;
+    captionId: string | null;
+    timelineStartSeconds: number;
+    timelineEndSeconds: number;
+    excerpt: string;
+  }>;
+  deliberatePause?: { likelyDeliberate: boolean; reasons: string[] };
+  safeTrimWindow?: {
+    safe: boolean;
+    trimStartSeconds: number | null;
+    trimEndSeconds: number | null;
+    removableSeconds: number;
+    speechOverlap: boolean;
+    leadingPadSeconds: number;
+    trailingPadSeconds: number;
+    reason: string;
+  };
+  timeMapping?: {
+    status: string;
+    timelineStartSeconds: number | null;
+    timelineEndSeconds: number | null;
+    sourceStartSeconds: number | null;
+    sourceEndSeconds: number | null;
+    syncOffsetSeconds: number | null;
+    segmentIds: string[];
+    note: string;
+  };
+  noisyVisualBurst?: boolean;
+  conflictsWith?: Array<{ recId: string; kind: string; detail: string }>;
+  reviewGuidance?: string;
+  ranking?: {
+    priorityIndex: number;
+    tier: 'critical' | 'high' | 'medium' | 'low';
+    isProbability: boolean;
+    meaning: string;
+    factors: Array<{ factor: string; delta: number }>;
+  };
   evidence: Array<{
     kind: string;
     refId: string;
@@ -1253,7 +1297,15 @@ export type RecommendationStatusResponse = {
 export type RecommendationListResponse = {
   projectId: string;
   recommendations: EngineRecommendation[];
-  stats: { total: number; generatedThisRun: number; addedThisRun: number; duplicatesSkipped: number };
+  stats: {
+    total: number;
+    generatedThisRun: number;
+    addedThisRun: number;
+    duplicatesSkipped: number;
+    requiresReviewCount?: number;
+    conflictCount?: number;
+  };
+  noRecommendationReasons?: string[];
   updatedAt: string | null;
   provider: { id: string; kind: string; label: string } | null;
 };

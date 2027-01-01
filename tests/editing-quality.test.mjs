@@ -1,0 +1,409 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  EDITING_QUALITY_DIMENSIONS,
+  SUPPORTED_PROPOSED_ACTIONS,
+  assessDeliberatePause,
+  computePriorityRanking,
+  computeSafeTrimWindow,
+  detectCompositionOverlapRisks,
+  detectContextDependencies,
+  detectNoisySceneBursts,
+  detectRecommendationConflicts,
+  detectRepetitionAndRecaps,
+  resolveEventTimeMapping
+} from '../server/editing-quality.mjs';
+import {
+  runRecommendationEngine,
+  validateEngineRecommendation
+} from '../server/recommendation-engine.mjs';
+import { createEmptyUnifiedDocument } from '../server/content-intel.mjs';
+import { buildProposedEdl } from '../server/proposed-edl.mjs';
+import { computeEdlHash, validateEdl } from '../server/edl.mjs';
+import {
+  formatExecutionModeLabel,
+  summarizeRecommendationSafety
+} from '../app/src/intelligencePresentation.ts';
+
+function makeProject({
+  id = 'eq-proj',
+  duration = 40,
+  sourceIn = 0,
+  sourceOut = 40,
+  videoOffset = 0,
+  videoSyncStatus = 'synchronized',
+  videoManual = false,
+  presenter = null,
+  graphics = [],
+  captions = [],
+  audioMuted = false,
+  hasVideo = true,
+  hasAudio = true
+} = {}) {
+  const streams = [];
+  if (hasVideo) {
+    streams.push({ id: 'v1', streamIndex: 0, type: 'video', enabled: true, category: 'screen', priority: 'primary', sourceLabel: 'Screen', durationSeconds: 60 });
+  }
+  if (hasAudio) {
+    streams.push({ id: 'a1', streamIndex: hasVideo ? 1 : 0, type: 'audio', enabled: true, category: 'audio', priority: 'primary', sourceLabel: 'Mic', durationSeconds: 60 });
+  }
+  const results = {};
+  if (hasAudio) {
+    results.a1 = { streamId: 'a1', mediaId: 'm1', mediaName: 'rec.mp4', streamIndex: hasVideo ? 1 : 0, offsetSeconds: 0, status: 'reference', manual: false, confidence: 1, verificationState: 'reference' };
+  }
+  if (hasVideo) {
+    results.v1 = {
+      streamId: 'v1', mediaId: 'm1', mediaName: 'rec.mp4', streamIndex: 0,
+      offsetSeconds: videoOffset, status: videoSyncStatus, manual: videoManual,
+      confidence: videoManual ? null : 0.95,
+      verificationState: videoManual ? 'manual_unverified' : 'verified_auto',
+      method: videoManual ? 'manual' : 'same_file'
+    };
+  }
+  const segDur = Math.max(0.5, sourceOut - sourceIn);
+  const edl = {
+    schemaVersion: '1.0.0', planId: 'plan-1', projectId: id, projectName: 'Quality Fixture', version: 1,
+    createdAt: '2027-01-01T00:00:00.000Z', instruction: '',
+    output: { width: 1920, height: 1080, frameRate: 30 },
+    totalDurationSeconds: segDur, timelineStartSeconds: 0,
+    synchronization: { referenceStreamId: hasAudio ? 'a1' : 'v1', syncStatus: videoManual ? 'needs_review' : 'verified', streams: [] },
+    sources: {}, audioPlan: { continuous: true }, strategy: { summary: 'Test' }, overrides: {},
+    ...(graphics.length ? { graphics } : {}),
+    ...(captions.length ? { captions } : {}),
+    segments: [
+      {
+        id: 'seg-1', timelineIn: 0, timelineOut: segDur, durationSeconds: segDur,
+        layout: presenter ? 'screen-pip' : 'screen-full',
+        video: hasVideo ? { mediaId: 'm1', streamId: 'v1', streamIndex: 0, sourceIn, sourceOut, sourceDurationSeconds: 60 } : null,
+        presenter,
+        audio: hasAudio ? { mediaId: 'm1', streamId: 'a1', streamIndex: hasVideo ? 1 : 0, sourceIn, sourceOut, sourceDurationSeconds: 60, muted: audioMuted } : { muted: true },
+        transitionIn: { type: 'none', durationSeconds: 0 }
+      }
+    ],
+    warnings: [], unresolvedDecisions: [], history: []
+  };
+  edl.edlHash = computeEdlHash(edl);
+  edl.validation = validateEdl(edl);
+  edl.approval = { status: 'approved', version: 1, edlHash: edl.edlHash, decidedAt: '2027-01-01T00:00:00.000Z', note: null };
+  return {
+    id, name: 'Quality Fixture',
+    media: [{ id: 'm1', name: 'rec.mp4', durationSeconds: duration, streams }],
+    sync: { version: 2, status: videoManual ? 'needs_review' : 'complete', referenceStreamId: hasAudio ? 'a1' : 'v1', results },
+    edl
+  };
+}
+
+function makeUnderstanding(projectId, patch = {}) {
+  return {
+    ...createEmptyUnifiedDocument({
+      projectId,
+      provider: { id: 'test-synth', kind: 'deterministic', label: 'Synthetic Quality Harness', capabilities: { shotBoundaries: true, freezes: true, blacks: true, captions: true, audioEvents: true, topics: true, highlights: true } }
+    }),
+    ...patch
+  };
+}
+
+test('quality model exposes all 8 explicit dimensions and safe trim padding respects speech boundaries', () => {
+  assert.equal(EDITING_QUALITY_DIMENSIONS.length, 8);
+  const safe = computeSafeTrimWindow({
+    startTime: 5.0, endTime: 8.0,
+    speechIntervals: [{ timelineStartSeconds: 1.0, timelineEndSeconds: 5.0 }, { timelineStartSeconds: 8.0, timelineEndSeconds: 12.0 }]
+  });
+  assert.equal(safe.safe, true);
+  assert.equal(safe.trimStartSeconds, 5.2);
+  assert.equal(safe.trimEndSeconds, 7.8);
+  assert.equal(safe.removableSeconds, 2.6);
+
+  const overlap = computeSafeTrimWindow({
+    startTime: 5.0, endTime: 8.0,
+    captions: [{ timelineStartSeconds: 6.0, timelineEndSeconds: 7.5 }]
+  });
+  assert.equal(overlap.safe, false);
+  assert.equal(overlap.speechOverlap, true);
+
+  const tooTight = computeSafeTrimWindow({
+    startTime: 5.0, endTime: 5.6,
+    speechIntervals: [{ timelineStartSeconds: 2.0, timelineEndSeconds: 5.0 }, { timelineStartSeconds: 5.6, timelineEndSeconds: 9.0 }]
+  });
+  assert.equal(tooTight.safe, false);
+  assert.equal(tooTight.speechOverlap, false);
+});
+
+test('context dependency, deliberate pause, repetition vs recap, and noisy scene bursts behave honestly', () => {
+  const deps = detectContextDependencies({
+    startTime: 10, endTime: 12,
+    captions: [
+      { id: 'c1', text: 'Step 2: click here to apply this setting as shown above.', timelineStartSeconds: 10.5, timelineEndSeconds: 13.0 }
+    ]
+  });
+  assert.ok(deps.some(d => d.kind === 'sequential_step'));
+  assert.ok(deps.some(d => d.kind === 'visual_reference'));
+  assert.ok(deps.some(d => d.kind === 'deictic_reference'));
+
+  const qPause = assessDeliberatePause({
+    startTime: 10, endTime: 12.5,
+    captions: [{ text: 'Why does that happen?', timelineStartSeconds: 7.5, timelineEndSeconds: 9.8 }]
+  });
+  assert.equal(qPause.likelyDeliberate, true);
+
+  const rep = detectRepetitionAndRecaps([
+    { id: 'r1', text: 'Configure project output format before rendering final deliverable audio', timelineStartSeconds: 0, timelineEndSeconds: 4 },
+    { id: 'r2', text: 'Configure project output format before rendering final deliverable audio', timelineStartSeconds: 10, timelineEndSeconds: 14 },
+    { id: 'r3', text: 'To recap, configure project output format before rendering final deliverable audio', timelineStartSeconds: 22, timelineEndSeconds: 26 }
+  ]);
+  assert.equal(rep.length, 2);
+  assert.equal(rep[0].kind, 'possible_repetition');
+  assert.equal(rep[1].kind, 'deliberate_recap');
+
+  const noisy = detectNoisySceneBursts([
+    { id: 's1', timelineTimeSeconds: 5.0 },
+    { id: 's2', timelineTimeSeconds: 5.8 },
+    { id: 's3', timelineTimeSeconds: 6.7 },
+    { id: 's4', timelineTimeSeconds: 20.0 }
+  ]);
+  assert.ok(noisy.has('s1') && noisy.has('s2') && noisy.has('s3'));
+  assert.ok(!noisy.has('s4'));
+});
+
+test('composition overlap risks respect circular Presenter PiP, existing graphics, and captions', () => {
+  const project = makeProject({
+    presenter: {
+      visible: true, mediaId: 'p1', streamId: 'pv1',
+      placement: { position: 'top-right', shape: 'circle', widthRatio: 0.2, marginPx: 24 }
+    },
+    graphics: [{ id: 'g-bl', type: 'lower-third', timelineIn: 0, timelineOut: 10, width: 500, height: 110, position: 'bottom-left', marginPx: 32 }],
+    captions: [{ id: 'c1', timelineStartSeconds: 0, timelineEndSeconds: 10, text: 'Hello' }]
+  });
+  const calloutRisks = detectCompositionOverlapRisks({ actionType: 'add_callout', startTime: 2, endTime: 5, edl: project.edl });
+  assert.ok(calloutRisks.some(r => r.includes('circle Presenter PiP')));
+
+  const ltRisks = detectCompositionOverlapRisks({ actionType: 'add_lower_third', startTime: 2, endTime: 5, edl: project.edl });
+  assert.ok(ltRisks.some(r => r.includes('Overlaps existing graphic "g-bl"')));
+  assert.ok(ltRisks.some(r => r.includes('caption safe zone')));
+});
+
+test('unsupported actions are rejected explicitly by buildProposedEdl', () => {
+  const project = makeProject();
+  assert.ok(Object.hasOwn(SUPPORTED_PROPOSED_ACTIONS, 'add_callout'));
+  assert.throws(
+    () =>
+      buildProposedEdl({
+        project,
+        baseEdl: project.edl,
+        recommendations: [
+          { id: 'bad-1', actionType: 'auto_color_grade', title: 'Grade', rationale: 'Fake', where: { timelineStartSeconds: 0, timelineEndSeconds: 2 } }
+        ],
+        approvedRecommendationIds: ['bad-1']
+      }),
+    err => err.code === 'UNSUPPORTED_ACTION_TYPE'
+  );
+});
+
+test('conflict detection catches contradiction, redundant_scope, overlap, and blocked_by_sync', () => {
+  const recs = [
+    { id: 'a', title: 'Freeze', actionType: 'trim_freeze', type: 'freeze_frame', startTime: 5, endTime: 10 },
+    { id: 'b', title: 'Callout', actionType: 'add_callout', type: 'callout_opportunity', startTime: 6, endTime: 9 },
+    { id: 'c', title: 'Pause', actionType: 'trim_pause', type: 'long_silence', startTime: 6, endTime: 8 },
+    { id: 'd', title: 'Density', actionType: 'trim_pause', type: 'poor_pacing_density', startTime: 1, endTime: 20 },
+    { id: 'e', title: 'Sync', actionType: 'review_sync', type: 'sync_uncertainty', startTime: 7, endTime: 7 }
+  ];
+  const map = detectRecommendationConflicts(recs);
+  assert.ok(map.get('a').some(c => c.kind === 'contradiction' && c.recId === 'b'));
+  assert.ok(map.get('a').some(c => c.kind === 'overlap' && c.recId === 'c'));
+  assert.ok(map.get('c').some(c => c.kind === 'redundant_scope' && c.recId === 'd'));
+  assert.ok(map.get('c').some(c => c.kind === 'blocked_by_sync' && c.recId === 'e'));
+});
+
+test('Scenario 1: concise well-paced recording emits zero recommendations with clear explanation', async () => {
+  const project = makeProject({
+    id: 's1', duration: 20, sourceIn: 0, sourceOut: 20,
+    presenter: { visible: true, mediaId: 'p1', streamId: 'pv1', placement: { position: 'bottom-right', shape: 'circle', widthRatio: 0.2, marginPx: 24 } }
+  });
+  const edlSnap = JSON.stringify(project.edl);
+  const understanding = makeUnderstanding('s1', {
+    audioEvents: [
+      { id: 'sp-1', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 0, sourceEndSeconds: 19.6, durationSeconds: 19.6, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-short', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 9.0, sourceEndSeconds: 9.4, durationSeconds: 0.4, method: 'ffmpeg-silencedetect' }
+    ],
+    captions: [{ id: 'c1', sourceId: 'm1', streamId: 'a1', text: 'Here is a clean, concise explanation of the feature.', sourceStartSeconds: 0, sourceEndSeconds: 19, timelineStartSeconds: 0, timelineEndSeconds: 19 }]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  assert.equal(doc.recommendations.length, 0);
+  assert.ok(doc.noRecommendationReasons.length >= 3);
+  assert.equal(JSON.stringify(project.edl), edlSnap);
+});
+
+test('Scenario 2: long silence dead air ranks higher than deliberate post-question pause', async () => {
+  const project = makeProject({ id: 's2', duration: 30, sourceIn: 0, sourceOut: 30 });
+  const understanding = makeUnderstanding('s2', {
+    audioEvents: [
+      { id: 'sp1', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 0, sourceEndSeconds: 4, durationSeconds: 4, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-dead', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 4, sourceEndSeconds: 7.5, durationSeconds: 3.5, method: 'ffmpeg-silencedetect' },
+      { id: 'sp2', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 7.5, sourceEndSeconds: 12, durationSeconds: 4.5, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-delib', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 12, sourceEndSeconds: 14.5, durationSeconds: 2.5, method: 'ffmpeg-silencedetect' }
+    ],
+    captions: [
+      { id: 'c1', sourceId: 'm1', streamId: 'a1', text: 'Opening the preferences pane.', sourceStartSeconds: 0, sourceEndSeconds: 4, timelineStartSeconds: 0, timelineEndSeconds: 4 },
+      { id: 'c2', sourceId: 'm1', streamId: 'a1', text: 'What happens if we disable caching?', sourceStartSeconds: 7.5, sourceEndSeconds: 11.9, timelineStartSeconds: 7.5, timelineEndSeconds: 11.9 }
+    ]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const dead = doc.recommendations.find(r => r.evidence[0]?.refId === 'p-dead');
+  const delib = doc.recommendations.find(r => r.evidence[0]?.refId === 'p-delib');
+  assert.ok(dead && delib);
+  assert.equal(dead.safeTrimWindow.safe, true);
+  assert.equal(dead.safeTrimWindow.trimStartSeconds, 4.2);
+  assert.equal(dead.safeTrimWindow.trimEndSeconds, 7.3);
+  assert.equal(delib.deliberatePause.likelyDeliberate, true);
+  assert.equal(delib.findingKind, 'requires_review');
+  assert.ok(dead.ranking.priorityIndex > delib.ranking.priorityIndex);
+  assert.equal(dead.ranking.isProbability, false);
+});
+
+test('Scenario 3: repeated explanation and deliberate recap are separated and marked low-confidence review', async () => {
+  const project = makeProject({ id: 's3', duration: 30, sourceIn: 0, sourceOut: 30 });
+  const understanding = makeUnderstanding('s3', {
+    captions: [
+      { id: 'c1', sourceId: 'm1', streamId: 'a1', text: 'Save approved project changes before exporting final video deliverables', sourceStartSeconds: 0, sourceEndSeconds: 5, timelineStartSeconds: 0, timelineEndSeconds: 5 },
+      { id: 'c2', sourceId: 'm1', streamId: 'a1', text: 'Save approved project changes before exporting final video deliverables', sourceStartSeconds: 8, sourceEndSeconds: 13, timelineStartSeconds: 8, timelineEndSeconds: 13 },
+      { id: 'c3', sourceId: 'm1', streamId: 'a1', text: 'To recap, save approved project changes before exporting final video deliverables', sourceStartSeconds: 20, sourceEndSeconds: 25, timelineStartSeconds: 20, timelineEndSeconds: 25 }
+    ]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const rep = doc.recommendations.find(r => r.type === 'repetition_candidate');
+  const recap = doc.recommendations.find(r => r.type === 'deliberate_recap_note');
+  assert.ok(rep && recap);
+  assert.equal(rep.confidence.level, 'low');
+  assert.equal(rep.confidence.score, null);
+  assert.equal(rep.findingKind, 'requires_review');
+  assert.equal(recap.severity, 'info');
+  assert.equal(recap.findingKind, 'requires_review');
+});
+
+test('Scenario 4: demo freeze overlapping speech and dependent step is protected from cutting', async () => {
+  const project = makeProject({ id: 's4', duration: 25, sourceIn: 0, sourceOut: 25 });
+  const understanding = makeUnderstanding('s4', {
+    freezes: [{ id: 'fr1', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 4, sourceEndSeconds: 10, durationSeconds: 6, method: 'ffmpeg-freezedetect' }],
+    captions: [{ id: 'c1', sourceId: 'm1', streamId: 'a1', text: 'Step 2: look at this config option on the screen.', sourceStartSeconds: 5, sourceEndSeconds: 9, timelineStartSeconds: 5, timelineEndSeconds: 9 }]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const fr = doc.recommendations.find(r => r.type === 'freeze_frame');
+  assert.ok(fr);
+  assert.equal(fr.safeTrimWindow.safe, false);
+  assert.equal(fr.safeTrimWindow.speechOverlap, true);
+  assert.ok(fr.contextDependencies.length >= 2);
+  assert.equal(fr.findingKind, 'requires_review');
+  assert.equal(fr.severity, 'info');
+});
+
+test('Scenario 5: visually significant rapid scene burst is flagged as noisy visual churn', async () => {
+  const project = makeProject({ id: 's5', duration: 25, sourceIn: 0, sourceOut: 25 });
+  const understanding = makeUnderstanding('s5', {
+    shotBoundaries: [
+      { id: 'sb1', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 5.0, score: 26, method: 'ffmpeg-scdet' },
+      { id: 'sb2', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 5.9, score: 24, method: 'ffmpeg-scdet' },
+      { id: 'sb3', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 6.8, score: 22, method: 'ffmpeg-scdet' },
+      { id: 'sb4', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 18.0, score: 28, method: 'ffmpeg-scdet' }
+    ]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const burst = doc.recommendations.find(r => r.evidence[0]?.refId === 'sb1');
+  const clean = doc.recommendations.find(r => r.evidence[0]?.refId === 'sb4');
+  assert.ok(burst && clean);
+  assert.equal(burst.noisyVisualBurst, true);
+  assert.equal(burst.findingKind, 'requires_review');
+  assert.equal(clean.noisyVisualBurst, undefined);
+  assert.ok(clean.ranking.priorityIndex > burst.ranking.priorityIndex);
+});
+
+test('Scenario 6: nonzero sync offset and trimmed EDL segment map accurately and flag out-of-trim events', async () => {
+  const project = makeProject({ id: 's6', sourceIn: 10, sourceOut: 30, videoOffset: 4.5 });
+  const inTrim = resolveEventTimeMapping(
+    { sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 15, sourceEndSeconds: 18 },
+    { project }
+  );
+  assert.equal(inTrim.status, 'mapped_edl');
+  assert.equal(inTrim.timelineStartSeconds, 5);
+  assert.equal(inTrim.timelineEndSeconds, 8);
+
+  const outTrim = resolveEventTimeMapping(
+    { sourceId: 'm1', streamId: 'a1', sourceStartSeconds: 2, sourceEndSeconds: 5 },
+    { project }
+  );
+  assert.equal(outTrim.status, 'outside_edl_trim');
+  assert.equal(outTrim.timelineStartSeconds, null);
+
+  const unmapped = resolveEventTimeMapping(
+    { sourceId: 'other-src', streamId: 'other-stream', sourceStartSeconds: 2, sourceEndSeconds: 4 },
+    { project: makeProject({ id: 's6b', hasVideo: false, hasAudio: true }) }
+  );
+  assert.equal(unmapped.status, 'source_only_unmapped');
+  assert.equal(unmapped.timelineStartSeconds, null);
+
+  const understanding = makeUnderstanding('s6', {
+    audioEvents: [
+      { id: 'p-in', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 15, sourceEndSeconds: 18, durationSeconds: 3, method: 'ffmpeg-silencedetect' },
+      { id: 'p-out', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 2, sourceEndSeconds: 5, durationSeconds: 3, method: 'ffmpeg-silencedetect' }
+    ]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const recIn = doc.recommendations.find(r => r.evidence[0]?.refId === 'p-in');
+  const recOut = doc.recommendations.find(r => r.evidence[0]?.refId === 'p-out');
+  assert.equal(recIn.startTime, 5);
+  assert.equal(recIn.endTime, 8);
+  assert.equal(recOut.timeMapping.status, 'outside_edl_trim');
+  assert.equal(recOut.findingKind, 'requires_review');
+  assert.equal(recOut.startTime, null);
+});
+
+test('Scenario 7: ambiguous unverified sync evidence triggers review, blocks auto-trust, and keeps source-combo compatibility', async () => {
+  const project = makeProject({ id: 's7', sourceIn: 0, sourceOut: 20, videoOffset: 2.0, videoManual: true, videoSyncStatus: 'manual_unverified' });
+  const understanding = makeUnderstanding('s7', {
+    audioEvents: [
+      { id: 'p-amb', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 1.5, sourceEndSeconds: 4.0, durationSeconds: 2.5, method: 'ffmpeg-silencedetect' }
+    ],
+    highlights: [
+      { id: 'hl-1', kind: 'callout', title: 'Check step', reason: 'Uncalibrated hint', timelineStartSeconds: 2.0, timelineEndSeconds: 5.0, basis: 'mock' }
+    ]
+  });
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  for (const r of doc.recommendations) {
+    assert.deepEqual(validateEngineRecommendation(r), []);
+    assert.equal(r.autoApply, false);
+  }
+  const pause = doc.recommendations.find(r => r.evidence[0]?.refId === 'p-amb');
+  assert.equal(pause.findingKind, 'requires_review');
+  assert.ok(pause.conflictsWith.some(c => c.kind === 'blocked_by_sync'));
+  assert.ok(pause.conflictsWith.some(c => c.kind === 'contradiction'));
+
+  // Audio-only and video-only projects work cleanly
+  const audioOnlyDoc = await runRecommendationEngine({
+    project: makeProject({ id: 'ao', hasVideo: false, hasAudio: true }),
+    understanding: makeUnderstanding('ao', {
+      audioEvents: [{ id: 'pa', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 2, sourceEndSeconds: 5, durationSeconds: 3, method: 'ffmpeg-silencedetect' }]
+    }),
+    persist: false
+  });
+  assert.equal(audioOnlyDoc.recommendations.length, 1);
+
+  const videoOnlyDoc = await runRecommendationEngine({
+    project: makeProject({ id: 'vo', hasVideo: true, hasAudio: false }),
+    understanding: makeUnderstanding('vo', {
+      blacks: [{ id: 'b1', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 1, sourceEndSeconds: 2, durationSeconds: 1, method: 'ffmpeg-blackdetect' }]
+    }),
+    persist: false
+  });
+  assert.ok(videoOnlyDoc.recommendations.some(r => r.type === 'black_frame'));
+
+  // Presentation helpers work accurately
+  assert.equal(formatExecutionModeLabel({ actionSupported: true, executionMode: 'edl_graphic_patch' }).tone, 'supported');
+  assert.equal(formatExecutionModeLabel({ actionSupported: true, executionMode: 'manual_review_operation' }).tone, 'review');
+  assert.equal(formatExecutionModeLabel({ actionSupported: false, executionMode: 'unsupported' }).tone, 'unsupported');
+  const tags = summarizeRecommendationSafety(pause);
+  assert.ok(tags.some(t => t.includes('conflict')));
+
+  // Ranking sanity check
+  const ranked = computePriorityRanking(pause);
+  assert.ok(ranked.priorityIndex >= 0 && ranked.priorityIndex <= 100);
+  assert.equal(ranked.isProbability, false);
+});

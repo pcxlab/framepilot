@@ -15,7 +15,9 @@ import {
   filterRecommendations,
   filterTranscriptSegments,
   fmtTimecode,
-  getProposalSafetyState
+  formatExecutionModeLabel,
+  getProposalSafetyState,
+  summarizeRecommendationSafety
 } from '../intelligencePresentation';
 import { fmtRelativeTime } from '../format';
 import {
@@ -57,6 +59,7 @@ export function IntelligenceView({
   const [modelAvailable, setModelAvailable] = useState<boolean>(false);
   const [recStatus, setRecStatus] = useState<RecommendationStatusResponse | null>(null);
   const [recommendations, setRecommendations] = useState<EngineRecommendation[]>([]);
+  const [noRecReasons, setNoRecReasons] = useState<string[]>([]);
   const [proposals, setProposals] = useState<ProposedEdlDocument[]>([]);
 
   const [transcriptQuery, setTranscriptQuery] = useState('');
@@ -97,8 +100,10 @@ export function IntelligenceView({
       if (rStatusRes.enabled) {
         const recsRes = await api.getRecommendations();
         setRecommendations(recsRes.recommendations ?? []);
+        setNoRecReasons(recsRes.noRecommendationReasons ?? []);
       } else {
         setRecommendations([]);
+        setNoRecReasons([]);
       }
     } catch (err) {
       setError((err as Error).message);
@@ -197,6 +202,7 @@ export function IntelligenceView({
     try {
       const res = await api.runRecommendationEngine();
       setRecommendations(res.recommendations ?? []);
+      setNoRecReasons(res.noRecommendationReasons ?? []);
       setNotice(
         `Generated ${res.stats.generatedThisRun} recommendation(s): ${res.stats.addedThisRun} added, ${res.stats.duplicatesSkipped} duplicate(s) skipped.`
       );
@@ -745,13 +751,23 @@ export function IntelligenceView({
             <div className="empty-state">
               <SparkIcon size={24} className="empty-icon-svg" />
               <h3>No matching recommendations</h3>
-              <p>Run audio/visual intelligence and click <strong>Generate recommendations</strong> to analyze findings.</p>
+              {recommendations.length === 0 && noRecReasons.length > 0 ? (
+                <ul className="intel-no-rec-list">
+                  {noRecReasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>Run audio/visual intelligence and click <strong>Generate recommendations</strong> to analyze findings.</p>
+              )}
             </div>
           ) : (
             <div className="intel-list">
               {filteredRecs.map(rec => {
                 const selected = selectedRecIds.has(rec.id);
                 const expanded = expandedEvidenceId === rec.id;
+                const execInfo = formatExecutionModeLabel(rec);
+                const safetyTags = summarizeRecommendationSafety(rec);
                 return (
                   <article key={rec.id} className={`intel-rec-card ${selected ? 'is-selected' : ''}`}>
                     <div className="intel-rec-head">
@@ -759,6 +775,7 @@ export function IntelligenceView({
                         <input
                           type="checkbox"
                           checked={selected}
+                          disabled={rec.actionSupported === false}
                           onChange={() => {
                             setSelectedRecIds(prev => {
                               const next = new Set(prev);
@@ -771,10 +788,21 @@ export function IntelligenceView({
                         <strong>{rec.title}</strong>
                       </label>
                       <div className="intel-rec-badges">
+                        {rec.ranking && (
+                          <span
+                            className="mini-pill pill-muted"
+                            title={rec.ranking.meaning}
+                          >
+                            priority {rec.ranking.priorityIndex} ({rec.ranking.tier})
+                          </span>
+                        )}
                         <span className="mini-pill pill-selected">{rec.category}</span>
                         <span className={`mini-pill ${rec.severity === 'high' ? 'pill-warn' : 'pill-muted'}`}>{rec.severity}</span>
                         <span className="mini-pill pill-muted">{rec.findingKind}</span>
-                        <span className="mini-pill pill-muted">
+                        <span className={`mini-pill ${execInfo.tone === 'supported' ? 'pill-selected' : execInfo.tone === 'unsupported' ? 'pill-warn' : 'pill-muted'}`}>
+                          {execInfo.label}
+                        </span>
+                        <span className="mini-pill pill-muted" title={`Confidence basis: ${rec.confidence.basis}`}>
                           conf: {rec.confidence.score !== null ? `${Math.round(rec.confidence.score * 100)}%` : rec.confidence.level}
                         </span>
                         <button
@@ -787,15 +815,37 @@ export function IntelligenceView({
                       </div>
                     </div>
                     <p className="intel-rec-desc">{rec.description}</p>
-                    <p className="mono-meta">Rationale: {rec.rationale}</p>
+                    <p className="mono-meta">Why: {rec.rationale}</p>
+                    {rec.expectedEffect && (
+                      <p className="mono-meta">Expected effect: {rec.expectedEffect}</p>
+                    )}
+                    {safetyTags.length > 0 && (
+                      <div className="intel-rec-badges">
+                        {safetyTags.map((tag, idx) => (
+                          <span key={idx} className={`mini-pill ${tag.includes('conflict') || tag.includes('unsafe') || tag.includes('Unmapped') || tag.includes('Outside') ? 'pill-warn' : 'pill-muted'}`}>
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {rec.risks && rec.risks.length > 0 && (
+                      <p className="mono-meta intel-risk-line">Risk / caution: {rec.risks.join(' · ')}</p>
+                    )}
+                    {rec.reviewGuidance && (
+                      <p className="mono-meta">Review guidance: {rec.reviewGuidance}</p>
+                    )}
                     <div className="intel-rec-foot">
-                      <span className="mono-meta">ID: {rec.id} · status: {rec.status} · autoApply: false</span>
+                      <span className="mono-meta">
+                        ID: {rec.id} · status: {rec.status}
+                        {rec.timeMapping ? ` · map: ${rec.timeMapping.status}` : ''}
+                        {' '}· autoApply: false
+                      </span>
                       <button
                         type="button"
                         className="link-btn btn-xs"
                         onClick={() => setExpandedEvidenceId(expanded ? null : rec.id)}
                       >
-                        {expanded ? 'Hide evidence' : `Inspect evidence (${rec.evidence.length})`}
+                        {expanded ? 'Hide details' : `Inspect evidence & conflicts (${rec.evidence.length}${rec.conflictsWith?.length ? `, ${rec.conflictsWith.length} conflict` : ''})`}
                       </button>
                     </div>
                     {expanded && (
@@ -806,6 +856,23 @@ export function IntelligenceView({
                             {ev.sourceStartSeconds !== null ? ` (src ${fmtTimecode(ev.sourceStartSeconds)})` : ''}
                           </div>
                         ))}
+                        {rec.timeMapping && (
+                          <div className="mono-meta">[timeMapping] {rec.timeMapping.status}: {rec.timeMapping.note}</div>
+                        )}
+                        {rec.conflictsWith && rec.conflictsWith.length > 0 && (
+                          <div className="intel-conflict-list">
+                            {rec.conflictsWith.map((c, idx) => (
+                              <div key={idx} className="mono-meta intel-risk-line">
+                                [conflict:{c.kind}] {c.recId}: {c.detail}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {rec.ranking && (
+                          <div className="mono-meta">
+                            [ranking] {rec.ranking.priorityIndex}/100 ({rec.ranking.tier}) — {rec.ranking.factors.map(f => `${f.factor} ${f.delta >= 0 ? '+' : ''}${f.delta}`).join(', ')}
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>

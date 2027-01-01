@@ -2329,6 +2329,22 @@ label.upload-trigger:focus-within {
   color: var(--text-primary);
   font-size: 12px;
 }
+.intel-risk-line {
+  color: var(--status-warn, #f5b942);
+}
+.intel-conflict-list {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.intel-no-rec-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 520px;
+}
 .intel-rec-card {
   display: flex;
   flex-direction: column;
