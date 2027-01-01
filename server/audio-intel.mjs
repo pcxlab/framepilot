@@ -560,9 +560,19 @@ export async function runAudioIntelligence({
   try {
     await fs.mkdir(path.join(workspaceDir, project.id), { recursive: true });
 
+    const hasValidDur = typeof totalDur === 'number' && Number.isFinite(totalDur) && totalDur > 0;
+    const safeTotalDur = hasValidDur ? totalDur : null;
+
     // Phase 1: Silence & pause detection (fast, deterministic, independent; skipped when disabled)
     if (!shouldSkipSilence) {
-      onProgress?.({ phase: 'silence', percent: 5, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
+      onProgress?.({
+        phase: 'silence',
+        progressMode: 'indeterminate',
+        percent: null,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: safeTotalDur,
+        sourceName: media.name
+      });
       try {
         const silenceRes = await runFfmpegCapture({
           ffmpegBin,
@@ -576,9 +586,16 @@ export async function runAudioIntelligence({
           ],
           onChild: c => { activeChild = c; },
           onStderrTime: sec => {
-            if (totalDur && totalDur > 0) {
-              const pct = Math.min(20, Math.max(5, Math.round(5 + (sec / totalDur) * 15)));
-              onProgress?.({ phase: 'silence', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+            if (hasValidDur && Number.isFinite(sec) && sec >= 0) {
+              const pct = Math.min(99, Math.max(0, Math.round((sec / totalDur) * 100)));
+              onProgress?.({
+                phase: 'silence',
+                progressMode: 'determinate',
+                percent: pct,
+                currentTimeSeconds: roundSec(sec),
+                totalDurationSeconds: totalDur,
+                sourceName: media.name
+              });
             }
           }
         });
@@ -607,7 +624,14 @@ export async function runAudioIntelligence({
 
     // Phase 2: Built-in FFmpeg whisper.cpp transcription (independent — does not erase silence results on failure)
     if (!shouldSkipTranscription) {
-      onProgress?.({ phase: 'transcribing', percent: 20, currentTimeSeconds: 0, totalDurationSeconds: totalDur });
+      onProgress?.({
+        phase: 'transcribing',
+        progressMode: 'indeterminate',
+        percent: null,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: safeTotalDur,
+        sourceName: media.name
+      });
       try {
         await assertValidModelFile(resolvedModelPath);
 
@@ -633,9 +657,16 @@ export async function runAudioIntelligence({
           ],
           onChild: c => { activeChild = c; },
           onStderrTime: sec => {
-            if (totalDur && totalDur > 0) {
-              const pct = Math.min(98, Math.max(20, Math.round(20 + (sec / totalDur) * 78)));
-              onProgress?.({ phase: 'transcribing', percent: pct, currentTimeSeconds: roundSec(sec), totalDurationSeconds: totalDur });
+            if (hasValidDur && Number.isFinite(sec) && sec >= 0) {
+              const pct = Math.min(99, Math.max(0, Math.round((sec / totalDur) * 100)));
+              onProgress?.({
+                phase: 'transcribing',
+                progressMode: 'determinate',
+                percent: pct,
+                currentTimeSeconds: roundSec(sec),
+                totalDurationSeconds: totalDur,
+                sourceName: media.name
+              });
             }
           }
         });
@@ -662,10 +693,15 @@ export async function runAudioIntelligence({
       }
     }
 
+    const hasValidSilence = silenceResult.status === 'ok';
+    const hasValidTranscription = transcriptionResult.status === 'ok';
+    const anyFailed = transcriptionResult.status === 'failed' || silenceResult.status === 'failed';
+    const anyValid = hasValidSilence || hasValidTranscription;
+
     const overallStatus =
-      transcriptionResult.status === 'failed' && silenceResult.status === 'failed'
+      anyFailed && !anyValid
         ? 'failed'
-        : transcriptionResult.status === 'failed' || silenceResult.status === 'failed'
+        : anyFailed
           ? 'partial'
           : (transcriptionResult.status === 'skipped' || preservedTranscription) &&
               (silenceResult.status === 'skipped' || preservedSilence)
@@ -714,7 +750,20 @@ export async function runAudioIntelligence({
     };
 
     await saveProjectIntelligence(workspaceDir, project.id, doc);
-    onProgress?.({ phase: 'complete', percent: 100, currentTimeSeconds: totalDur ?? 0, totalDurationSeconds: totalDur });
+    const allActiveFailed =
+      (!shouldSkipSilence || !shouldSkipTranscription) &&
+      (shouldSkipSilence || silenceResult.status === 'failed') &&
+      (shouldSkipTranscription || transcriptionResult.status === 'failed');
+    if (overallStatus !== 'failed' && !allActiveFailed) {
+      onProgress?.({
+        phase: 'complete',
+        progressMode: 'determinate',
+        percent: 100,
+        currentTimeSeconds: hasValidDur ? totalDur : 0,
+        totalDurationSeconds: safeTotalDur,
+        sourceName: media.name
+      });
+    }
     return doc;
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);

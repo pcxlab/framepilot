@@ -12,11 +12,15 @@ import type {
 } from '../types';
 import {
   buildAppliedHistoryRows,
+  buildIntelSourceRows,
   computeIntelligenceOverview,
   filterRecommendations,
   filterTranscriptSegments,
   fmtTimecode,
   formatExecutionModeLabel,
+  formatIntelComponentStatus,
+  formatIntelJobStatus,
+  formatSyncProvenanceLabel,
   getProposalSafetyState,
   summarizeRecommendationSafety
 } from '../intelligencePresentation';
@@ -61,11 +65,16 @@ export function IntelligenceView({
   const whisperFeature = featureMap['whisper-transcription'] ?? null;
   const visualFeature = featureMap['visual-analysis'] ?? null;
   const [job, setJob] = useState<IntelligenceJobStatus | null>(null);
+  const [busyOtherProject, setBusyOtherProject] = useState<boolean>(false);
+  const [cancelInFlight, setCancelInFlight] = useState<boolean>(false);
   const [modelAvailable, setModelAvailable] = useState<boolean>(false);
   const [recStatus, setRecStatus] = useState<RecommendationStatusResponse | null>(null);
   const [recommendations, setRecommendations] = useState<EngineRecommendation[]>([]);
   const [noRecReasons, setNoRecReasons] = useState<string[]>([]);
   const [proposals, setProposals] = useState<ProposedEdlDocument[]>([]);
+
+  const activeProjectIdRef = useRef<string>(project.id);
+  const fetchGenRef = useRef<number>(0);
 
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [catFilter, setCatFilter] = useState('all');
@@ -88,6 +97,10 @@ export function IntelligenceView({
     : null;
 
   const refreshAll = useCallback(async () => {
+    const reqProjectId = project.id;
+    const reqGen = ++fetchGenRef.current;
+    const isCurrent = () => activeProjectIdRef.current === reqProjectId && fetchGenRef.current === reqGen;
+
     setError(null);
     try {
       const [intelRes, statusRes, featRes, rStatusRes, propRes] = await Promise.all([
@@ -97,8 +110,14 @@ export function IntelligenceView({
         api.getRecommendStatus(),
         api.getProposals()
       ]);
+      if (!isCurrent()) return;
       setIntelligence(intelRes.intelligence);
-      setJob(statusRes.activeJob);
+      const scopedJob =
+        statusRes.activeJob && statusRes.activeJob.projectId === reqProjectId
+          ? statusRes.activeJob
+          : null;
+      setJob(scopedJob);
+      setBusyOtherProject(Boolean(statusRes.busyOtherProject));
       setModelAvailable(statusRes.modelAvailable);
       if (featRes?.features) {
         const nextMap: Record<string, FeatureRegistryEntry> = {};
@@ -114,6 +133,7 @@ export function IntelligenceView({
 
       if (rStatusRes.enabled) {
         const recsRes = await api.getRecommendations();
+        if (!isCurrent()) return;
         setRecommendations(recsRes.recommendations ?? []);
         setNoRecReasons(recsRes.noRecommendationReasons ?? []);
       } else {
@@ -121,48 +141,76 @@ export function IntelligenceView({
         setNoRecReasons([]);
       }
     } catch (err) {
+      if (!isCurrent()) return;
       setError((err as Error).message);
     } finally {
-      setLoading(false);
+      if (isCurrent()) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [project.id]);
 
   useEffect(() => {
+    // Immediately clear previous project's live status before loading the new project.
+    activeProjectIdRef.current = project.id;
+    fetchGenRef.current += 1;
     setLoading(true);
+    setJob(null);
+    setBusyOtherProject(false);
+    setCancelInFlight(false);
+    setIntelligence(null);
+    setError(null);
+    setNotice(null);
     setSelectedRecIds(new Set());
     void refreshAll();
   }, [project.id, refreshAll]);
 
-  // Poll active audio/visual intelligence jobs
+  // Poll active intelligence jobs for the current project (or while another project holds the lock)
   useEffect(() => {
-    if (job?.status !== 'running') return;
+    const shouldPoll = job?.status === 'running' || busyOtherProject;
+    if (!shouldPoll) return;
+    const pollProjectId = project.id;
     let cancelled = false;
     const timer = window.setInterval(async () => {
       try {
         const st = await api.getIntelligenceStatus();
-        if (cancelled) return;
-        setJob(st.activeJob);
-        if (st.activeJob && st.activeJob.status !== 'running') {
+        if (cancelled || activeProjectIdRef.current !== pollProjectId) return;
+        const scopedJob =
+          st.activeJob && st.activeJob.projectId === pollProjectId
+            ? st.activeJob
+            : null;
+        const wasBusyOther = busyOtherProject;
+        setBusyOtherProject(Boolean(st.busyOtherProject));
+        if (scopedJob) {
+          setJob(scopedJob);
+        } else if (!wasBusyOther && job?.status === 'running') {
+          setJob(null);
+        }
+        if (scopedJob && scopedJob.status !== 'running') {
+          setCancelInFlight(false);
           await refreshAll();
-          if (!cancelled) {
-            setNotice(
-              st.activeJob.status === 'completed'
-                ? `${st.activeJob.kind === 'visual' ? 'Visual' : 'Audio'} intelligence completed.`
-                : st.activeJob.status === 'cancelled'
-                  ? 'Analysis cancelled.'
-                  : st.activeJob.error || 'Analysis failed.'
-            );
+          if (!cancelled && activeProjectIdRef.current === pollProjectId) {
+            const settled = formatIntelJobStatus(scopedJob);
+            if (settled.state === 'completed') {
+              setNotice(`${settled.label}.`);
+            } else if (settled.state === 'partial') {
+              setNotice(settled.warningSummary ? `${settled.label}: ${settled.warningSummary}` : `${settled.label}.`);
+            } else if (settled.state === 'cancelled') {
+              setNotice(`${settled.label}. Previously stored results remain preserved.`);
+            } else if (settled.state === 'failed') {
+              setNotice(null);
+            }
           }
         }
       } catch {
-        // transient
+        // transient polling failure; keep existing state visible
       }
     }, 1000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [job?.status, refreshAll]);
+  }, [job?.status, busyOtherProject, project.id, refreshAll]);
 
   function handleSeek(seconds: number | null | undefined) {
     if (seconds == null || !Number.isFinite(seconds)) return;
@@ -202,6 +250,7 @@ export function IntelligenceView({
   }
 
   async function handleRunAudio() {
+    const reqProjectId = project.id;
     setBusyAction(true);
     setError(null);
     setNotice(null);
@@ -215,35 +264,82 @@ export function IntelligenceView({
         payload.skipSilence = true;
       }
       const res = await api.runAudioIntelligence(payload);
-      setJob(res.job);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      if (res.job && res.job.projectId === reqProjectId) {
+        setJob(res.job);
+      }
     } catch (err) {
-      setError((err as Error).message);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      const message = (err as Error).message;
+      setError(message);
+      if (/another intelligence job/i.test(message)) {
+        setBusyOtherProject(true);
+      }
     } finally {
-      setBusyAction(false);
+      if (activeProjectIdRef.current === reqProjectId) {
+        setBusyAction(false);
+      }
     }
   }
 
   async function handleRunVisual() {
+    const reqProjectId = project.id;
     setBusyAction(true);
     setError(null);
     setNotice(null);
     try {
       const res = await api.runVisualIntelligence();
-      setJob(res.job);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      if (res.job && res.job.projectId === reqProjectId) {
+        setJob(res.job);
+      }
     } catch (err) {
-      setError((err as Error).message);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      const message = (err as Error).message;
+      setError(message);
+      if (/another intelligence job/i.test(message)) {
+        setBusyOtherProject(true);
+      }
     } finally {
-      setBusyAction(false);
+      if (activeProjectIdRef.current === reqProjectId) {
+        setBusyAction(false);
+      }
     }
   }
 
   async function handleCancelJob() {
+    if (cancelInFlight || !job || job.status !== 'running') return;
+    const reqProjectId = project.id;
+    setCancelInFlight(true);
+    setError(null);
     try {
       const res = await api.cancelIntelligence();
-      setJob(res.activeJob);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      if (res.activeJob && res.activeJob.projectId === reqProjectId) {
+        setJob(res.activeJob);
+      }
     } catch (err) {
+      if (activeProjectIdRef.current !== reqProjectId) return;
       setError((err as Error).message);
+    } finally {
+      if (activeProjectIdRef.current === reqProjectId) {
+        setCancelInFlight(false);
+      }
     }
+  }
+
+  async function handleRetryLastJob() {
+    if (!job || busyAction || isJobRunning || busyOtherProject || !project.media.length) return;
+    if (job.kind === 'visual') {
+      const visualReady = visualFeature ? visualFeature.ready : true;
+      if (!visualReady) return;
+      await handleRunVisual();
+      return;
+    }
+    const silenceReady = silenceFeature ? silenceFeature.ready : true;
+    const whisperReady = whisperFeature ? whisperFeature.ready : modelAvailable;
+    if (!silenceReady && !whisperReady) return;
+    await handleRunAudio();
   }
 
   async function handleGenerateRecommendations() {
@@ -332,8 +428,45 @@ export function IntelligenceView({
     [recommendations, catFilter, sevFilter, statusFilter, kindFilter]
   );
   const appliedHistory = useMemo(() => buildAppliedHistoryRows(edl), [edl]);
+  const jobDisplay = useMemo(() => formatIntelJobStatus(job), [job]);
   const isJobRunning = job?.status === 'running';
   const currentEdlHash = edl?.edlHash ?? null;
+
+  const silenceStatus = useMemo(
+    () => formatIntelComponentStatus(intelligence, silenceFeature ?? { id: 'silence-detection', enabled: true, available: true, ready: true }),
+    [intelligence, silenceFeature]
+  );
+  const whisperStatus = useMemo(
+    () => formatIntelComponentStatus(intelligence, whisperFeature ?? { id: 'whisper-transcription', enabled: true, available: modelAvailable, ready: modelAvailable }),
+    [intelligence, whisperFeature, modelAvailable]
+  );
+  const visualStatus = useMemo(
+    () => formatIntelComponentStatus(intelligence, visualFeature ?? { id: 'visual-analysis', enabled: true, available: true, ready: true }),
+    [intelligence, visualFeature]
+  );
+  const sourceRows = useMemo(() => buildIntelSourceRows(intelligence), [intelligence]);
+  const audioProvenance = useMemo(
+    () => formatSyncProvenanceLabel(intelligence?.syncMapping?.verificationState),
+    [intelligence?.syncMapping?.verificationState]
+  );
+  const hasRetainedResults = overview.transcriptAvailable || overview.audioAvailable || overview.visualAvailable;
+  const canRetryCurrentJob = Boolean(
+    jobDisplay.canRetry &&
+      !busyAction &&
+      !isJobRunning &&
+      !busyOtherProject &&
+      project.media.length > 0 &&
+      (job?.kind === 'visual'
+        ? visualFeature ? visualFeature.ready : true
+        : (silenceFeature ? silenceFeature.ready : true) || (whisperFeature ? whisperFeature.ready : modelAvailable))
+  );
+
+  const toneToPill = (tone: string) => {
+    if (tone === 'ok') return 'pill-ready';
+    if (tone === 'warn' || tone === 'error') return 'pill-warn';
+    if (tone === 'info' || tone === 'active') return 'pill-selected';
+    return 'pill-muted';
+  };
 
   const presenterSpans = useMemo(
     () => (edl?.segments ?? []).filter(s => s.presenter?.visible),
@@ -365,24 +498,115 @@ export function IntelligenceView({
         </div>
       </div>
 
-      {/* Live Job Progress */}
-      {isJobRunning && job && (
-        <div className="render-status-banner is-rendering">
+      {/* Live or Last-Run Job Status (Stage 2 helper-driven) */}
+      {busyOtherProject && (
+        <div className="sync-stale-banner" role="status" aria-live="polite">
+          <AlertIcon size={14} />
+          <span>Another project is currently running analysis. New runs are temporarily unavailable until it finishes.</span>
+        </div>
+      )}
+
+      {job && jobDisplay.state !== 'idle' && (
+        <div
+          className={`render-status-banner intel-job-banner tone-${jobDisplay.tone} ${isJobRunning ? 'is-rendering' : jobDisplay.state === 'completed' ? 'is-ready' : ''}`}
+          role="region"
+          aria-label="Intelligence job status"
+        >
           <div className="render-banner-left">
-            <span className="render-icon"><SparkIcon size={16} /></span>
+            <span className={`render-icon ${jobDisplay.state === 'completed' ? 'is-ready' : ''}`}>
+              {jobDisplay.tone === 'error' || jobDisplay.tone === 'warn' ? <AlertIcon size={16} /> : <SparkIcon size={16} />}
+            </span>
             <div>
               <div className="render-title-row">
-                <h2>Running {job.kind === 'visual' ? 'Visual' : 'Audio'} Intelligence — {job.percent}%</h2>
-                <span className="state-tag tag-needs_input">{job.phase.toUpperCase()}</span>
+                <h2 role="status" aria-live="polite">
+                  {jobDisplay.label}
+                </h2>
+                <span className={`mini-pill ${toneToPill(jobDisplay.tone)}`}>
+                  {jobDisplay.progressText || jobDisplay.state.toUpperCase()}
+                </span>
               </div>
-              <div className="render-progress-bar render-banner-progress">
-                <div className="render-progress-fill" style={{ width: `${Math.max(3, job.percent)}%` }} />
+              <div className="intel-job-meta">
+                {jobDisplay.sourceName && (
+                  <span className="mono-meta">Source: {jobDisplay.sourceName}</span>
+                )}
+                {job.activeComponents && job.activeComponents.length > 0 && (
+                  job.activeComponents.map(comp => (
+                    <span key={comp} className="mini-pill pill-muted">{comp}</span>
+                  ))
+                )}
               </div>
+              {jobDisplay.progressMode === 'determinate' && isJobRunning && jobDisplay.percent !== null && (
+                <div
+                  className="render-progress-bar render-banner-progress"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={jobDisplay.percent}
+                  aria-label="Current phase progress"
+                >
+                  <div className="render-progress-fill" style={{ width: `${Math.max(2, jobDisplay.percent)}%` }} />
+                </div>
+              )}
+              {jobDisplay.progressMode === 'indeterminate' && isJobRunning && (
+                <div
+                  className="render-progress-bar render-banner-progress"
+                  role="progressbar"
+                  aria-label="Analysis in progress"
+                >
+                  <div className="render-progress-fill is-indeterminate" />
+                </div>
+              )}
+              {jobDisplay.warningSummary && (
+                <p className="mono-meta intel-risk-line">{jobDisplay.warningSummary}</p>
+              )}
+              {jobDisplay.error && (
+                <p className="mono-meta intel-risk-line">{jobDisplay.error}</p>
+              )}
+              {(jobDisplay.state === 'failed' || jobDisplay.state === 'cancelled') && hasRetainedResults && (
+                <p className="mono-meta">Displayed results below are retained from an earlier run.</p>
+              )}
             </div>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => void handleCancelJob()}>
-            Cancel
-          </button>
+          <div className="render-banner-actions">
+            {jobDisplay.canCancel && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={cancelInFlight}
+                onClick={() => void handleCancelJob()}
+              >
+                {cancelInFlight ? 'Cancelling…' : 'Cancel'}
+              </button>
+            )}
+            {jobDisplay.canRetry && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!canRetryCurrentJob}
+                title={
+                  busyOtherProject
+                    ? 'Another project is currently running analysis.'
+                    : !canRetryCurrentJob
+                      ? 'Enable the required feature or check dependencies before retrying.'
+                      : 'Retry this intelligence run'
+                }
+                onClick={() => void handleRetryLastJob()}
+              >
+                <RefreshIcon size={13} />
+                <span>Retry</span>
+              </button>
+            )}
+            {!isJobRunning && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                aria-label="Dismiss job status"
+                onClick={() => setJob(null)}
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -444,8 +668,8 @@ export function IntelligenceView({
           <div className="panel-head-inline">
             <div className="panel-head-title">
               <h2>Intelligence Overview</h2>
-              <span className={`state-tag tag-${overview.overallStatus === 'complete' ? 'complete' : 'needs_input'}`}>
-                {overview.overallStatus.toUpperCase()}
+              <span className={`mini-pill ${overview.overallStatus === 'complete' ? 'pill-ready' : overview.overallStatus === 'partial' || overview.overallStatus === 'failed' ? 'pill-warn' : 'pill-muted'}`}>
+                {overview.overallStatus.replace(/_/g, ' ').toUpperCase()}
               </span>
             </div>
             <div className="intel-actions-row">
@@ -475,8 +699,8 @@ export function IntelligenceView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={busyAction || isJobRunning || !project.media.length || !canRunAudio}
-                      title={audioTitle}
+                      disabled={busyAction || isJobRunning || busyOtherProject || !project.media.length || !canRunAudio}
+                      title={busyOtherProject ? 'Another project is currently running analysis.' : audioTitle}
                       onClick={() => void handleRunAudio()}
                     >
                       <AudioIcon size={14} />
@@ -485,8 +709,8 @@ export function IntelligenceView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={busyAction || isJobRunning || !project.media.length || !visualReady}
-                      title={visualTitle}
+                      disabled={busyAction || isJobRunning || busyOtherProject || !project.media.length || !visualReady}
+                      title={busyOtherProject ? 'Another project is currently running analysis.' : visualTitle}
                       onClick={() => void handleRunVisual()}
                     >
                       <FilmIcon size={14} />
@@ -554,6 +778,90 @@ export function IntelligenceView({
             </div>
           )}
 
+          {intelligence?.stale && (
+            <div className="sync-stale-banner" role="status">
+              <AlertIcon size={14} />
+              <span>Audio intelligence may be stale: {intelligence.staleReason || 'Source metadata changed since the last run.'}</span>
+            </div>
+          )}
+          {intelligence?.visualAnalysis?.stale && (
+            <div className="sync-stale-banner" role="status">
+              <AlertIcon size={14} />
+              <span>Visual analysis may be stale: {intelligence.visualAnalysis.staleReason || 'Video source metadata changed since the last run.'}</span>
+            </div>
+          )}
+
+          {/* Compact Feature & Component Review Rows */}
+          <span className="stat-label intel-section-label">FEATURE &amp; RUN STATUS</span>
+          <div className="intel-status-list">
+            {([
+              ['Silence detection', silenceStatus],
+              ['Whisper transcription', whisperStatus],
+              ['Visual analysis', visualStatus]
+            ] as const).map(([label, st]) => (
+              <div key={st.featureId} className="intel-status-row">
+                <div className="intel-status-row-main">
+                  <strong>{label}</strong>
+                  <span className={`mini-pill ${toneToPill(st.tone)}`}>{st.label}</span>
+                  {(!st.enabled || !st.available) && st.hasHistoricalResults && (
+                    <span className="mono-meta">Last run: {st.resultStatus.replace(/_/g, ' ')}</span>
+                  )}
+                </div>
+                <span className="mono-meta">
+                  {st.enabled ? 'Enabled' : 'Disabled'} · {st.available ? 'Available' : 'Unavailable'}
+                </span>
+                {st.note && (
+                  <span className={`mono-meta intel-status-row-note ${st.tone === 'error' ? 'intel-risk-line' : ''}`}>
+                    {st.note}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {/* Grounded Source Attribution & Sync Provenance Rows */}
+          {sourceRows.length > 0 && (
+            <>
+              <span className="stat-label intel-section-label">ANALYZED SOURCES &amp; SYNC PROVENANCE</span>
+              {intelligence?.visualAnalysis?.error && (
+                <div className="edl-warning-row sev-warning intel-banner">
+                  <AlertIcon size={14} />
+                  <span>
+                    Visual analysis {intelligence.visualAnalysis.status === 'partial' ? 'component warning (not necessarily all sources)' : 'error'}: {intelligence.visualAnalysis.error}
+                  </span>
+                </div>
+              )}
+              <div className="intel-status-list">
+                {sourceRows.map(row => (
+                  <div key={row.id} className="intel-status-row">
+                    <div className="intel-status-row-main">
+                      <span className="mini-pill pill-muted">{row.kind}</span>
+                      <strong>{row.displayLabel}</strong>
+                      <span className="mono-meta">#{row.streamIndex}</span>
+                      {row.selectionReason && (
+                        <span className="mono-meta">{row.selectionReason}</span>
+                      )}
+                      {row.offsetSeconds !== null && (
+                        <span className="mono-meta">{row.offsetSeconds >= 0 ? `+${row.offsetSeconds.toFixed(3)}s` : `${row.offsetSeconds.toFixed(3)}s`}</span>
+                      )}
+                    </div>
+                    <span
+                      className={`mini-pill ${toneToPill(row.provenance.tone)}`}
+                      title={row.provenance.detail}
+                    >
+                      {row.provenance.label}
+                    </span>
+                    <span className="mono-meta intel-status-row-note">
+                      {row.provenance.detail}
+                      {row.kind === 'audio' && row.error ? ` · ${row.error}` : ''}
+                      {row.stale && row.staleReason ? ` · Stale: ${row.staleReason}` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
           <div className="intel-sources-grid">
             <div className="intel-source-card">
               <span className="stat-label">PROJECT</span>
@@ -577,12 +885,15 @@ export function IntelligenceView({
               </span>
             </div>
           </div>
-          {!previewVideoUrl && (
-            <p className="mono-meta intel-footnote">
-              Timestamp seeking activates automatically once a rendered deliverable exists.{' '}
-              <button type="button" className="link-btn" onClick={onGoToDeliverables}>Open Deliverables</button>
-            </p>
-          )}
+          <p className="mono-meta intel-footnote">
+            Intelligence results are informational and never auto-apply edits or approve quality.
+            {!previewVideoUrl && (
+              <>
+                {' '}Timestamp seeking activates automatically once a rendered deliverable exists.{' '}
+                <button type="button" className="link-btn" onClick={onGoToDeliverables}>Open Deliverables</button>
+              </>
+            )}
+          </p>
         </section>
       ) : tab === 'transcript' ? (
         <section className="edl-panel">
@@ -637,6 +948,24 @@ export function IntelligenceView({
               <AlertIcon size={14} />
               <span>{whisperFeature.reason} Toggling this feature does not download or install the model.</span>
             </div>
+          )}
+          {intelligence?.stale && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>Transcript may be stale: {intelligence.staleReason || 'Audio source metadata changed.'}</span>
+            </div>
+          )}
+          {intelligence?.transcription?.status === 'failed' && intelligence.transcription.error && (
+            <div className="edl-warning-row sev-error intel-banner">
+              <AlertIcon size={14} />
+              <span>Last transcription run failed: {intelligence.transcription.error}</span>
+            </div>
+          )}
+          {intelligence?.audioSource && (
+            <p className="mono-meta intel-footnote">
+              Source: {intelligence.audioSource.sourceLabel || `${intelligence.audioSource.mediaName} #${intelligence.audioSource.streamIndex}`} · Sync: {audioProvenance.label}
+              {audioProvenance.state === 'inherited_same_source' ? ` (${audioProvenance.detail})` : ''}
+            </p>
           )}
 
           {!overview.transcriptAvailable ? (
@@ -719,6 +1048,20 @@ export function IntelligenceView({
               <span>{visualFeature.reason}</span>
             </div>
           )}
+          {intelligence?.visualAnalysis?.stale && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>Visual analysis may be stale: {intelligence.visualAnalysis.staleReason || 'Video source metadata changed.'}</span>
+            </div>
+          )}
+          {intelligence?.visualAnalysis?.error && (
+            <div className="edl-warning-row sev-warning intel-banner">
+              <AlertIcon size={14} />
+              <span>
+                Visual analysis {intelligence.visualAnalysis.status === 'partial' ? 'component warning (not necessarily all sources)' : 'error'}: {intelligence.visualAnalysis.error}
+              </span>
+            </div>
+          )}
 
           {!overview.visualAvailable ? (
             <div className="empty-state">
@@ -760,20 +1103,23 @@ export function IntelligenceView({
               {presenterSpans.length > 0 && (
                 <div className="intel-subsection">
                   <h3>EDL Presenter Visibility Spans</h3>
-                  {presenterSpans.map(seg => (
-                    <div key={seg.id} className="intel-row">
-                      <button type="button" className="intel-ts-btn" onClick={() => handleSeek(seg.timelineIn)}>
-                        {fmtTimecode(seg.timelineIn)}
-                      </button>
-                      <div className="intel-row-body">
-                        <strong>{seg.presenter?.sourceLabel || seg.presenter?.mediaName}</strong>
-                        <span className="mono-meta">
-                          {seg.id} · {fmtTimecode(seg.timelineIn)}→{fmtTimecode(seg.timelineOut)} · sync: {seg.presenter?.verificationState ?? seg.presenter?.syncStatus}
-                          {seg.presenter?.verificationState === 'inherited_same_source' ? ' (inherited, not independently visually verified)' : ''}
-                        </span>
+                  {presenterSpans.map(seg => {
+                    const presProv = formatSyncProvenanceLabel(seg.presenter?.verificationState ?? null);
+                    return (
+                      <div key={seg.id} className="intel-row">
+                        <button type="button" className="intel-ts-btn" onClick={() => handleSeek(seg.timelineIn)}>
+                          {fmtTimecode(seg.timelineIn)}
+                        </button>
+                        <div className="intel-row-body">
+                          <strong>{seg.presenter?.sourceLabel || seg.presenter?.mediaName}</strong>
+                          <span className="mono-meta" title={presProv.detail}>
+                            {seg.id} · {fmtTimecode(seg.timelineIn)}→{fmtTimecode(seg.timelineOut)} · sync: {presProv.label}
+                            {presProv.state === 'inherited_same_source' ? ` (${presProv.detail})` : ''}
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -785,7 +1131,7 @@ export function IntelligenceView({
             <div className="panel-head-title">
               <h2>Audio Intelligence</h2>
               <span className="mono-meta">
-                Measured silence/speech intervals · Sync: {intelligence?.syncMapping?.verificationState ?? 'unavailable'}
+                Measured silence/speech intervals · Sync: {audioProvenance.label}
               </span>
             </div>
             {silenceFeature && (
@@ -820,6 +1166,18 @@ export function IntelligenceView({
             <div className="sync-stale-banner">
               <AlertIcon size={14} />
               <span>{silenceFeature.reason}</span>
+            </div>
+          )}
+          {intelligence?.stale && (
+            <div className="sync-stale-banner">
+              <AlertIcon size={14} />
+              <span>Audio intelligence may be stale: {intelligence.staleReason || 'Audio source metadata changed.'}</span>
+            </div>
+          )}
+          {intelligence?.silence?.status === 'failed' && intelligence.silence.error && (
+            <div className="edl-warning-row sev-error intel-banner">
+              <AlertIcon size={14} />
+              <span>Last silence detection run failed: {intelligence.silence.error}</span>
             </div>
           )}
 

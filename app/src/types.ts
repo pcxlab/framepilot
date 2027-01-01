@@ -1241,10 +1241,14 @@ export type IntelligenceJobStatus = {
   projectId: string;
   status: 'running' | 'completed' | 'failed' | 'cancelled';
   phase: string;
-  percent: number;
+  progressMode?: 'determinate' | 'indeterminate';
+  percent: number | null;
   currentTimeSeconds: number;
   totalDurationSeconds: number | null;
+  sourceName?: string | null;
+  activeComponents?: string[];
   error: string | null;
+  warningSummary?: string | null;
   intelligenceStatus: string | null;
   startedAt: string;
   finishedAt: string | null;

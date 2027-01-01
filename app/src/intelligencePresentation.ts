@@ -1,9 +1,12 @@
 import type {
   EdlDocument,
   EngineRecommendation,
+  FeatureRegistryEntry,
   IntelligenceDocument,
+  IntelligenceJobStatus,
   Project,
   ProposedEdlDocument,
+  SyncVerificationState,
   TranscriptSegment
 } from './types';
 
@@ -176,4 +179,489 @@ export function summarizeRecommendationSafety(rec: EngineRecommendation): string
   if (rec.timeMapping?.status === 'source_only_unmapped') tags.push('Unmapped source time');
   if ((rec.conflictsWith?.length ?? 0) > 0) tags.push(`${rec.conflictsWith!.length} conflict(s)`);
   return tags;
+}
+
+export type IntelDisplayTone = 'neutral' | 'active' | 'ok' | 'warn' | 'error' | 'muted';
+
+export type IntelJobDisplay = {
+  state: 'idle' | 'preparing' | 'running' | 'cancelling' | 'completed' | 'partial' | 'failed' | 'cancelled';
+  label: string;
+  progressMode: 'determinate' | 'indeterminate' | 'none';
+  percent: number | null;
+  progressText: string;
+  tone: IntelDisplayTone;
+  sourceName: string | null;
+  warningSummary: string | null;
+  error: string | null;
+  needsReview: boolean;
+  canCancel: boolean;
+  canRetry: boolean;
+};
+
+export type IntelComponentOutcome =
+  | 'complete'
+  | 'partial'
+  | 'failed'
+  | 'skipped'
+  | 'pending'
+  | 'no_audio'
+  | 'no_video'
+  | 'not_run'
+  | 'stale'
+  | 'disabled'
+  | 'unavailable';
+
+export type IntelComponentStatusDisplay = {
+  featureId: string;
+  effectiveStatus: IntelComponentOutcome;
+  resultStatus: Exclude<IntelComponentOutcome, 'disabled' | 'unavailable'>;
+  label: string;
+  tone: IntelDisplayTone;
+  enabled: boolean;
+  available: boolean;
+  hasHistoricalResults: boolean;
+  stale: boolean;
+  staleReason: string | null;
+  error: string | null;
+  note: string | null;
+};
+
+export type SyncProvenanceDisplay = {
+  state: SyncVerificationState | 'unknown';
+  label: string;
+  detail: string;
+  tone: 'ok' | 'info' | 'warn' | 'muted';
+  verified: boolean;
+};
+
+export type IntelSourceRow = {
+  id: string;
+  kind: 'audio' | 'visual';
+  mediaId: string;
+  mediaName: string;
+  displayLabel: string;
+  streamId: string;
+  streamIndex: number;
+  selectionReason: string | null;
+  provenance: SyncProvenanceDisplay;
+  offsetSeconds: number | null;
+  status: string;
+  stale: boolean;
+  staleReason: string | null;
+  error: string | null;
+};
+
+function isValidPercent(val: number | null | undefined): val is number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100;
+}
+
+/**
+ * Returns a truthful, UI-ready representation of an intelligence job without
+ * fabricating percentages or reporting 100% on failed/cancelled runs.
+ */
+export function formatIntelJobStatus(job: IntelligenceJobStatus | null | undefined): IntelJobDisplay {
+  if (!job) {
+    return {
+      state: 'idle',
+      label: 'Idle',
+      progressMode: 'none',
+      percent: null,
+      progressText: '',
+      tone: 'neutral',
+      sourceName: null,
+      warningSummary: null,
+      error: null,
+      needsReview: false,
+      canCancel: false,
+      canRetry: false
+    };
+  }
+
+  const kindLabel = job.kind === 'visual' ? 'Visual analysis' : 'Audio analysis';
+  const sourceName = job.sourceName ?? null;
+  const warningSummary = job.warningSummary ?? null;
+  const error = job.error ?? null;
+  const hasDeterminate = job.progressMode === 'determinate' && isValidPercent(job.percent);
+  const roundedPercent = hasDeterminate ? Math.round(job.percent!) : null;
+
+  if (job.status === 'running') {
+    if (job.phase === 'cancelling') {
+      return {
+        state: 'cancelling',
+        label: `Cancelling ${kindLabel.toLowerCase()}…`,
+        progressMode: 'indeterminate',
+        percent: null,
+        progressText: 'In progress…',
+        tone: 'warn',
+        sourceName,
+        warningSummary: null,
+        error: null,
+        needsReview: false,
+        canCancel: false,
+        canRetry: false
+      };
+    }
+    if (job.phase === 'preparing') {
+      return {
+        state: 'preparing',
+        label: `Preparing ${kindLabel.toLowerCase()}…`,
+        progressMode: 'indeterminate',
+        percent: null,
+        progressText: 'In progress…',
+        tone: 'active',
+        sourceName,
+        warningSummary: null,
+        error: null,
+        needsReview: false,
+        canCancel: true,
+        canRetry: false
+      };
+    }
+    return {
+      state: 'running',
+      label: `${kindLabel} (${job.phase})`,
+      progressMode: hasDeterminate ? 'determinate' : 'indeterminate',
+      percent: roundedPercent,
+      progressText: roundedPercent !== null ? `${roundedPercent}%` : 'In progress…',
+      tone: 'active',
+      sourceName,
+      warningSummary: null,
+      error: null,
+      needsReview: false,
+      canCancel: true,
+      canRetry: false
+    };
+  }
+
+  if (job.status === 'completed') {
+    if (job.intelligenceStatus === 'partial') {
+      return {
+        state: 'partial',
+        label: `${kindLabel} completed with warnings — review needed`,
+        progressMode: hasDeterminate ? 'determinate' : 'none',
+        percent: roundedPercent,
+        progressText: roundedPercent !== null ? `${roundedPercent}%` : '',
+        tone: 'warn',
+        sourceName,
+        warningSummary: warningSummary || 'One or more components failed; review warnings.',
+        error,
+        needsReview: true,
+        canCancel: false,
+        canRetry: true
+      };
+    }
+    if (job.intelligenceStatus === 'skipped') {
+      return {
+        state: 'completed',
+        label: `${kindLabel} skipped`,
+        progressMode: 'none',
+        percent: null,
+        progressText: '',
+        tone: 'muted',
+        sourceName,
+        warningSummary,
+        error: null,
+        needsReview: false,
+        canCancel: false,
+        canRetry: false
+      };
+    }
+    return {
+      state: 'completed',
+      label: `${kindLabel} completed`,
+      progressMode: hasDeterminate ? 'determinate' : 'none',
+      percent: roundedPercent,
+      progressText: roundedPercent !== null ? `${roundedPercent}%` : '',
+      tone: 'ok',
+      sourceName,
+      warningSummary,
+      error: null,
+      needsReview: false,
+      canCancel: false,
+      canRetry: false
+    };
+  }
+
+  // Failed or cancelled runs NEVER display 100%.
+  const safeIncompletePercent = roundedPercent !== null && roundedPercent < 100 ? roundedPercent : null;
+  if (job.status === 'failed') {
+    return {
+      state: 'failed',
+      label: `${kindLabel} failed`,
+      progressMode: safeIncompletePercent !== null ? 'determinate' : 'none',
+      percent: safeIncompletePercent,
+      progressText: safeIncompletePercent !== null ? `Stopped at ${safeIncompletePercent}%` : '',
+      tone: 'error',
+      sourceName,
+      warningSummary,
+      error: error || `${kindLabel} failed.`,
+      needsReview: true,
+      canCancel: false,
+      canRetry: true
+    };
+  }
+
+  return {
+    state: 'cancelled',
+    label: `${kindLabel} cancelled`,
+    progressMode: safeIncompletePercent !== null ? 'determinate' : 'none',
+    percent: safeIncompletePercent,
+    progressText: safeIncompletePercent !== null ? `Stopped at ${safeIncompletePercent}%` : '',
+    tone: 'muted',
+    sourceName,
+    warningSummary: null,
+    error: null,
+    needsReview: false,
+    canCancel: false,
+    canRetry: true
+  };
+}
+
+type FeatureStatusInput = Pick<FeatureRegistryEntry, 'id' | 'enabled' | 'available' | 'ready'> & {
+  reason?: string | null;
+};
+
+/**
+ * Separates current feature enablement/availability from historical run outcome,
+ * ensuring stale, partial, failed, skipped, disabled, or unavailable results never
+ * appear as cleanly complete.
+ */
+export function formatIntelComponentStatus(
+  doc: IntelligenceDocument | null | undefined,
+  feature: FeatureStatusInput | null | undefined
+): IntelComponentStatusDisplay {
+  const featureId = feature?.id ?? 'unknown';
+  const enabled = feature ? Boolean(feature.enabled) : true;
+  const available = feature ? Boolean(feature.available) : true;
+
+  let rawStatus: string | null = null;
+  let error: string | null = null;
+  let stale = false;
+  let staleReason: string | null = null;
+  let hasHistoricalResults = false;
+
+  if (featureId === 'silence-detection') {
+    const comp = doc?.silence ?? null;
+    rawStatus = comp?.status ?? (doc?.status === 'no_audio' ? 'no_audio' : null);
+    error = comp?.error ?? null;
+    stale = Boolean(doc?.stale);
+    staleReason = doc?.staleReason ?? null;
+    hasHistoricalResults = comp?.status === 'ok';
+  } else if (featureId === 'whisper-transcription') {
+    const comp = doc?.transcription ?? null;
+    rawStatus = comp?.status ?? (doc?.status === 'no_audio' ? 'no_audio' : null);
+    error = comp?.error ?? null;
+    stale = Boolean(doc?.stale);
+    staleReason = doc?.staleReason ?? null;
+    hasHistoricalResults = comp?.status === 'ok';
+  } else if (featureId === 'visual-analysis') {
+    const comp = doc?.visualAnalysis ?? null;
+    rawStatus = comp?.status ?? null;
+    error = comp?.error ?? null;
+    stale = Boolean(comp?.stale);
+    staleReason = comp?.staleReason ?? null;
+    hasHistoricalResults = comp?.status === 'complete' || comp?.status === 'partial';
+  }
+
+  let resultStatus: Exclude<IntelComponentOutcome, 'disabled' | 'unavailable'> = 'not_run';
+  if (rawStatus === 'failed') resultStatus = 'failed';
+  else if (rawStatus === 'partial') resultStatus = 'partial';
+  else if (rawStatus === 'skipped') resultStatus = 'skipped';
+  else if (rawStatus === 'pending') resultStatus = 'pending';
+  else if (rawStatus === 'no_audio') resultStatus = 'no_audio';
+  else if (rawStatus === 'no_video') resultStatus = 'no_video';
+  else if (rawStatus === 'ok' || rawStatus === 'complete') resultStatus = stale ? 'stale' : 'complete';
+
+  if (!enabled) {
+    return {
+      featureId,
+      effectiveStatus: 'disabled',
+      resultStatus,
+      label: hasHistoricalResults ? 'Disabled (results preserved)' : 'Disabled',
+      tone: 'muted',
+      enabled,
+      available,
+      hasHistoricalResults,
+      stale,
+      staleReason,
+      error,
+      note: hasHistoricalResults
+        ? stale && staleReason
+          ? `Previously generated results are preserved (read-only) and may be stale: ${staleReason}`
+          : 'Previously generated results are preserved (read-only).'
+        : 'New runs are disabled for this project.'
+    };
+  }
+
+  if (!available) {
+    return {
+      featureId,
+      effectiveStatus: 'unavailable',
+      resultStatus,
+      label: hasHistoricalResults ? 'Unavailable (results preserved)' : 'Unavailable',
+      tone: 'warn',
+      enabled,
+      available,
+      hasHistoricalResults,
+      stale,
+      staleReason,
+      error,
+      note: feature?.reason || 'Required dependency is unavailable.'
+    };
+  }
+
+  const map: Record<Exclude<IntelComponentOutcome, 'disabled' | 'unavailable'>, { label: string; tone: IntelDisplayTone; note: string | null }> = {
+    complete: { label: 'Complete', tone: 'ok', note: null },
+    partial: { label: 'Partial — review warnings', tone: 'warn', note: error || 'One or more sources failed.' },
+    failed: { label: 'Failed', tone: 'error', note: error || 'Analysis failed.' },
+    stale: { label: 'Stale — rerun recommended', tone: 'warn', note: staleReason || 'Source metadata changed since last run.' },
+    skipped: { label: 'Skipped', tone: 'muted', note: null },
+    pending: { label: 'Pending', tone: 'active', note: null },
+    no_audio: { label: 'No audio stream', tone: 'muted', note: 'No enabled audio stream found in this project.' },
+    no_video: { label: 'No video stream', tone: 'muted', note: 'No enabled video stream found in this project.' },
+    not_run: { label: 'Not run', tone: 'neutral', note: null }
+  };
+
+  const entry = map[resultStatus];
+  return {
+    featureId,
+    effectiveStatus: resultStatus,
+    resultStatus,
+    label: entry.label,
+    tone: entry.tone,
+    enabled,
+    available,
+    hasHistoricalResults,
+    stale,
+    staleReason,
+    error,
+    note: entry.note
+  };
+}
+
+/**
+ * Canonical user-facing sync provenance wording aligned with `syncPresentation.ts`.
+ * Never claims inherited video was independently visually verified or manual offsets are verified.
+ */
+export function formatSyncProvenanceLabel(
+  verificationState: SyncVerificationState | string | null | undefined
+): SyncProvenanceDisplay {
+  switch (verificationState) {
+    case 'reference':
+      return {
+        state: 'reference',
+        label: 'Reference',
+        detail: 'Selected as timeline zero reference stream.',
+        tone: 'ok',
+        verified: true
+      };
+    case 'verified_auto':
+      return {
+        state: 'verified_auto',
+        label: 'Waveform verified',
+        detail: 'Independently verified by local audio waveform cross-correlation.',
+        tone: 'ok',
+        verified: true
+      };
+    case 'inherited_same_source':
+      return {
+        state: 'inherited_same_source',
+        label: 'Inherited — verified audio',
+        detail: 'Inherits verified audio alignment from the same source file; not independently visually verified.',
+        tone: 'info',
+        verified: false
+      };
+    case 'manual_unverified':
+      return {
+        state: 'manual_unverified',
+        label: 'Manual — unverified',
+        detail: 'Manually entered offset — not independently verified.',
+        tone: 'warn',
+        verified: false
+      };
+    case 'needs_review':
+      return {
+        state: 'needs_review',
+        label: 'Needs review',
+        detail: 'Insufficient or ambiguous alignment evidence — review required.',
+        tone: 'warn',
+        verified: false
+      };
+    case 'unaligned':
+      return {
+        state: 'unaligned',
+        label: 'Unaligned',
+        detail: 'No established timeline alignment.',
+        tone: 'muted',
+        verified: false
+      };
+    default:
+      return {
+        state: 'unknown',
+        label: 'Unknown provenance',
+        detail: 'Synchronization verification state is unavailable.',
+        tone: 'muted',
+        verified: false
+      };
+  }
+}
+
+/**
+ * Produces compact source summary rows strictly from grounded fields in an intelligence document.
+ * Never fabricates rows or infers verification from filenames.
+ */
+export function buildIntelSourceRows(intelligence: IntelligenceDocument | null | undefined): IntelSourceRow[] {
+  if (!intelligence || typeof intelligence !== 'object') return [];
+  const rows: IntelSourceRow[] = [];
+
+  const audioSrc = intelligence.audioSource;
+  if (audioSrc && typeof audioSrc.mediaId === 'string' && typeof audioSrc.streamId === 'string') {
+    const audioErrors = [
+      intelligence.silence?.error ? `silence: ${intelligence.silence.error}` : null,
+      intelligence.transcription?.error ? `transcription: ${intelligence.transcription.error}` : null
+    ].filter(Boolean);
+    const offset = intelligence.syncMapping?.offsetSeconds;
+    rows.push({
+      id: `audio:${audioSrc.streamId}`,
+      kind: 'audio',
+      mediaId: audioSrc.mediaId,
+      mediaName: audioSrc.mediaName || audioSrc.mediaId,
+      displayLabel: audioSrc.sourceLabel || `${audioSrc.mediaName || audioSrc.mediaId} #${audioSrc.streamIndex}`,
+      streamId: audioSrc.streamId,
+      streamIndex: audioSrc.streamIndex,
+      selectionReason: audioSrc.selectionReason ?? null,
+      provenance: formatSyncProvenanceLabel(intelligence.syncMapping?.verificationState),
+      offsetSeconds: typeof offset === 'number' && Number.isFinite(offset) ? offset : null,
+      status: intelligence.status ?? 'unknown',
+      stale: Boolean(intelligence.stale),
+      staleReason: intelligence.staleReason ?? null,
+      error: audioErrors.length > 0 ? audioErrors.join(' | ') : null
+    });
+  }
+
+  const va = intelligence.visualAnalysis;
+  if (va && Array.isArray(va.sources)) {
+    for (const src of va.sources) {
+      if (!src || typeof src.mediaId !== 'string' || typeof src.streamId !== 'string') continue;
+      const offset = src.syncMapping?.offsetSeconds;
+      rows.push({
+        id: `visual:${src.streamId}`,
+        kind: 'visual',
+        mediaId: src.mediaId,
+        mediaName: src.mediaName || src.mediaId,
+        displayLabel: src.sourceLabel || `${src.mediaName || src.mediaId} #${src.streamIndex}`,
+        streamId: src.streamId,
+        streamIndex: src.streamIndex,
+        selectionReason: src.selectionReason ?? null,
+        provenance: formatSyncProvenanceLabel(src.syncMapping?.verificationState),
+        offsetSeconds: typeof offset === 'number' && Number.isFinite(offset) ? offset : null,
+        status: va.status ?? 'unknown',
+        stale: Boolean(va.stale),
+        staleReason: va.staleReason ?? null,
+        error: va.error ?? null
+      });
+    }
+  }
+
+  return rows;
 }

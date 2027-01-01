@@ -193,6 +193,33 @@ let isShuttingDown = false;
 let shutdownPromise = null;
 
 const getPublicIntelState = () => (activeIntelJob ? { ...activeIntelJob } : null);
+const getScopedIntelStatus = activeProjectId => {
+  if (!activeIntelJob) {
+    return { activeJob: null, busyOtherProject: false };
+  }
+  if (activeIntelJob.projectId === activeProjectId) {
+    return { activeJob: { ...activeIntelJob }, busyOtherProject: false };
+  }
+  return {
+    activeJob: null,
+    busyOtherProject: activeIntelJob.status === 'running'
+  };
+};
+const buildAudioWarningSummary = doc => {
+  if (!doc || doc.status !== 'partial') return null;
+  const parts = [];
+  if (doc.silence?.status === 'failed') {
+    parts.push(`silence-detection failed${doc.silence.error ? `: ${doc.silence.error}` : ''}`);
+  }
+  if (doc.transcription?.status === 'failed') {
+    parts.push(`whisper-transcription failed${doc.transcription.error ? `: ${doc.transcription.error}` : ''}`);
+  }
+  return parts.length > 0 ? parts.join(' | ') : 'One or more audio intelligence components failed.';
+};
+const buildVisualWarningSummary = visualAnalysis => {
+  if (!visualAnalysis || visualAnalysis.status !== 'partial') return null;
+  return visualAnalysis.error || 'One or more visual analysis sources failed.';
+};
 
 const getPublicRenderState = () => {
   if (!activeRender) return null;
@@ -1531,8 +1558,10 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/api/intelligence/status') {
       const modelPath = resolveWhisperModelPath();
+      const { activeJob, busyOtherProject } = getScopedIntelStatus(project.id);
       return send(res, 200, {
-        activeJob: getPublicIntelState(),
+        activeJob,
+        busyOtherProject,
         modelsDir: resolveDefaultModelsDir(),
         defaultModelFile: DEFAULT_WHISPER_MODEL_FILE,
         defaultModelPath: modelPath,
@@ -1541,8 +1570,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && url.pathname === '/api/intelligence/visual/status') {
+      const { activeJob, busyOtherProject } = getScopedIntelStatus(project.id);
       return send(res, 200, {
-        activeJob: getPublicIntelState(),
+        activeJob,
+        busyOtherProject,
         defaults: DEFAULT_VISUAL_PARAMS
       });
     }
@@ -1557,9 +1588,17 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (activeIntelJob && activeIntelJob.status === 'running') {
+        if (activeIntelJob.projectId === project.id) {
+          return send(res, 409, {
+            error: `An intelligence job (${activeIntelJob.kind ?? 'audio'}) is already running for this project. Wait or cancel it first.`,
+            activeJob: getPublicIntelState(),
+            busyOtherProject: false
+          });
+        }
         return send(res, 409, {
-          error: `An intelligence job (${activeIntelJob.kind ?? 'audio'}) is already running (${activeIntelJob.percent}% complete). Wait or cancel it first.`,
-          activeJob: getPublicIntelState()
+          error: 'Another intelligence job is currently running. Wait or cancel it first.',
+          activeJob: null,
+          busyOtherProject: true
         });
       }
       const body = await readJson(req);
@@ -1575,10 +1614,14 @@ const server = http.createServer(async (req, res) => {
         projectId: targetProjectId,
         status: 'running',
         phase: 'preparing',
-        percent: 0,
+        progressMode: 'indeterminate',
+        percent: null,
         currentTimeSeconds: 0,
         totalDurationSeconds: null,
+        sourceName: null,
+        activeComponents: [VISUAL_ANALYSIS_FEATURE_ID],
         error: null,
+        warningSummary: null,
         intelligenceStatus: null,
         startedAt: new Date().toISOString(),
         finishedAt: null
@@ -1594,25 +1637,39 @@ const server = http.createServer(async (req, res) => {
         signal: abortController.signal,
         onProgress: progress => {
           if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const nextMode =
+            progress.progressMode === 'determinate' && typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+              ? 'determinate'
+              : 'indeterminate';
           activeIntelJob = {
             ...activeIntelJob,
             phase: progress.phase,
-            percent: progress.percent,
+            progressMode: nextMode,
+            percent: nextMode === 'determinate' ? progress.percent : null,
             currentTimeSeconds: progress.currentTimeSeconds,
-            totalDurationSeconds: progress.totalDurationSeconds
+            totalDurationSeconds: progress.totalDurationSeconds,
+            sourceName: progress.sourceName !== undefined ? progress.sourceName : activeIntelJob.sourceName
           };
         }
       })
         .then(doc => {
           if (!activeIntelJob || activeIntelJob.id !== jobId) return;
           const vStatus = doc.visualAnalysis?.status ?? 'complete';
+          const failed = vStatus === 'failed';
+          const warningSummary = buildVisualWarningSummary(doc.visualAnalysis);
           activeIntelJob = {
             ...activeIntelJob,
-            status: vStatus === 'failed' ? 'failed' : 'completed',
-            phase: vStatus === 'failed' ? 'failed' : 'complete',
-            percent: 100,
+            status: failed ? 'failed' : 'completed',
+            phase: failed ? 'failed' : 'complete',
+            progressMode: failed
+              ? activeIntelJob.percent !== null
+                ? 'determinate'
+                : 'indeterminate'
+              : 'determinate',
+            percent: failed ? activeIntelJob.percent : 100,
             intelligenceStatus: vStatus,
-            error: doc.visualAnalysis?.error ?? null,
+            error: failed ? (doc.visualAnalysis?.error ?? 'Visual intelligence failed.') : null,
+            warningSummary,
             finishedAt: new Date().toISOString()
           };
         })
@@ -1623,7 +1680,14 @@ const server = http.createServer(async (req, res) => {
             ...activeIntelJob,
             status: cancelled ? 'cancelled' : 'failed',
             phase: cancelled ? 'cancelled' : 'failed',
+            progressMode: cancelled
+              ? 'indeterminate'
+              : activeIntelJob.percent !== null
+                ? 'determinate'
+                : 'indeterminate',
+            percent: cancelled ? null : activeIntelJob.percent,
             error: err?.message ?? 'Visual intelligence failed.',
+            warningSummary: null,
             finishedAt: new Date().toISOString()
           };
         })
@@ -1639,14 +1703,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/api/intelligence/audio/run') {
       if (activeIntelJob && activeIntelJob.status === 'running' && activeIntelJob.projectId === project.id) {
         return send(res, 409, {
-          error: `Audio intelligence is already running for this project (${activeIntelJob.percent}% complete).`,
-          activeJob: getPublicIntelState()
+          error: 'An intelligence job is already running for this project. Wait or cancel it first.',
+          activeJob: getPublicIntelState(),
+          busyOtherProject: false
         });
       }
       if (activeIntelJob && activeIntelJob.status === 'running') {
         return send(res, 409, {
-          error: `Another audio intelligence job is currently running (${activeIntelJob.percent}% complete). Wait or cancel it first.`,
-          activeJob: getPublicIntelState()
+          error: 'Another intelligence job is currently running. Wait or cancel it first.',
+          activeJob: null,
+          busyOtherProject: true
         });
       }
 
@@ -1690,16 +1756,24 @@ const server = http.createServer(async (req, res) => {
       const abortController = new AbortController();
       activeIntelAbort = abortController;
 
+      const activeComponents = [];
+      if (!skipSilence) activeComponents.push(SILENCE_DETECTION_FEATURE_ID);
+      if (!skipTranscription) activeComponents.push(WHISPER_TRANSCRIPTION_FEATURE_ID);
+
       activeIntelJob = {
         id: jobId,
         kind: 'audio',
         projectId: targetProjectId,
         status: 'running',
         phase: 'preparing',
-        percent: 0,
+        progressMode: 'indeterminate',
+        percent: null,
         currentTimeSeconds: 0,
         totalDurationSeconds: null,
+        sourceName: null,
+        activeComponents,
         error: null,
+        warningSummary: null,
         intelligenceStatus: null,
         startedAt: new Date().toISOString(),
         finishedAt: null
@@ -1721,27 +1795,52 @@ const server = http.createServer(async (req, res) => {
         signal: abortController.signal,
         onProgress: progress => {
           if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const nextMode =
+            progress.progressMode === 'determinate' && typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+              ? 'determinate'
+              : 'indeterminate';
           activeIntelJob = {
             ...activeIntelJob,
             phase: progress.phase,
-            percent: progress.percent,
+            progressMode: nextMode,
+            percent: nextMode === 'determinate' ? progress.percent : null,
             currentTimeSeconds: progress.currentTimeSeconds,
-            totalDurationSeconds: progress.totalDurationSeconds
+            totalDurationSeconds: progress.totalDurationSeconds,
+            sourceName: progress.sourceName !== undefined ? progress.sourceName : activeIntelJob.sourceName
           };
         }
       })
         .then(doc => {
           if (!activeIntelJob || activeIntelJob.id !== jobId) return;
+          const activeComps = activeIntelJob.activeComponents ?? [];
+          const allActiveFailed =
+            activeComps.length > 0 &&
+            activeComps.every(comp =>
+              comp === SILENCE_DETECTION_FEATURE_ID
+                ? doc.silence?.status === 'failed'
+                : comp === WHISPER_TRANSCRIPTION_FEATURE_ID
+                  ? doc.transcription?.status === 'failed'
+                  : false
+            );
+          const failed = doc.status === 'failed' || allActiveFailed;
+          const warningSummary = failed ? null : buildAudioWarningSummary(doc);
+          const sourceName = doc.audioSource?.mediaName ?? activeIntelJob.sourceName;
           activeIntelJob = {
             ...activeIntelJob,
-            status: doc.status === 'failed' ? 'failed' : 'completed',
-            phase: doc.status === 'failed' ? 'failed' : 'complete',
-            percent: 100,
+            status: failed ? 'failed' : 'completed',
+            phase: failed ? 'failed' : 'complete',
+            progressMode: failed
+              ? activeIntelJob.percent !== null
+                ? 'determinate'
+                : 'indeterminate'
+              : 'determinate',
+            percent: failed ? activeIntelJob.percent : 100,
+            sourceName,
             intelligenceStatus: doc.status,
-            error:
-              doc.status === 'failed'
-                ? [doc.transcription?.error, doc.silence?.error].filter(Boolean).join(' | ') || 'Audio intelligence failed.'
-                : null,
+            error: failed
+              ? [doc.transcription?.error, doc.silence?.error].filter(Boolean).join(' | ') || 'Audio intelligence failed.'
+              : null,
+            warningSummary,
             finishedAt: new Date().toISOString()
           };
         })
@@ -1752,7 +1851,14 @@ const server = http.createServer(async (req, res) => {
             ...activeIntelJob,
             status: cancelled ? 'cancelled' : 'failed',
             phase: cancelled ? 'cancelled' : 'failed',
+            progressMode: cancelled
+              ? 'indeterminate'
+              : activeIntelJob.percent !== null
+                ? 'determinate'
+                : 'indeterminate',
+            percent: cancelled ? null : activeIntelJob.percent,
             error: err?.message ?? 'Audio intelligence failed.',
+            warningSummary: null,
             finishedAt: new Date().toISOString()
           };
         })
@@ -1767,12 +1873,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && url.pathname === '/api/intelligence/cancel') {
       if (!activeIntelJob || activeIntelJob.status !== 'running' || !activeIntelAbort) {
-        return send(res, 409, { error: 'No audio intelligence job is currently running.' });
+        return send(res, 409, { error: 'No intelligence job is currently running.' });
       }
       activeIntelAbort.abort();
       activeIntelJob = {
         ...activeIntelJob,
-        phase: 'cancelling'
+        phase: 'cancelling',
+        progressMode: 'indeterminate',
+        percent: null
       };
       return send(res, 200, { activeJob: getPublicIntelState() });
     }

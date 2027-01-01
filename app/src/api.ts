@@ -364,7 +364,12 @@ export const api = {
     request<{ intelligence: IntelligenceDocument | null }>('/api/intelligence'),
 
   getIntelligenceStatus: () =>
-    request<{ activeJob: IntelligenceJobStatus | null; modelAvailable: boolean; defaultModelFile: string }>('/api/intelligence/status'),
+    request<{
+      activeJob: IntelligenceJobStatus | null;
+      busyOtherProject?: boolean;
+      modelAvailable: boolean;
+      defaultModelFile: string;
+    }>('/api/intelligence/status'),
 
   getFeatures: () =>
     request<FeatureRegistryResponse>('/api/features'),

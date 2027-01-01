@@ -499,11 +499,15 @@ export async function runVisualIntelligence({
         `blackdetect=d=${params.blackMinDuration}:pic_th=${params.blackPicRatio}:pix_th=${params.blackPixelTh}`
       ].join(',');
 
+      const hasValidDur = typeof totalDur === 'number' && Number.isFinite(totalDur) && totalDur > 0;
+      const safeTotalDur = hasValidDur ? totalDur : null;
+
       onProgress?.({
         phase: 'analyzing',
-        percent: basePct + 2,
+        progressMode: 'indeterminate',
+        percent: null,
         currentTimeSeconds: 0,
-        totalDurationSeconds: totalDur,
+        totalDurationSeconds: safeTotalDur,
         sourceName: media.name
       });
 
@@ -512,11 +516,11 @@ export async function runVisualIntelligence({
         args: ['-hide_banner', '-i', media.path, '-map', `0:${stream.streamIndex}`, '-an', '-vf', vf, '-f', 'null', '-'],
         onChild: c => { activeChild = c; },
         onStderrTime: sec => {
-          if (totalDur && totalDur > 0) {
-            const localFrac = Math.min(1, sec / totalDur);
-            const pct = Math.min(99, basePct + Math.round(localFrac * spanPct * (extractKeyframes ? 0.75 : 0.95)));
+          if (hasValidDur && Number.isFinite(sec) && sec >= 0) {
+            const pct = Math.min(99, Math.max(0, Math.round((sec / totalDur) * 100)));
             onProgress?.({
               phase: 'analyzing',
+              progressMode: 'determinate',
               percent: pct,
               currentTimeSeconds: roundSec(sec),
               totalDurationSeconds: totalDur,
@@ -563,13 +567,16 @@ export async function runVisualIntelligence({
             const stageFile = path.join(sourceStageDir, fname);
             const finalFile = path.join(sourceFinalDir, fname);
 
-            onProgress?.({
-              phase: 'keyframes',
-              percent: Math.min(99, basePct + Math.round(spanPct * (0.75 + ((k + 1) / targets.length) * 0.22))),
-              currentTimeSeconds: target.sourceTimeSeconds,
-              totalDurationSeconds: totalDur,
-              sourceName: media.name
-            });
+            if (k === 0) {
+              onProgress?.({
+                phase: 'keyframes',
+                progressMode: 'indeterminate',
+                percent: null,
+                currentTimeSeconds: target.sourceTimeSeconds,
+                totalDurationSeconds: safeTotalDur,
+                sourceName: media.name
+              });
+            }
 
             const kfRes = await runFfmpegCapture({
               ffmpegBin,
@@ -605,6 +612,15 @@ export async function runVisualIntelligence({
                 });
               }
             }
+
+            onProgress?.({
+              phase: 'keyframes',
+              progressMode: 'determinate',
+              percent: Math.min(99, Math.round(((k + 1) / targets.length) * 100)),
+              currentTimeSeconds: target.sourceTimeSeconds,
+              totalDurationSeconds: safeTotalDur,
+              sourceName: media.name
+            });
           }
 
           // Replace previous frames for this stream atomically
@@ -644,7 +660,16 @@ export async function runVisualIntelligence({
     };
 
     await saveProjectIntelligence(workspaceDir, project.id, merged);
-    onProgress?.({ phase: 'complete', percent: 100, currentTimeSeconds: 0, totalDurationSeconds: null });
+    if (overallStatus !== 'failed') {
+      onProgress?.({
+        phase: 'complete',
+        progressMode: 'determinate',
+        percent: 100,
+        currentTimeSeconds: 0,
+        totalDurationSeconds: null,
+        sourceName: analyzedSources.length === 1 ? analyzedSources[0].mediaName : null
+      });
+    }
     return merged;
   } finally {
     if (signal) signal.removeEventListener('abort', onAbort);
