@@ -68,6 +68,14 @@ import {
   projectVisualAnalysisToTimeline,
   runVisualIntelligence
 } from './visual-intel.mjs';
+import {
+  CONTENT_UNDERSTANDING_FLAG_ENV,
+  ContentIntelError,
+  UNDERSTAND_SCHEMA_VERSION,
+  isContentUnderstandingEnabled,
+  listContentProviders,
+  understandProjectContent
+} from './content-intel.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -914,6 +922,34 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { activeJob: getPublicIntelState() });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/understand/status') {
+      return send(res, 200, {
+        enabled: isContentUnderstandingEnabled(),
+        flagEnv: CONTENT_UNDERSTANDING_FLAG_ENV,
+        schemaVersion: UNDERSTAND_SCHEMA_VERSION,
+        defaultProvider: 'mock',
+        providers: listContentProviders()
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/understand') {
+      if (!isContentUnderstandingEnabled()) {
+        return send(res, 403, {
+          error: `Content understanding is disabled. Set ${CONTENT_UNDERSTANDING_FLAG_ENV}=1 to enable it.`,
+          enabled: false
+        });
+      }
+      const body = await readJson(req);
+      const intelligence = await loadProjectIntelligence(workspace, project);
+      const result = await understandProjectContent({
+        project,
+        intelligence,
+        providerId: typeof body.providerId === 'string' && body.providerId.trim() ? body.providerId.trim() : 'mock',
+        options: body.options && typeof body.options === 'object' ? body.options : {}
+      });
+      return send(res, 200, result);
+    }
+
     const deliverableVideoMatch = url.pathname.match(/^\/api\/deliverables\/([^/]+)\/video$/);
     if ((req.method === 'GET' || req.method === 'HEAD') && deliverableVideoMatch) {
       const deliverableId = decodeURIComponent(deliverableVideoMatch[1]);
@@ -949,7 +985,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {
