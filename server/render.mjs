@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { resolveResourceLimits, runManagedProcess, terminateChildProcess } from './process-utils.mjs';
+import { resolveCircularBorderWidthPx, validatePipBorder } from './edl.mjs';
 
 const RENDER_LIMITS = resolveResourceLimits();
 import fs from 'node:fs/promises';
@@ -1051,6 +1052,17 @@ export function resolvePresenterPipGeometry(placement, outW, outH) {
       break;
   }
 
+  let border = null;
+  if (shape === 'circle' && p.border?.enabled) {
+    const bCheck = validatePipBorder(p.border);
+    if (bCheck.valid && bCheck.normalized?.enabled) {
+      border = {
+        ...bCheck.normalized,
+        renderedWidthPx: resolveCircularBorderWidthPx(bCheck.normalized.width, width)
+      };
+    }
+  }
+
   return {
     x: Math.round(x),
     y: Math.round(y),
@@ -1060,7 +1072,8 @@ export function resolvePresenterPipGeometry(placement, outW, outH) {
     position,
     radius,
     shape,
-    expectedShape: p.expectedShape ?? shape
+    expectedShape: p.expectedShape ?? shape,
+    border
   };
 }
 
@@ -1089,7 +1102,7 @@ function appendPresenterPipOverlays({
         ? takeVideoInput(p.mediaId, p.streamIndex)
         : `${getInputIndex(p.mediaId)}:${p.streamIndex}`;
       const geom = resolvePresenterPipGeometry(p.placement, outW, outH);
-      const { width: pipW, height: pipH, radius, marginPx: margin, position, shape } = geom;
+      const { width: pipW, height: pipH, radius, marginPx: margin, position, shape, border } = geom;
       const srcIn = roundSec(p.sourceIn ?? 0);
       const segDur = Math.max(0.05, roundSec(seg.timelineOut - seg.timelineIn));
       const srcOut = roundSec(
@@ -1115,10 +1128,12 @@ function appendPresenterPipOverlays({
         radius,
         shape,
         expectedShape: geom.expectedShape,
+        ...(border ? { border } : {}),
         visible: true
       });
 
       let maskInputIdx = null;
+      let borderInputIdx = null;
       if (radius > 0 && maskPath) {
         const key = `${shape}_${pipW}x${pipH}_r${radius}`;
         if (maskByKey.has(key)) {
@@ -1129,7 +1144,27 @@ function appendPresenterPipOverlays({
           maskInputIdx = inputs.length;
           inputs.push(entryMaskPath);
           maskByKey.set(key, maskInputIdx);
-          masks.push({ width: pipW, height: pipH, radius, shape, maskPath: entryMaskPath });
+          masks.push({ kind: 'mask', width: pipW, height: pipH, radius, shape, maskPath: entryMaskPath });
+        }
+        if (border?.enabled) {
+          const bKey = `border_${pipW}x${pipH}_bw${border.renderedWidthPx}_${border.color.slice(1)}_op${Math.round(border.opacity * 100)}`;
+          if (maskByKey.has(bKey)) {
+            borderInputIdx = maskByKey.get(bKey);
+          } else {
+            const borderPath = maskPath.replace(/\.png$/i, `-${bKey}.png`);
+            borderInputIdx = inputs.length;
+            inputs.push(borderPath);
+            maskByKey.set(bKey, borderInputIdx);
+            masks.push({
+              kind: 'circle-border',
+              width: pipW,
+              height: pipH,
+              borderWidthPx: border.renderedWidthPx,
+              color: border.color,
+              opacity: border.opacity,
+              maskPath: borderPath
+            });
+          }
         }
       }
 
@@ -1144,9 +1179,19 @@ function appendPresenterPipOverlays({
           `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=rgba[${rawLabel}]`
         );
         filterParts.push(`[${maskInputIdx}:0]loop=-1:size=1:start=0,fps=${fps},format=gray[${maskLabel}]`);
-        filterParts.push(
-          `[${rawLabel}][${maskLabel}]alphamerge=shortest=1${fadeDur > 0 ? `,fade=t=in:st=0:d=${fadeDur}:alpha=1,fade=t=out:st=${fadeOutStart}:d=${fadeDur}:alpha=1` : ''},setpts=PTS-STARTPTS+${seg.timelineIn}/TB[${pipLabel}]`
-        );
+        if (borderInputIdx !== null) {
+          const maskedLabel = `pipm${idx}`;
+          const borderLabel = `pipb${idx}`;
+          filterParts.push(`[${rawLabel}][${maskLabel}]alphamerge=shortest=1[${maskedLabel}]`);
+          filterParts.push(`[${borderInputIdx}:0]loop=-1:size=1:start=0,fps=${fps},format=rgba[${borderLabel}]`);
+          filterParts.push(
+            `[${maskedLabel}][${borderLabel}]overlay=x=0:y=0:shortest=1:format=rgb${fadeDur > 0 ? `,fade=t=in:st=0:d=${fadeDur}:alpha=1,fade=t=out:st=${fadeOutStart}:d=${fadeDur}:alpha=1` : ''},setpts=PTS-STARTPTS+${seg.timelineIn}/TB[${pipLabel}]`
+          );
+        } else {
+          filterParts.push(
+            `[${rawLabel}][${maskLabel}]alphamerge=shortest=1${fadeDur > 0 ? `,fade=t=in:st=0:d=${fadeDur}:alpha=1,fade=t=out:st=${fadeOutStart}:d=${fadeDur}:alpha=1` : ''},setpts=PTS-STARTPTS+${seg.timelineIn}/TB[${pipLabel}]`
+          );
+        }
       } else {
         filterParts.push(
           `[${pSrcRef}]trim=${srcIn}:${srcOut},setpts=PTS-STARTPTS,scale=${pipW}:${pipH}:force_original_aspect_ratio=increase:out_range=tv:out_color_matrix=bt709,crop=${pipW}:${pipH},setsar=1,fps=${fps},format=yuva420p[${rawLabel}]`
@@ -1291,6 +1336,37 @@ function resolvePipCoords(position, margin) {
     case 'bottom-right':
     default:
       return { x: `W-w-${margin}`, y: `H-h-${margin}` };
+  }
+}
+
+async function generateCircleBorderPng({ width, height, borderWidthPx, color, opacity = 1, maskPath }, ffmpegBin = 'ffmpeg') {
+  const rHex = parseInt(color.slice(1, 3), 16);
+  const gHex = parseInt(color.slice(3, 5), 16);
+  const bHex = parseInt(color.slice(5, 7), 16);
+  const cx = ((width - 1) / 2).toFixed(2);
+  const cy = ((height - 1) / 2).toFixed(2);
+  const rOuter = (Math.min(width, height) / 2 - 1).toFixed(2);
+  const rInner = Math.max(0, Math.min(width, height) / 2 - 1 - borderWidthPx).toFixed(2);
+  const op = Number(opacity).toFixed(4);
+  const alphaExpr = `clip(255*${op}*min(clip(${rOuter}-hypot(X-${cx},Y-${cy})+0.5,0,1),clip(hypot(X-${cx},Y-${cy})-${rInner}+0.5,0,1)),0,255)`;
+  const res = await runManagedProcess(
+    ffmpegBin,
+    [
+      '-y',
+      '-f', 'lavfi',
+      '-i', `color=c=0x${color.slice(1)}:s=${width}x${height}:d=0.04:r=30`,
+      '-vf', `format=rgba,geq=r=${rHex}:g=${gHex}:b=${bHex}:a='${alphaExpr}'`,
+      '-frames:v', '1',
+      maskPath
+    ],
+    {
+      timeoutMs: RENDER_LIMITS.ffmpegMaskTimeoutMs,
+      maxStdoutBytes: 64 * 1024,
+      maxStderrBytes: 64 * 1024
+    }
+  );
+  if (res.code !== 0) {
+    throw new RenderError(`Failed to generate circular PiP border: ${res.stderr.trim() || `exit ${res.code}`}`, 500, 'MASK_FAILED');
   }
 }
 
@@ -1475,7 +1551,11 @@ export async function executeRenderJob({
     if (Array.isArray(plan.masks) && plan.masks.length > 0) {
       onProgress?.({ phase: 'preparing', percent: hasGraphics ? 20 : 0, currentTimeSeconds: 0, totalDurationSeconds: plan.totalDurationSeconds, speed: null, frame: 0, elapsedSeconds: Number(((Date.now() - startedAt) / 1000).toFixed(1)) });
       for (const m of plan.masks) {
-        await generateRoundedRectMask(m, ffmpegBin);
+        if (m.kind === 'circle-border') {
+          await generateCircleBorderPng(m, ffmpegBin);
+        } else {
+          await generateRoundedRectMask(m, ffmpegBin);
+        }
       }
     }
 

@@ -2345,6 +2345,43 @@ label.upload-trigger:focus-within {
   color: var(--text-secondary);
   max-width: 520px;
 }
+.pip-border-controls {
+  grid-column: 1 / -1;
+}
+.pip-border-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pip-border-toggle,
+.pip-border-num {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.pip-border-hex {
+  width: 82px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.pip-border-num input[type="number"] {
+  width: 58px;
+}
+.pip-border-preview {
+  display: inline-block;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  box-sizing: border-box;
+}
+.pip-border-error {
+  font-size: 11.5px;
+  color: var(--status-warn, #f5b942);
+}
 .intel-rec-card {
   display: flex;
   flex-direction: column;
