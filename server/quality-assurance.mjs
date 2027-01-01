@@ -801,8 +801,8 @@ export function validateCaptionsForQa({ edl, outW, outH, renderedWithCaptions = 
       status: 'fail',
       confidence: 'high',
       timestampSeconds: 0,
-      message: `EDL declares ${captions.length} caption cue(s), but the renderer does not yet support caption burn-in/muxing.`,
-      recommendedAction: `Implement caption schema (${MISSING_CAPTION_SCHEMA_FIELDS.join(', ')}) and FFmpeg libass/subtitles rendering before approving.`
+      message: `EDL declares ${captions.length} caption cue(s), but execution metadata did not confirm caption burn-in/muxing.`,
+      recommendedAction: 'Re-render through the orchestrated execution pipeline so caption burn-in metadata is recorded before approving QA.'
     });
   }
 
