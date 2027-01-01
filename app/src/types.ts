@@ -1233,6 +1233,29 @@ export type IntelligenceDocument = {
     }>;
     events: VisualEvent[];
     keyframes: VisualKeyframe[];
+    localizedActivity?: {
+      status: 'complete' | 'partial' | 'failed' | 'disabled';
+      parameters?: Record<string, unknown>;
+      intervals: Array<{
+        id: string;
+        sourceId: string;
+        streamId: string;
+        streamIndex: number;
+        kind: 'persistent_localized_change' | 'subtle_ui_change' | 'cursor_only';
+        meaningful: boolean;
+        supportingCueOnly: boolean;
+        sourceStartSeconds: number;
+        sourceEndSeconds: number;
+        durationSeconds: number;
+        timelineStartSeconds: number | null;
+        timelineEndSeconds: number | null;
+        detectionMethod: string;
+        metrics: Record<string, number>;
+        reason: string;
+      }>;
+      diagnostics?: Array<Record<string, unknown>>;
+      error?: string | null;
+    };
   } | null;
 };
 

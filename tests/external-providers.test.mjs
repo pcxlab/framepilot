@@ -48,7 +48,7 @@ test('no placeholder external AI provider is registered as enabled, available, o
 
   assert.deepEqual(
     PROJECT_TOGGLEABLE_FEATURE_IDS,
-    ['silence-detection', 'whisper-transcription', 'visual-analysis']
+    ['silence-detection', 'whisper-transcription', 'visual-analysis', 'localized-activity']
   );
 
   // Content-understanding and recommendation registries contain only local mock entries by default

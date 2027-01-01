@@ -62,7 +62,7 @@ async function waitForServer(baseUrl, timeoutMs = 8000) {
 test('legacy defaults and explicit boolean settings stay independent across silence, whisper, and visual', () => {
   assert.deepEqual(
     PROJECT_TOGGLEABLE_FEATURE_IDS,
-    ['silence-detection', 'whisper-transcription', 'visual-analysis']
+    ['silence-detection', 'whisper-transcription', 'visual-analysis', 'localized-activity']
   );
 
   // Legacy project omitting `features`

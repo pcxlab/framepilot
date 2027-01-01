@@ -139,43 +139,84 @@ export function assessVisualActivityDuringSilence({
     }
   }
 
+  // Inspect optional localized screen-activity signal (typing, code edits, subtle UI transitions, cursor cues)
+  const la = va.localizedActivity ?? null;
+  const laUsable = Boolean(la && la.status === 'complete' && Array.isArray(la.intervals));
+  let localizedMeaningfulCount = 0;
+  let localizedCursorCueCount = 0;
+  const localizedKinds = new Set();
+
+  if (la && Array.isArray(la.intervals)) {
+    for (const iv of la.intervals) {
+      const span = mapTime(iv, 'interval');
+      if (!span) continue;
+      if (span.end > startTime && span.start < endTime) {
+        if (iv.meaningful === true && (iv.kind === 'persistent_localized_change' || iv.kind === 'subtle_ui_change')) {
+          localizedMeaningfulCount++;
+          localizedKinds.add(iv.kind);
+        } else if (iv.kind === 'cursor_only' && iv.supportingCueOnly !== false) {
+          localizedCursorCueCount++;
+        }
+      }
+    }
+  }
+
   if (sceneChangeCount > 0 && (freezeCovered || blackCovered)) {
     return {
       classification: 'uncertain',
       trimEligible: false,
       requiresManualReview: true,
       sceneChangeCount,
+      localizedActivityCount: localizedMeaningfulCount,
+      cursorCueCount: localizedCursorCueCount,
       freezeCovered,
       blackCovered,
       reason: `Conflicting visual signals (${sceneChangeCount} scene change(s) inside a detected freeze/black interval); review manually.`
     };
   }
 
-  if (sceneChangeCount > 0) {
+  if (sceneChangeCount > 0 || localizedMeaningfulCount > 0) {
+    const parts = [];
+    if (sceneChangeCount > 0) parts.push(`${sceneChangeCount} scene change(s)`);
+    if (localizedMeaningfulCount > 0) {
+      parts.push(`${localizedMeaningfulCount} localized activity interval(s) [${[...localizedKinds].join(', ')}]`);
+    }
     return {
       classification: 'meaningful_visual_demo',
       trimEligible: false,
       requiresManualReview: true,
       sceneChangeCount,
+      localizedActivityCount: localizedMeaningfulCount,
+      cursorCueCount: localizedCursorCueCount,
       freezeCovered,
       blackCovered,
-      reason: `Detected ${sceneChangeCount} visual scene change(s) during silence; protected as possible on-screen demonstration/action.`
+      reason: `Detected ${parts.join(' and ')} during silence; protected as possible on-screen demonstration/action.`
     };
   }
 
   const eligible = rec?.safeTrimWindow ? rec.safeTrimWindow.safe === true : false;
+  const cursorNote =
+    localizedCursorCueCount > 0
+      ? ` Note: ${localizedCursorCueCount} small pointer-like cursor cue(s) observed (supporting cue only, not proof of meaningful content).`
+      : '';
+  const localizedUnavailable = !laUsable;
   return {
     classification: eligible ? 'dead_air_candidate' : 'uncertain',
     trimEligible: eligible,
     requiresManualReview: true,
     sceneChangeCount: 0,
+    localizedActivityCount: 0,
+    cursorCueCount: localizedCursorCueCount,
+    localizedActivityStatus: la?.status ?? 'missing',
     freezeCovered,
     blackCovered,
     reason: eligible
       ? blackCovered
-        ? 'Covered by detected black frame with no scene changes and safe speech boundaries — eligible reviewable dead-air trim candidate (requires explicit approval).'
-        : 'No coarse scene changes detected (scdet/freezedetect only; subtle typing, cursor movement, or small UI edits are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).'
-      : 'No coarse scene changes detected, but a verified safe trim window is absent; remains review-only.'
+        ? `Covered by detected black frame with no scene changes${laUsable ? ' or localized activity' : ''} and safe speech boundaries — eligible reviewable dead-air trim candidate (requires explicit approval).${cursorNote}`
+        : localizedUnavailable
+          ? `No coarse scene changes detected (localized detector ${la?.status ?? 'unavailable'}; subtle typing, cursor movement, or small UI edits are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).${cursorNote}`
+          : `No coarse scene changes or localized screen activity detected (at ${la.parameters?.sampleFps ?? 2} fps grid diff; changes below threshold are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).${cursorNote}`
+      : `No coarse scene changes${laUsable ? ' or localized activity' : ''} detected, but a verified safe trim window is absent; remains review-only.${cursorNote}`
   };
 }
 

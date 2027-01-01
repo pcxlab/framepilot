@@ -9,6 +9,19 @@ import {
   saveProjectIntelligence
 } from './intelligence-store.mjs';
 import { resolveResourceLimits, terminateChildProcess } from './process-utils.mjs';
+import {
+  DEFAULT_LOCALIZED_ACTIVITY_PARAMS,
+  LOCALIZED_ACTIVITY_FEATURE_ID,
+  isLocalizedActivityEnabled,
+  normalizeLocalizedActivityParams,
+  runLocalizedActivityScan
+} from './localized-activity.mjs';
+
+export {
+  DEFAULT_LOCALIZED_ACTIVITY_PARAMS,
+  LOCALIZED_ACTIVITY_FEATURE_ID,
+  isLocalizedActivityEnabled
+};
 
 const VISUAL_INTEL_LIMITS = resolveResourceLimits();
 
@@ -329,6 +342,23 @@ export function projectVisualAnalysisToTimeline(visualAnalysis, project) {
     };
   };
 
+  const projectLocalizedActivity = la => {
+    if (!la || typeof la !== 'object') return la;
+    if (!Array.isArray(la.intervals)) return la;
+    return {
+      ...la,
+      intervals: la.intervals.map(iv => {
+        const mapping = mappingByStream.get(iv.streamId) ?? extractStreamSyncMapping(project, iv.streamId);
+        const offset = mapping?.aligned ? mapping.offsetSeconds : null;
+        return {
+          ...iv,
+          timelineStartSeconds: offset !== null ? roundSec(iv.sourceStartSeconds + offset) : null,
+          timelineEndSeconds: offset !== null ? roundSec(iv.sourceEndSeconds + offset) : null
+        };
+      })
+    };
+  };
+
   const staleness = evaluateVisualStaleness(visualAnalysis, project);
 
   return {
@@ -337,7 +367,10 @@ export function projectVisualAnalysisToTimeline(visualAnalysis, project) {
     staleReason: staleness.reason,
     sources: updatedSources,
     events: (visualAnalysis.events ?? []).map(projectEvent),
-    keyframes: (visualAnalysis.keyframes ?? []).map(projectKeyframe)
+    keyframes: (visualAnalysis.keyframes ?? []).map(projectKeyframe),
+    ...(visualAnalysis.localizedActivity !== undefined
+      ? { localizedActivity: projectLocalizedActivity(visualAnalysis.localizedActivity) }
+      : {})
   };
 }
 
@@ -385,6 +418,8 @@ export async function runVisualIntelligence({
   includeSecondary = false,
   extractKeyframes = true,
   rawParams = {},
+  localizedActivityEnabled = undefined,
+  localizedActivityParams = {},
   signal = null,
   onProgress = null,
   ffmpegBin = 'ffmpeg'
@@ -396,6 +431,11 @@ export async function runVisualIntelligence({
     throw new VisualIntelError('Visual analysis is disabled for this project.', 403, 'FEATURE_DISABLED');
   }
   const params = normalizeVisualParams(rawParams);
+  const runLocalized =
+    typeof localizedActivityEnabled === 'boolean'
+      ? localizedActivityEnabled
+      : isLocalizedActivityEnabled(project);
+  const locParams = normalizeLocalizedActivityParams(localizedActivityParams);
   const selected = selectAnalysisVideoSources(project, { includeSecondary });
 
   // Load existing sidecar first so audio intelligence is NEVER lost or truncated
@@ -458,6 +498,10 @@ export async function runVisualIntelligence({
     const allEvents = [];
     const allKeyframes = [];
     const perSourceErrors = [];
+    const allLocalizedIntervals = [];
+    const allLocalizedDiagnostics = [];
+    const localizedErrors = [];
+    let localizedSuccessCount = 0;
 
     for (let sIdx = 0; sIdx < selected.length; sIdx++) {
       if (aborted || signal?.aborted) throw new VisualIntelError('Visual intelligence cancelled by user.', 499, 'ABORTED');
@@ -551,6 +595,33 @@ export async function runVisualIntelligence({
       }));
       allEvents.push(...streamEvents);
 
+      if (runLocalized) {
+        try {
+          const locRes = await runLocalizedActivityScan({
+            media,
+            stream,
+            syncMapping,
+            rawParams: locParams,
+            signal,
+            onChild: c => { activeChild = c; },
+            ffmpegBin
+          });
+          if (aborted) throw new VisualIntelError('Visual intelligence cancelled by user.', 499, 'ABORTED');
+          const offsetIdx = allLocalizedIntervals.length;
+          allLocalizedIntervals.push(
+            ...locRes.intervals.map((iv, idx) => ({
+              ...iv,
+              id: `lact-${String(offsetIdx + idx + 1).padStart(4, '0')}`
+            }))
+          );
+          allLocalizedDiagnostics.push(locRes.diagnostics);
+          localizedSuccessCount++;
+        } catch (err) {
+          if (aborted || err?.code === 'ABORTED') throw err;
+          localizedErrors.push(`${media.name} #${stream.streamIndex}: ${err.message}`);
+        }
+      }
+
       if (extractKeyframes) {
         const targets = selectKeyframeTargets(streamEvents, totalDur, params);
         if (targets.length > 0) {
@@ -638,6 +709,30 @@ export async function runVisualIntelligence({
           ? 'partial'
           : 'complete';
 
+    const preservedLocalized = baseDoc?.visualAnalysis?.localizedActivity;
+    const localizedActivity = runLocalized
+      ? {
+          status:
+            analyzedSources.length === 0 || (localizedSuccessCount === 0 && localizedErrors.length > 0)
+              ? 'failed'
+              : localizedErrors.length > 0
+                ? 'partial'
+                : 'complete',
+          parameters: locParams,
+          intervals: allLocalizedIntervals,
+          diagnostics: allLocalizedDiagnostics,
+          error: localizedErrors.length > 0 ? localizedErrors.join(' | ') : null
+        }
+      : preservedLocalized && Array.isArray(preservedLocalized.intervals) && preservedLocalized.intervals.length > 0
+        ? preservedLocalized
+        : {
+            status: 'disabled',
+            parameters: locParams,
+            intervals: [],
+            diagnostics: [],
+            error: null
+          };
+
     const visualAnalysis = {
       status: overallStatus,
       analyzedAt: new Date().toISOString(),
@@ -646,6 +741,7 @@ export async function runVisualIntelligence({
       sources: analyzedSources,
       events: allEvents,
       keyframes: allKeyframes,
+      localizedActivity,
       error: perSourceErrors.length > 0 ? perSourceErrors.join(' | ') : null,
       stale: false,
       staleReason: null

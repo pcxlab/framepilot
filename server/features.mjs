@@ -7,22 +7,27 @@ import {
   resolveWhisperModelPath
 } from './audio-intel.mjs';
 import {
+  LOCALIZED_ACTIVITY_FEATURE_ID,
   VISUAL_ANALYSIS_FEATURE_ID,
+  isLocalizedActivityEnabled,
   isVisualAnalysisEnabled
 } from './visual-intel.mjs';
 export {
   SILENCE_DETECTION_FEATURE_ID,
   WHISPER_TRANSCRIPTION_FEATURE_ID,
   VISUAL_ANALYSIS_FEATURE_ID,
+  LOCALIZED_ACTIVITY_FEATURE_ID,
   isSilenceDetectionEnabled,
   isWhisperTranscriptionEnabled,
-  isVisualAnalysisEnabled
+  isVisualAnalysisEnabled,
+  isLocalizedActivityEnabled
 };
 
 export const PROJECT_TOGGLEABLE_FEATURE_IDS = Object.freeze([
   SILENCE_DETECTION_FEATURE_ID,
   WHISPER_TRANSCRIPTION_FEATURE_ID,
-  VISUAL_ANALYSIS_FEATURE_ID
+  VISUAL_ANALYSIS_FEATURE_ID,
+  LOCALIZED_ACTIVITY_FEATURE_ID
 ]);
 import {
   CONTENT_UNDERSTANDING_FLAG_ENV,
@@ -194,6 +199,18 @@ export const FEATURE_DEFINITIONS = Object.freeze([
     removable: true
   },
   {
+    id: 'localized-activity',
+    name: 'Localized Screen-Activity Detection',
+    description: 'Lightweight downscaled grid frame-differencing to catch typing, code edits, and subtle UI changes missed by global scdet.',
+    category: 'intelligence',
+    core: false,
+    defaultEnabled: true,
+    envFlag: null,
+    costTier: 'none-local',
+    dependencies: ['ffmpeg'],
+    removable: true
+  },
+  {
     id: 'content-understanding',
     name: 'Content Understanding Layer',
     description: 'Provider-independent unified content-understanding API (feature-flagged).',
@@ -334,6 +351,16 @@ function resolveEnabledState(def, { project = null, env = process.env } = {}) {
       typeof project.features[VISUAL_ANALYSIS_FEATURE_ID] === 'boolean';
     return {
       enabled: isVisualAnalysisEnabled(project),
+      enabledSource: hasExplicit ? 'project' : 'default'
+    };
+  }
+  if (def.id === LOCALIZED_ACTIVITY_FEATURE_ID) {
+    const hasExplicit =
+      project?.features &&
+      typeof project.features === 'object' &&
+      typeof project.features[LOCALIZED_ACTIVITY_FEATURE_ID] === 'boolean';
+    return {
+      enabled: isLocalizedActivityEnabled(project),
       enabledSource: hasExplicit ? 'project' : 'default'
     };
   }
