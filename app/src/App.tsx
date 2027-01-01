@@ -430,7 +430,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (renderJob?.status !== 'running') return;
+    if (renderJob?.status !== 'running' && renderJob?.status !== 'queued') return;
     let cancelled = false;
     const timer = window.setInterval(async () => {
       try {
@@ -461,9 +461,13 @@ export default function App() {
 
   async function handleStartRender(options: RenderOptions) {
     try {
-      const { job } = await api.startRender(options);
+      const boundOptions: RenderOptions =
+        project?.edl?.approval?.status === 'approved'
+          ? { ...options, edlVersion: project.edl.version, edlHash: project.edl.edlHash }
+          : options;
+      const { job } = await api.startRender(boundOptions);
       setRenderJob(job);
-      showToast(`Started rendering EDL v${job.edlVersion} (#${job.edlHash})…`, 'info');
+      showToast(`Started execution for EDL v${job.edlVersion} (#${job.edlHash})…`, 'info');
     } catch (err) {
       showToast((err as Error).message, 'error');
     }

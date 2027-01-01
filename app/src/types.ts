@@ -200,14 +200,104 @@ export type RenderOptions = {
   videoPreset?: string;
   videoCrf?: number;
   audioBitrate?: string;
+  edlVersion?: number;
+  edlHash?: string;
 };
 
-export type RenderJobStatus = {
+export type ExecutionStage =
+  | 'queued'
+  | 'validating'
+  | 'preparing'
+  | 'rendering'
+  | 'finalizing'
+  | 'validating_output'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export type ExecutionValidationCheck = {
   id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+};
+
+export type ExecutionValidationReport = {
+  schemaVersion: string;
+  validatedAt: string;
+  status: 'pass' | 'warn' | 'fail';
+  checks: ExecutionValidationCheck[];
+  warnings: string[];
+  findings: {
+    blackRegions: Array<{ startSeconds: number; endSeconds: number; durationSeconds: number }>;
+    frozenSections: Array<{ startSeconds: number; endSeconds: number; durationSeconds: number }>;
+    audioSilences: Array<{ startSeconds: number; endSeconds: number; durationSeconds: number }>;
+  };
+  metrics: {
+    sizeBytes?: number;
+    durationSeconds?: number;
+    videoDurationSeconds?: number;
+    audioDurationSeconds?: number | null;
+    avDurationDeltaSeconds?: number | null;
+    width?: number | null;
+    height?: number | null;
+    pixelFormat?: string | null;
+    videoCodec?: string | null;
+    audioCodec?: string | null;
+    fps?: number | null;
+  };
+  visualVerification: {
+    verified: boolean;
+    status: string;
+    note: string;
+  };
+};
+
+export type ExecutionQualityCheck = {
+  code: string;
+  severity: 'info' | 'warn' | 'error';
+  target: string;
+  message: string;
+};
+
+export type ExecutionPlan = {
+  schemaVersion: string;
   projectId: string;
+  projectName: string;
   edlVersion: number;
   edlHash: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  compositionMode: 'continuous-base' | 'multi-segment';
+  totalDurationSeconds: number;
+  hasAudio: boolean;
+  hasGraphics: boolean;
+  hasPresenterPip: boolean;
+  output: {
+    width: number;
+    height: number;
+    aspectRatio: string;
+    frameRate: number;
+    container: string;
+    videoCodec: string;
+    audioCodec: string;
+    audioSampleRate: number;
+    audioChannels: number;
+    audioChannelLayout: string;
+    pixelFormat: string;
+  };
+  audioProcessing: Required<Pick<RenderOptions, 'normalizeAudio' | 'targetLufs' | 'targetTruePeak' | 'targetLra' | 'audioBitrate'>>;
+  stages: string[];
+  unsupportedOperations: Array<{ code: string; target: string; detail: string }>;
+  missingMedia: Array<{ mediaId: string; label: string }>;
+  qualityChecks: ExecutionQualityCheck[];
+};
+
+export type ExecutionJobRecord = {
+  id: string;
+  projectId: string;
+  edlVersion: number | null;
+  edlHash: string | null;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: ExecutionStage;
   phase: string;
   percent: number;
   currentTimeSeconds: number;
@@ -216,7 +306,47 @@ export type RenderJobStatus = {
   frame: number;
   elapsedSeconds: number;
   error: string | null;
+  errors?: string[];
+  warnings?: string[];
   deliverableId: string | null;
+  logPath?: string | null;
+  outputPath?: string | null;
+  validation?: ExecutionValidationReport | null;
+  planSummary?: {
+    compositionMode: string;
+    segmentCount: number;
+    hasAudio: boolean;
+    hasGraphics: boolean;
+    hasPresenterPip: boolean;
+    qualityChecks: ExecutionQualityCheck[];
+  } | null;
+  options: RenderOptions;
+  startedAt: string;
+  updatedAt?: string;
+  completedAt?: string | null;
+  finishedAt: string | null;
+};
+
+export type RenderJobStatus = {
+  id: string;
+  projectId: string;
+  edlVersion: number;
+  edlHash: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stage?: ExecutionStage;
+  phase: string;
+  percent: number;
+  currentTimeSeconds: number;
+  totalDurationSeconds: number;
+  speed: string | null;
+  frame: number;
+  elapsedSeconds: number;
+  error: string | null;
+  errors?: string[];
+  warnings?: string[];
+  deliverableId: string | null;
+  validation?: ExecutionValidationReport | null;
+  planSummary?: ExecutionJobRecord['planSummary'];
   options: Required<RenderOptions>;
   startedAt: string;
   finishedAt: string | null;
@@ -242,6 +372,14 @@ export type Deliverable = {
   sizeBytes?: number | null;
   previewUrl?: string | null;
   logUrl?: string | null;
+  executionJobId?: string | null;
+  validationStatus?: 'pass' | 'warn' | 'fail' | null;
+  validationSummary?: {
+    status: 'pass' | 'warn' | 'fail';
+    warningCount: number;
+    visualVerified: boolean;
+    validatedAt: string;
+  } | null;
   verification?: { label: string; status: 'pass' | 'warn' | 'fail'; detail: string }[];
 };
 

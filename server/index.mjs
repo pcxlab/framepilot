@@ -41,11 +41,9 @@ import {
 import {
   DEFAULT_RENDER_OPTIONS,
   RenderError,
-  executeRenderJob,
   normalizeRenderOptions,
   resolveSafeWorkspacePath,
-  streamLocalFileWithRange,
-  validateRenderReadiness
+  streamLocalFileWithRange
 } from './render.mjs';
 import { GraphicError, validateGraphics } from './graphics.mjs';
 import {
@@ -100,6 +98,13 @@ import {
   loadProjectRecommendations,
   runRecommendationEngine
 } from './recommendation-engine.mjs';
+import {
+  ExecutionError,
+  buildExecutionPlan,
+  executeOrchestratedRender,
+  loadExecutionHistory,
+  validateExecutionRequest
+} from './execution-orchestrator.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -119,6 +124,8 @@ await saveProjectSnapshot(project);
 
 let activeRender = null;
 let activeRenderAbort = null;
+let executionStarting = false;
+const isActiveExecution = job => Boolean(job && (job.status === 'queued' || job.status === 'running'));
 
 let activeIntelJob = null;
 let activeIntelAbort = null;
@@ -679,112 +686,125 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (req.method === 'POST' && url.pathname === '/api/render') {
-      if (activeRender && activeRender.status === 'running') {
-        return send(res, 409, {
-          error: `A render is already in progress (${activeRender.percent}% complete). Cancel or wait for it to finish.`,
-          activeRender: getPublicRenderState()
-        });
+    const startOrchestratedExecution = async body => {
+      if (executionStarting || isActiveExecution(activeRender)) {
+        const conflict = new ExecutionError(
+          `An execution job is already in progress (${activeRender?.stage ?? activeRender?.phase ?? 'starting'}, ${activeRender?.percent ?? 0}% complete). Cancel or wait for it to finish.`,
+          409,
+          'JOB_ALREADY_RUNNING',
+          { activeRender: getPublicRenderState() }
+        );
+        throw conflict;
       }
-      const body = await readJson(req);
-      const options = normalizeRenderOptions(body);
-      await validateRenderReadiness(project);
+      executionStarting = true;
+      let jobStarted = false;
+      try {
+        const options = normalizeRenderOptions(body);
+        const binding = {
+          edlVersion: body?.edlVersion,
+          edlHash: body?.edlHash
+        };
+        await validateExecutionRequest(project, binding);
 
-      const jobId = randomUUID();
-      const targetProjectId = project.id;
-      const working = structuredClone(project);
-      const deliverablesDir = path.join(workspace, targetProjectId, 'deliverables');
-      const abortController = new AbortController();
-      activeRenderAbort = abortController;
+        const jobId = randomUUID();
+        const targetProjectId = project.id;
+        const working = structuredClone(project);
+        const abortController = new AbortController();
+        activeRenderAbort = abortController;
 
-      activeRender = {
-        id: jobId,
-        projectId: targetProjectId,
-        edlVersion: working.edl.version,
-        edlHash: working.edl.edlHash,
-        status: 'running',
-        phase: 'preparing',
-        percent: 0,
-        currentTimeSeconds: 0,
-        totalDurationSeconds: working.edl.totalDurationSeconds,
-        speed: null,
-        frame: 0,
-        elapsedSeconds: 0,
-        error: null,
-        deliverableId: null,
-        options,
-        startedAt: new Date().toISOString(),
-        finishedAt: null
-      };
+        activeRender = {
+          id: jobId,
+          projectId: targetProjectId,
+          edlVersion: working.edl.version,
+          edlHash: working.edl.edlHash,
+          status: 'queued',
+          stage: 'queued',
+          phase: 'queued',
+          percent: 0,
+          currentTimeSeconds: 0,
+          totalDurationSeconds: working.edl.totalDurationSeconds,
+          speed: null,
+          frame: 0,
+          elapsedSeconds: 0,
+          error: null,
+          errors: [],
+          warnings: [],
+          deliverableId: null,
+          validation: null,
+          planSummary: null,
+          options,
+          startedAt: new Date().toISOString(),
+          finishedAt: null
+        };
+        jobStarted = true;
 
-      const snapshotJob = getPublicRenderState();
-      void executeRenderJob({
-        project: working,
-        deliverablesDir,
-        rawOptions: options,
-        signal: abortController.signal,
-        onProgress: progress => {
-          if (!activeRender || activeRender.id !== jobId) return;
-          activeRender = {
-            ...activeRender,
-            phase: progress.phase,
-            percent: progress.percent,
-            currentTimeSeconds: progress.currentTimeSeconds,
-            totalDurationSeconds: progress.totalDurationSeconds,
-            speed: progress.speed,
-            frame: progress.frame,
-            elapsedSeconds: progress.elapsedSeconds
-          };
-        }
-      })
-        .then(async deliverable => {
-          const target = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
-          if (target) {
-            if (!Array.isArray(target.deliverables)) target.deliverables = [];
-            target.deliverables = [deliverable, ...target.deliverables];
-            target.updatedAt = new Date().toISOString();
-            if (project.id === targetProjectId) {
-              await persistProject();
-            } else {
-              await saveProjectSnapshot(target);
-            }
+        const snapshotJob = getPublicRenderState();
+        void executeOrchestratedRender({
+          project: working,
+          workspaceDir: workspace,
+          rawOptions: options,
+          binding,
+          jobId,
+          signal: abortController.signal,
+          onUpdate: updatedJob => {
+            if (!activeRender || activeRender.id !== jobId) return;
+            activeRender = { ...updatedJob };
           }
-          if (activeRender && activeRender.id === jobId) {
+        })
+          .then(async ({ job, deliverable }) => {
+            const target = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
+            if (target && deliverable) {
+              if (!Array.isArray(target.deliverables)) target.deliverables = [];
+              target.deliverables = [deliverable, ...target.deliverables];
+              target.updatedAt = new Date().toISOString();
+              if (project.id === targetProjectId) {
+                await persistProject();
+              } else {
+                await saveProjectSnapshot(target);
+              }
+            }
+            if (activeRender && activeRender.id === jobId) {
+              activeRender = { ...job };
+            }
+          })
+          .catch(err => {
+            if (!activeRender || activeRender.id !== jobId) return;
+            const cancelled = err?.code === 'ABORTED';
             activeRender = {
               ...activeRender,
-              status: 'completed',
-              phase: 'complete',
-              percent: 100,
-              currentTimeSeconds: deliverable.durationSeconds ?? activeRender.totalDurationSeconds,
-              elapsedSeconds: deliverable.renderElapsedSeconds ?? activeRender.elapsedSeconds,
-              deliverableId: deliverable.id,
-              error: null,
+              status: cancelled ? 'cancelled' : 'failed',
+              stage: cancelled ? 'cancelled' : 'failed',
+              phase: cancelled ? 'cancelled' : 'failed',
+              error: err?.message ?? 'Execution failed.',
+              errors: activeRender.errors?.length ? activeRender.errors : [err?.message ?? 'Execution failed.'],
+              validation: err?.details?.validation ?? activeRender.validation ?? null,
+              deliverableId: null,
               finishedAt: new Date().toISOString()
             };
-          }
-        })
-        .catch(err => {
-          if (!activeRender || activeRender.id !== jobId) return;
-          const cancelled = err?.code === 'ABORTED';
-          activeRender = {
-            ...activeRender,
-            status: cancelled ? 'cancelled' : 'failed',
-            phase: cancelled ? 'cancelled' : 'failed',
-            error: err?.message ?? 'Render failed.',
-            finishedAt: new Date().toISOString()
-          };
-        })
-        .finally(() => {
-          if (activeRenderAbort === abortController) {
-            activeRenderAbort = null;
-          }
-        });
+          })
+          .finally(() => {
+            if (activeRenderAbort === abortController) {
+              activeRenderAbort = null;
+            }
+          });
 
+        return snapshotJob;
+      } finally {
+        executionStarting = false;
+        if (!jobStarted && activeRenderAbort && !isActiveExecution(activeRender)) {
+          activeRenderAbort = null;
+        }
+      }
+    };
+
+    if (req.method === 'POST' && url.pathname === '/api/render') {
+      const body = await readJson(req);
+      const snapshotJob = await startOrchestratedExecution(body);
       return send(res, 202, { job: snapshotJob });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/render/cancel') {
-      if (!activeRender || activeRender.status !== 'running' || !activeRenderAbort) {
+      if (!isActiveExecution(activeRender) || !activeRenderAbort) {
         return send(res, 409, { error: 'No render is currently running.' });
       }
       activeRenderAbort.abort();
@@ -793,6 +813,87 @@ const server = http.createServer(async (req, res) => {
         phase: 'cancelling'
       };
       return send(res, 200, { activeRender: getPublicRenderState() });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/executions/plan') {
+      const body = await readJson(req);
+      const plan = buildExecutionPlan(project, body);
+      return send(res, 200, { plan });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/executions') {
+      const history = await loadExecutionHistory(workspace, project.id);
+      const activeForProject =
+        activeRender && activeRender.projectId === project.id ? getPublicRenderState() : null;
+      return send(res, 200, {
+        projectId: project.id,
+        activeJob: activeForProject,
+        jobs: history.jobs
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/executions') {
+      const body = await readJson(req);
+      const snapshotJob = await startOrchestratedExecution(body);
+      return send(res, 202, { job: snapshotJob });
+    }
+
+    const executionCancelMatch = url.pathname.match(/^\/api\/executions\/([^/]+)\/cancel$/);
+    if (req.method === 'POST' && executionCancelMatch) {
+      const execId = decodeURIComponent(executionCancelMatch[1]);
+      if (!activeRender || activeRender.id !== execId || !isActiveExecution(activeRender) || !activeRenderAbort) {
+        return send(res, 409, { error: 'Execution job is not currently running.' });
+      }
+      activeRenderAbort.abort();
+      activeRender = {
+        ...activeRender,
+        phase: 'cancelling'
+      };
+      return send(res, 200, { activeJob: getPublicRenderState() });
+    }
+
+    const executionLogMatch = url.pathname.match(/^\/api\/executions\/([^/]+)\/log$/);
+    if ((req.method === 'GET' || req.method === 'HEAD') && executionLogMatch) {
+      const execId = decodeURIComponent(executionLogMatch[1]);
+      const history = await loadExecutionHistory(workspace, project.id);
+      const jobRecord = history.jobs.find(j => j.id === execId);
+      if (!jobRecord) return send(res, 404, { error: 'Execution job not found.' });
+      const safePath = resolveSafeWorkspacePath(path.join(workspace, project.id), jobRecord.logPath);
+      if (!safePath) return send(res, 404, { error: 'Execution log path is unavailable.' });
+      try {
+        await streamLocalFileWithRange(req, res, safePath, 'text/plain; charset=utf-8');
+      } catch (streamErr) {
+        if (streamErr?.code === 'ENOENT') return send(res, 404, { error: 'Execution log file is missing on disk.' });
+        throw streamErr;
+      }
+      return;
+    }
+
+    const executionValidationMatch = url.pathname.match(/^\/api\/executions\/([^/]+)\/validation$/);
+    if (req.method === 'GET' && executionValidationMatch) {
+      const execId = decodeURIComponent(executionValidationMatch[1]);
+      const liveMatch = activeRender && activeRender.projectId === project.id && activeRender.id === execId ? activeRender : null;
+      const history = await loadExecutionHistory(workspace, project.id);
+      const jobRecord = liveMatch ?? history.jobs.find(j => j.id === execId);
+      if (!jobRecord) return send(res, 404, { error: 'Execution job not found.' });
+      return send(res, 200, {
+        jobId: jobRecord.id,
+        status: jobRecord.status,
+        stage: jobRecord.stage ?? jobRecord.phase,
+        validation: jobRecord.validation ?? null
+      });
+    }
+
+    const executionDetailMatch = url.pathname.match(/^\/api\/executions\/([^/]+)$/);
+    if (req.method === 'GET' && executionDetailMatch) {
+      const execId = decodeURIComponent(executionDetailMatch[1]);
+      if (activeRender && activeRender.projectId === project.id && activeRender.id === execId) {
+        return send(res, 200, { job: getPublicRenderState() });
+      }
+      const history = await loadExecutionHistory(workspace, project.id);
+      const jobRecord = history.jobs.find(j => j.id === execId);
+      if (!jobRecord) return send(res, 404, { error: 'Execution job not found.' });
+      return send(res, 200, { job: jobRecord });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/intelligence') {
@@ -1193,7 +1294,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {

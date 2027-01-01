@@ -4,6 +4,9 @@ import type {
   EdlOverrides,
   EffectiveSyncReference,
   EngineRecommendation,
+  ExecutionJobRecord,
+  ExecutionPlan,
+  ExecutionValidationReport,
   GraphicItem,
   GraphicPreviewResponse,
   GraphicSuggestResponse,
@@ -240,6 +243,33 @@ export const api = {
     request<{ activeRender: RenderJobStatus }>('/api/render/cancel', {
       method: 'POST'
     }),
+
+  getExecutions: () =>
+    request<{ projectId: string; activeJob: ExecutionJobRecord | null; jobs: ExecutionJobRecord[] }>('/api/executions'),
+
+  previewExecutionPlan: (options: RenderOptions = {}) =>
+    request<{ plan: ExecutionPlan }>('/api/executions/plan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(options)
+    }),
+
+  startExecution: (options: RenderOptions = {}) =>
+    request<{ job: ExecutionJobRecord }>('/api/executions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(options)
+    }),
+
+  cancelExecution: (jobId: string) =>
+    request<{ activeJob: ExecutionJobRecord }>(`/api/executions/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST'
+    }),
+
+  getExecutionValidation: (jobId: string) =>
+    request<{ jobId: string; status: string; stage: string; validation: ExecutionValidationReport | null }>(
+      `/api/executions/${encodeURIComponent(jobId)}/validation`
+    ),
 
   suggestGraphics: () =>
     request<GraphicSuggestResponse>('/api/graphics/suggest', {
