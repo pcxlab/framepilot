@@ -84,6 +84,14 @@ import {
   isRecommendationsEnabled,
   listRecommenders
 } from './recommendations.mjs';
+import {
+  ProposedEdlError,
+  applyApprovedProposal,
+  approveProposal,
+  buildProposedEdl,
+  loadProjectProposals,
+  saveProjectProposals
+} from './proposed-edl.mjs';
 import { existsSync } from 'node:fs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -593,6 +601,69 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { edl });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/edl/proposals') {
+      const proposals = await loadProjectProposals(workspace, project.id);
+      return send(res, 200, { proposals });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/edl/propose') {
+      if (!project.edl) {
+        return send(res, 404, { error: 'No base EDL exists for this project yet.' });
+      }
+      const body = await readJson(req);
+      // Strictly read-only toward project.edl: stores proposal separately unless persist === false
+      const proposal = buildProposedEdl({
+        project,
+        baseEdl: project.edl,
+        recommendations: body.recommendations ?? [],
+        approvedRecommendationIds: body.approvedRecommendationIds ?? []
+      });
+      if (body.persist !== false) {
+        const list = await loadProjectProposals(workspace, project.id);
+        await saveProjectProposals(workspace, project.id, [proposal, ...list].slice(0, 20));
+      }
+      return send(res, 200, { proposal });
+    }
+
+    const proposalApproveMatch = url.pathname.match(/^\/api\/edl\/proposals\/([^/]+)\/approve$/);
+    if (req.method === 'POST' && proposalApproveMatch) {
+      const proposalId = decodeURIComponent(proposalApproveMatch[1]);
+      const body = await readJson(req);
+      const list = await loadProjectProposals(workspace, project.id);
+      const idx = list.findIndex(p => p.proposalId === proposalId);
+      if (idx === -1) return send(res, 404, { error: 'Proposal not found.' });
+      const updated = approveProposal(list[idx], {
+        decision: body.decision,
+        proposalId,
+        baseEdlHash: body.baseEdlHash,
+        note: body.note ?? null
+      });
+      list[idx] = updated;
+      await saveProjectProposals(workspace, project.id, list);
+      return send(res, 200, { proposal: updated });
+    }
+
+    const proposalApplyMatch = url.pathname.match(/^\/api\/edl\/proposals\/([^/]+)\/apply$/);
+    if (req.method === 'POST' && proposalApplyMatch) {
+      const proposalId = decodeURIComponent(proposalApplyMatch[1]);
+      const list = await loadProjectProposals(workspace, project.id);
+      const idx = list.findIndex(p => p.proposalId === proposalId);
+      if (idx === -1) return send(res, 404, { error: 'Proposal not found.' });
+      const { newEdl, proposal: appliedProposal } = applyApprovedProposal({
+        project,
+        proposal: list[idx]
+      });
+      list[idx] = appliedProposal;
+      await saveProjectProposals(workspace, project.id, list);
+      project.edl = newEdl;
+      project.updatedAt = new Date().toISOString();
+      if (project.agentState?.lastPlan) {
+        project.agentState.lastPlan = createInitialPlan(project, { instruction: project.agentState.instruction });
+      }
+      await persistProject();
+      return send(res, 200, { edl: newEdl, proposal: appliedProposal });
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/render/status') {
       return send(res, 200, {
         activeRender: getPublicRenderState(),
@@ -1035,7 +1106,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found' });
   } catch (error) {
     const status =
-      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError
+      error instanceof UploadError || error instanceof RenderError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof ProposedEdlError
         ? error.statusCode
         : (error?.statusCode ?? 400);
     if (status === 499) {
