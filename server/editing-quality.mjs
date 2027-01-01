@@ -1,6 +1,7 @@
 import { mapSourceIntervalToEdlTimeline, resolveCaptionLayoutBox } from './captions.mjs';
 import { resolveGraphicPixelCoords } from './graphics-author.mjs';
 import { resolvePresenterPipGeometry } from './render.mjs';
+import { DEFAULT_VISUAL_PARAMS } from './visual-intel.mjs';
 
 export const EDITING_QUALITY_MODEL_VERSION = '1.0.0';
 
@@ -486,7 +487,10 @@ export function assessDeliberatePause({ startTime, endTime, captions = [], shotB
   const nearScene = shotBoundaries.some(sb => {
     const span = resolveEvidenceInterval(sb, { project, kind: 'point' });
     const t = span?.start ?? null;
-    return t != null && t >= startTime - 0.5 && t <= (endTime ?? startTime) + 0.5 && (sb.score == null || sb.score >= 15);
+    const minScore = Number.isFinite(sb?.parameters?.sceneThreshold)
+      ? sb.parameters.sceneThreshold
+      : DEFAULT_VISUAL_PARAMS.sceneThreshold;
+    return t != null && t >= startTime - 0.5 && t <= (endTime ?? startTime) + 0.5 && (sb.score == null || sb.score >= minScore);
   });
   if (nearScene) {
     reasons.push('Coincides with a visual scene change (may cover a slide/transition beat).');

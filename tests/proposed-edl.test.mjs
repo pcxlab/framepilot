@@ -372,6 +372,45 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
   });
   assert.equal(conflict.classification, 'uncertain');
   assert.equal(conflict.trimEligible, false);
+
+  // 6. Closure 1 regression: scene change in [12, 15) (e.g. score 14.844) MUST be protected (matches DEFAULT_VISUAL_PARAMS.sceneThreshold = 12)
+  const midScoreDemo = assessVisualActivityDuringSilence({
+    startTime: 42,
+    endTime: 48,
+    rec: { safeTrimWindow: { safe: true, removableSeconds: 5.6, reason: 'safe' } },
+    intelligence: {
+      visualAnalysis: {
+        status: 'complete',
+        stale: false,
+        events: [{ type: 'scene_change', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 44, score: 14.844 }]
+      }
+    },
+    project
+  });
+  assert.equal(midScoreDemo.classification, 'meaningful_visual_demo');
+  assert.equal(midScoreDemo.trimEligible, false);
+  assert.equal(midScoreDemo.sceneChangeCount, 1);
+
+  // 7. Non-black dead-air candidate must honestly disclose coarse scdet/freezedetect limitation
+  assert.match(deadAir.reason, /subtle typing, cursor movement, or small UI edits are not ruled out/i);
+
+  // 8. Black-covered dead-air candidate states black-frame coverage explicitly
+  const blackDeadAir = assessVisualActivityDuringSilence({
+    startTime: 10,
+    endTime: 14,
+    rec: { safeTrimWindow: { safe: true, removableSeconds: 3.6, reason: 'safe' } },
+    intelligence: {
+      visualAnalysis: {
+        status: 'complete',
+        stale: false,
+        events: [{ type: 'black_frame', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 9, sourceEndSeconds: 15 }]
+      }
+    },
+    project
+  });
+  assert.equal(blackDeadAir.classification, 'dead_air_candidate');
+  assert.equal(blackDeadAir.blackCovered, true);
+  assert.match(blackDeadAir.reason, /black frame/i);
 });
 
 test('deterministic proposalKey, metadata preservation, language warnings, and invalid-range rejection', () => {

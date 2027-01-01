@@ -4,6 +4,7 @@ import path from 'node:path';
 import { computeEdlHash, validateEdl } from './edl.mjs';
 import { validateGraphics } from './graphics.mjs';
 import { SUPPORTED_PROPOSED_ACTIONS, resolveEventTimeMapping } from './editing-quality.mjs';
+import { DEFAULT_VISUAL_PARAMS } from './visual-intel.mjs';
 import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
@@ -119,7 +120,10 @@ export function assessVisualActivityDuringSilence({
   for (const ev of va.events) {
     if (ev.type === 'scene_change') {
       const pt = mapTime(ev, 'point');
-      if (pt && pt.start >= startTime && pt.start <= endTime && (ev.score == null || ev.score >= 15)) {
+      const minScore = Number.isFinite(ev.parameters?.sceneThreshold)
+        ? ev.parameters.sceneThreshold
+        : DEFAULT_VISUAL_PARAMS.sceneThreshold;
+      if (pt && pt.start >= startTime && pt.start <= endTime && (ev.score == null || ev.score >= minScore)) {
         sceneChangeCount++;
       }
     } else if (ev.type === 'freeze') {
@@ -168,10 +172,10 @@ export function assessVisualActivityDuringSilence({
     freezeCovered,
     blackCovered,
     reason: eligible
-      ? freezeCovered || blackCovered
-        ? 'No meaningful visual activity (static/black frame) and speech boundaries are safe — eligible reviewable dead-air trim candidate (requires explicit approval).'
-        : 'No scene changes detected during silence and speech boundaries are safe — eligible reviewable dead-air trim candidate (requires explicit approval).'
-      : 'No scene changes detected, but a verified safe trim window is absent; remains review-only.'
+      ? blackCovered
+        ? 'Covered by detected black frame with no scene changes and safe speech boundaries — eligible reviewable dead-air trim candidate (requires explicit approval).'
+        : 'No coarse scene changes detected (scdet/freezedetect only; subtle typing, cursor movement, or small UI edits are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).'
+      : 'No coarse scene changes detected, but a verified safe trim window is absent; remains review-only.'
   };
 }
 
