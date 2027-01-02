@@ -45,6 +45,7 @@ type MediaInventoryPanelProps = {
     mediaId: string,
     payload: { filePath: string; confirmExternalTransition?: boolean; targetProjectId?: string }
   ) => Promise<{ ok: boolean; needsExternalConfirm?: boolean; message?: string }>;
+  onUnlinkMedia: (mediaId: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelUpload: () => void;
   onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
 };
@@ -60,6 +61,7 @@ export function MediaInventoryPanel({
   onNotifyReferenceDropBlocked,
   onPickRelinkFile,
   onConfirmRelink,
+  onUnlinkMedia,
   onCancelUpload,
   onUpdateStream
 }: MediaInventoryPanelProps) {
@@ -67,6 +69,8 @@ export function MediaInventoryPanel({
   const [filter, setFilter] = useState<FilterKey>('all');
   const [importMode, setImportMode] = useState<MediaImportMode>('reference');
   const [isDragging, setIsDragging] = useState(false);
+  const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
+  const [unlinkErrorById, setUnlinkErrorById] = useState<Record<string, string>>({});
   const [pendingRelink, setPendingRelink] = useState<{
     mediaId: string;
     filePath: string;
@@ -600,6 +604,63 @@ export function MediaInventoryPanel({
                         />
                       );
                     })}
+                  </div>
+                )}
+
+                {isOpen && (
+                  <div className="source-card-footer">
+                    {confirmUnlinkId !== item.id ? (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs source-unlink-btn"
+                        disabled={busy}
+                        onClick={() => {
+                          setUnlinkErrorById(cur => {
+                            const next = { ...cur };
+                            delete next[item.id];
+                            return next;
+                          });
+                          setConfirmUnlinkId(item.id);
+                        }}
+                      >
+                        Remove from project
+                      </button>
+                    ) : (
+                      <div className="source-unlink-confirm" role="alertdialog" aria-label={`Remove ${item.name} from project`}>
+                        <span className="source-unlink-copy">
+                          This removes the media from this project only. The original file will not be deleted.
+                        </span>
+                        <div className="media-relink-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={busy}
+                            onClick={async () => {
+                              const res = await onUnlinkMedia(item.id);
+                              setConfirmUnlinkId(null);
+                              if (!res.ok && res.error) {
+                                setUnlinkErrorById(cur => ({ ...cur, [item.id]: res.error! }));
+                              }
+                            }}
+                          >
+                            Confirm remove
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            disabled={busy}
+                            onClick={() => setConfirmUnlinkId(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {unlinkErrorById[item.id] && (
+                      <div className="source-unlink-error" role="alert">
+                        {unlinkErrorById[item.id]}
+                      </div>
+                    )}
                   </div>
                 )}
               </article>

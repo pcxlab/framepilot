@@ -175,6 +175,10 @@ import {
   checkProjectMediaAvailability,
   relinkProjectMedia
 } from './media-relink.mjs';
+import {
+  MediaUnlinkError,
+  unlinkProjectMedia
+} from './media-unlink.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -867,6 +871,46 @@ const server = http.createServer(async (req, res) => {
         return send(res, status, {
           error: err?.message ?? 'Failed to relink media file.',
           code: err?.code ?? 'RELINK_FAILED'
+        });
+      }
+    }
+
+    const unlinkMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/media\/([^/]+)\/unlink$/);
+    if (req.method === 'POST' && unlinkMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetProjectId = sanitizeProjectId(decodeURIComponent(unlinkMatch[1]));
+      const mediaId = decodeURIComponent(unlinkMatch[2]);
+      try {
+        const result = await unlinkProjectMedia({
+          projectId: targetProjectId,
+          mediaId,
+          workspaceRoot: workspace,
+          loadTargetProject: id => (project.id === id ? project : loadProjectById(id)),
+          saveTargetProject: async (id, latestTarget, nextMediaList) => {
+            const nextProject = {
+              ...latestTarget,
+              media: nextMediaList,
+              updatedAt: new Date().toISOString()
+            };
+            if (project.id === id) {
+              project = nextProject;
+              await persistProject();
+            } else {
+              await saveProjectSnapshot(nextProject);
+            }
+          },
+          operationRegistry
+        });
+        return send(res, 200, result);
+      } catch (err) {
+        const status = err instanceof MediaUnlinkError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to remove media record from project.',
+          code: err?.code ?? 'UNLINK_FAILED',
+          ...(err?.details ?? {})
         });
       }
     }

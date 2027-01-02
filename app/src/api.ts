@@ -26,6 +26,7 @@ import type {
   MediaAvailabilityResponse,
   MediaImportMode,
   MediaRelinkResponse,
+  MediaUnlinkResponse,
   Project,
   ProjectSummary,
   ProposedEdlDocument,
@@ -537,5 +538,11 @@ export const api = {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload)
-    })
+    }),
+
+  unlinkMedia: (projectId: string, mediaId: string) =>
+    request<MediaUnlinkResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/unlink`,
+      { method: 'POST' }
+    )
 };

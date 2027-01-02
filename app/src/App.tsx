@@ -281,6 +281,33 @@ export default function App() {
     }
   }
 
+  async function handleUnlinkMedia(mediaId: string): Promise<{ ok: boolean; error?: string }> {
+    if (!project) return { ok: false, error: 'No active project.' };
+    setBusy(true);
+    try {
+      const res = await api.unlinkMedia(project.id, mediaId);
+      setProject(current =>
+        current && current.id === res.projectId
+          ? { ...current, media: res.media }
+          : current
+      );
+      setAvailabilityByMediaId(cur => {
+        const next = { ...cur };
+        delete next[mediaId];
+        return next;
+      });
+      await Promise.all([refreshProjectsList(), refreshAvailability()]);
+      showToast('Removed media from this project. Physical file was retained.', 'ok');
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImportLocalMode(mode: 'reference' | 'copy') {
     if (!project) return;
     setBusy(true);
@@ -909,6 +936,7 @@ export default function App() {
                   onNotifyReferenceDropBlocked={handleNotifyReferenceDropBlocked}
                   onPickRelinkFile={handlePickRelinkFile}
                   onConfirmRelink={handleConfirmRelink}
+                  onUnlinkMedia={handleUnlinkMedia}
                   onCancelUpload={handleCancelUpload}
                   onUpdateStream={handleUpdateStream}
                 />

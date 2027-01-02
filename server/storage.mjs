@@ -201,7 +201,7 @@ function summarizeMediaRoles(media) {
   return { roles, enabledStreamCount: enabledCount, totalStreamCount: streams.length };
 }
 
-function buildStreamToMediaLookup(project) {
+export function buildStreamToMediaLookup(project) {
   const map = new Map();
   const mediaList = Array.isArray(project?.media) ? project.media : [];
   for (const media of mediaList) {
@@ -227,7 +227,7 @@ function resolveMediaIdFromStreamId(streamId, streamToMedia = null) {
   return match && match[1] ? match[1] : null;
 }
 
-function collectEdlMediaIds(project) {
+export function collectEdlMediaIds(project) {
   const ids = new Set();
   const segments = project?.edl?.segments;
   if (!Array.isArray(segments)) return ids;

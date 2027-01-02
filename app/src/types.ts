@@ -165,6 +165,17 @@ export type MediaRelinkResponse = {
   ownershipChanged: boolean;
 };
 
+export type MediaUnlinkResponse = {
+  projectId: string;
+  mediaId: string;
+  removed: true;
+  physicalFileRetained: true;
+  ownership: MediaOwnership;
+  kind: MediaStorageKind;
+  warnings: Array<{ code?: string; message?: string; source?: string; evidenceField?: string }>;
+  media: Media[];
+};
+
 export type Media = {
   id: string;
   name: string;

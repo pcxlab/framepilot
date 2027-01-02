@@ -11,7 +11,8 @@ export const OPERATION_TYPES = [
   'intelligence',
   'render',
   'qa',
-  'relink'
+  'relink',
+  'unlink'
 ];
 
 /**
