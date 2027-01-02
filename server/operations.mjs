@@ -12,7 +12,8 @@ export const OPERATION_TYPES = [
   'render',
   'qa',
   'relink',
-  'unlink'
+  'unlink',
+  'delete_media'
 ];
 
 /**

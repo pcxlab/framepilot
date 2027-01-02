@@ -179,6 +179,14 @@ import {
   MediaUnlinkError,
   unlinkProjectMedia
 } from './media-unlink.mjs';
+import {
+  DELETE_JOURNAL_DIRNAME,
+  MediaDeleteError,
+  createDeleteTokenSigner,
+  createPhysicalDeletePreview,
+  deletePhysicalMedia,
+  reconcilePendingMediaDeletions
+} from './media-delete.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -250,6 +258,10 @@ if (reconciledStartup.reconciledFromSnapshot) {
 if (existsSync(path.join(workspace, project.id, 'executions.json'))) {
   await reconcileInterruptedExecutions(workspace, project.id, { source: 'startup-recovery' }).catch(() => {});
 }
+// Safe startup recovery for any interrupted two-phase physical media deletions (never creates dir if absent)
+if (existsSync(path.join(workspace, DELETE_JOURNAL_DIRNAME))) {
+  await reconcilePendingMediaDeletions(workspace).catch(() => {});
+}
 
 let activeRender = null;
 let activeRenderAbort = null;
@@ -262,6 +274,7 @@ let activeIntelAbort = null;
 let activeUploads = 0;
 let activeProbes = 0;
 const operationRegistry = createOperationRegistry();
+const deleteTokenSigner = createDeleteTokenSigner();
 let isShuttingDown = false;
 let shutdownPromise = null;
 
@@ -910,6 +923,70 @@ const server = http.createServer(async (req, res) => {
         return send(res, status, {
           error: err?.message ?? 'Failed to remove media record from project.',
           code: err?.code ?? 'UNLINK_FAILED',
+          ...(err?.details ?? {})
+        });
+      }
+    }
+
+    const deletePreviewMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/media\/([^/]+)\/delete-preview$/);
+    if (req.method === 'POST' && deletePreviewMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetProjectId = sanitizeProjectId(decodeURIComponent(deletePreviewMatch[1]));
+      const mediaId = decodeURIComponent(deletePreviewMatch[2]);
+      const preview = await createPhysicalDeletePreview({
+        projectId: targetProjectId,
+        mediaId,
+        workspaceRoot: workspace,
+        loadTargetProject: id => (project.id === id ? project : loadProjectById(id)),
+        operationRegistry,
+        tokenSigner: deleteTokenSigner
+      });
+      return send(res, 200, preview);
+    }
+
+    const deleteMediaMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/media\/([^/]+)\/delete$/);
+    if (req.method === 'POST' && deleteMediaMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetProjectId = sanitizeProjectId(decodeURIComponent(deleteMediaMatch[1]));
+      const mediaId = decodeURIComponent(deleteMediaMatch[2]);
+      const body = await readJson(req);
+      // Never accept client-supplied filesystem paths or generic confirmed: true
+      const confirmationToken = typeof body?.confirmationToken === 'string' ? body.confirmationToken : '';
+      try {
+        const result = await deletePhysicalMedia({
+          projectId: targetProjectId,
+          mediaId,
+          confirmationToken,
+          tokenSigner: deleteTokenSigner,
+          workspaceRoot: workspace,
+          loadTargetProject: id => (project.id === id ? project : loadProjectById(id)),
+          saveTargetProject: async (id, latestTarget, nextMediaList) => {
+            const nextProject = {
+              ...latestTarget,
+              media: nextMediaList,
+              updatedAt: new Date().toISOString()
+            };
+            if (project.id === id) {
+              project = nextProject;
+              await persistProject();
+            } else {
+              await saveProjectSnapshot(nextProject);
+            }
+          },
+          operationRegistry
+        });
+        return send(res, 200, result);
+      } catch (err) {
+        const status = err instanceof MediaDeleteError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to delete physical media file.',
+          code: err?.code ?? 'DELETE_FAILED',
           ...(err?.details ?? {})
         });
       }

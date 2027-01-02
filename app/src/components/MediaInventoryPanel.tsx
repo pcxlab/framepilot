@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type {
   Media,
   MediaAvailabilityItem,
+  MediaDeletePreviewResponse,
   MediaImportMode,
   ProductionCategory,
   Stream,
@@ -46,6 +47,8 @@ type MediaInventoryPanelProps = {
     payload: { filePath: string; confirmExternalTransition?: boolean; targetProjectId?: string }
   ) => Promise<{ ok: boolean; needsExternalConfirm?: boolean; message?: string }>;
   onUnlinkMedia: (mediaId: string) => Promise<{ ok: boolean; error?: string }>;
+  onPreviewDeleteMedia: (mediaId: string) => Promise<MediaDeletePreviewResponse | null>;
+  onConfirmDeleteMedia: (mediaId: string, confirmationToken: string) => Promise<{ ok: boolean; error?: string }>;
   onCancelUpload: () => void;
   onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
 };
@@ -62,6 +65,8 @@ export function MediaInventoryPanel({
   onPickRelinkFile,
   onConfirmRelink,
   onUnlinkMedia,
+  onPreviewDeleteMedia,
+  onConfirmDeleteMedia,
   onCancelUpload,
   onUpdateStream
 }: MediaInventoryPanelProps) {
@@ -71,6 +76,8 @@ export function MediaInventoryPanel({
   const [isDragging, setIsDragging] = useState(false);
   const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
   const [unlinkErrorById, setUnlinkErrorById] = useState<Record<string, string>>({});
+  const [deletePreviewById, setDeletePreviewById] = useState<Record<string, MediaDeletePreviewResponse>>({});
+  const [deleteErrorById, setDeleteErrorById] = useState<Record<string, string>>({});
   const [pendingRelink, setPendingRelink] = useState<{
     mediaId: string;
     filePath: string;
@@ -609,23 +616,55 @@ export function MediaInventoryPanel({
 
                 {isOpen && (
                   <div className="source-card-footer">
-                    {confirmUnlinkId !== item.id ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-xs source-unlink-btn"
-                        disabled={busy}
-                        onClick={() => {
-                          setUnlinkErrorById(cur => {
-                            const next = { ...cur };
-                            delete next[item.id];
-                            return next;
-                          });
-                          setConfirmUnlinkId(item.id);
-                        }}
-                      >
-                        Remove from project
-                      </button>
-                    ) : (
+                    {(() => {
+                      const delPreview = deletePreviewById[item.id];
+                      const isExternalExplicit = item.storage?.ownership === 'external';
+                      return (
+                        <div className="source-footer-actions">
+                          {confirmUnlinkId !== item.id && !delPreview && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs source-unlink-btn"
+                                disabled={busy}
+                                onClick={() => {
+                                  setUnlinkErrorById(cur => {
+                                    const next = { ...cur };
+                                    delete next[item.id];
+                                    return next;
+                                  });
+                                  setConfirmUnlinkId(item.id);
+                                }}
+                              >
+                                Remove from project
+                              </button>
+                              {!isExternalExplicit && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-xs source-delete-btn"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setDeleteErrorById(cur => {
+                                      const next = { ...cur };
+                                      delete next[item.id];
+                                      return next;
+                                    });
+                                    const preview = await onPreviewDeleteMedia(item.id);
+                                    if (preview) {
+                                      setDeletePreviewById(cur => ({ ...cur, [item.id]: preview }));
+                                    }
+                                  }}
+                                >
+                                  Delete physical file
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {confirmUnlinkId === item.id && (
                       <div className="source-unlink-confirm" role="alertdialog" aria-label={`Remove ${item.name} from project`}>
                         <span className="source-unlink-copy">
                           This removes the media from this project only. The original file will not be deleted.
@@ -656,9 +695,63 @@ export function MediaInventoryPanel({
                         </div>
                       </div>
                     )}
+
+                    {deletePreviewById[item.id] && (() => {
+                      const prev = deletePreviewById[item.id];
+                      const dismiss = () => setDeletePreviewById(cur => {
+                        const next = { ...cur };
+                        delete next[item.id];
+                        return next;
+                      });
+                      if (!prev.eligible || !prev.confirmationToken) {
+                        return (
+                          <div className="source-delete-blocked" role="status">
+                            <strong>Physical deletion unavailable</strong>
+                            <span>{prev.blockers.map(b => b.message).join(' · ') || 'File is not eligible for physical deletion.'}</span>
+                            <div className="media-relink-actions">
+                              <button type="button" className="btn btn-ghost btn-xs" onClick={dismiss}>
+                                Close
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="source-delete-confirm" role="alertdialog" aria-label={`Delete ${prev.fileName ?? item.name} permanently`}>
+                          <span className="source-delete-copy">
+                            <strong>Permanent deletion:</strong> <code>{prev.fileName ?? item.name}</code> ({fmtFileSize(prev.sizeBytes)}) is managed by FramePilot and no other project references it. Deleting the physical file cannot be undone.
+                          </span>
+                          <div className="media-relink-actions">
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-xs"
+                              disabled={busy}
+                              onClick={async () => {
+                                const res = await onConfirmDeleteMedia(item.id, prev.confirmationToken!);
+                                dismiss();
+                                if (!res.ok && res.error) {
+                                  setDeleteErrorById(cur => ({ ...cur, [item.id]: res.error! }));
+                                }
+                              }}
+                            >
+                              Confirm permanent delete
+                            </button>
+                            <button type="button" className="btn btn-ghost btn-xs" disabled={busy} onClick={dismiss}>
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {unlinkErrorById[item.id] && (
                       <div className="source-unlink-error" role="alert">
                         {unlinkErrorById[item.id]}
+                      </div>
+                    )}
+                    {deleteErrorById[item.id] && (
+                      <div className="source-unlink-error" role="alert">
+                        {deleteErrorById[item.id]}
                       </div>
                     )}
                   </div>

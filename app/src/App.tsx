@@ -308,6 +308,51 @@ export default function App() {
     }
   }
 
+  async function handlePreviewDeleteMedia(mediaId: string) {
+    if (!project) return null;
+    try {
+      return await api.previewDeleteMedia(project.id, mediaId);
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+      return null;
+    }
+  }
+
+  async function handleConfirmDeleteMedia(
+    mediaId: string,
+    confirmationToken: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!project) return { ok: false, error: 'No active project.' };
+    setBusy(true);
+    try {
+      const res = await api.deleteMedia(project.id, mediaId, confirmationToken);
+      setProject(current =>
+        current && current.id === res.projectId
+          ? { ...current, media: res.media }
+          : current
+      );
+      setAvailabilityByMediaId(cur => {
+        const next = { ...cur };
+        delete next[mediaId];
+        return next;
+      });
+      await Promise.all([refreshProjectsList(), refreshAvailability()]);
+      showToast(
+        res.deletedPhysicalFile
+          ? `Deleted “${res.fileName ?? 'media'}” from disk and removed it from this project.`
+          : res.cleanupWarning ?? 'Removed media record; physical file cleanup pending.',
+        res.deletedPhysicalFile ? 'ok' : 'info'
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImportLocalMode(mode: 'reference' | 'copy') {
     if (!project) return;
     setBusy(true);
@@ -937,6 +982,8 @@ export default function App() {
                   onPickRelinkFile={handlePickRelinkFile}
                   onConfirmRelink={handleConfirmRelink}
                   onUnlinkMedia={handleUnlinkMedia}
+                  onPreviewDeleteMedia={handlePreviewDeleteMedia}
+                  onConfirmDeleteMedia={handleConfirmDeleteMedia}
                   onCancelUpload={handleCancelUpload}
                   onUpdateStream={handleUpdateStream}
                 />

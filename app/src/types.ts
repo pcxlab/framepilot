@@ -176,6 +176,37 @@ export type MediaUnlinkResponse = {
   media: Media[];
 };
 
+export type MediaDeleteBlocker = {
+  code: string;
+  message: string;
+};
+
+export type MediaDeletePreviewResponse = {
+  eligible: boolean;
+  projectId: string | null;
+  mediaId: string | null;
+  fileName: string | null;
+  ownership: MediaOwnership;
+  kind: MediaStorageKind;
+  metadataStatus: MediaStorageStatus;
+  sizeBytes: number | null;
+  blockers: MediaDeleteBlocker[];
+  confirmationToken: string | null;
+  expiresAt: string | null;
+};
+
+export type MediaDeleteResponse = {
+  projectId: string;
+  mediaId: string;
+  fileName: string | null;
+  deletedPhysicalFile: boolean;
+  quarantinedForCleanup: boolean;
+  removedMediaRecord: true;
+  sizeBytesFreed?: number;
+  cleanupWarning?: string;
+  media: Media[];
+};
+
 export type Media = {
   id: string;
   name: string;

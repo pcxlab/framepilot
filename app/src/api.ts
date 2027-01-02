@@ -24,6 +24,8 @@ import type {
   LocalPickResponse,
   Media,
   MediaAvailabilityResponse,
+  MediaDeletePreviewResponse,
+  MediaDeleteResponse,
   MediaImportMode,
   MediaRelinkResponse,
   MediaUnlinkResponse,
@@ -544,5 +546,21 @@ export const api = {
     request<MediaUnlinkResponse>(
       `/api/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/unlink`,
       { method: 'POST' }
+    ),
+
+  previewDeleteMedia: (projectId: string, mediaId: string) =>
+    request<MediaDeletePreviewResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/delete-preview`,
+      { method: 'POST' }
+    ),
+
+  deleteMedia: (projectId: string, mediaId: string, confirmationToken: string) =>
+    request<MediaDeleteResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/delete`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmationToken })
+      }
     )
 };
