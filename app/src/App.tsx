@@ -204,6 +204,83 @@ export default function App() {
     uploadAbortRef.current?.abort();
   }
 
+  function handleNotifyReferenceDropBlocked() {
+    showToast(
+      'Browser drag-and-drop does not provide original file paths. Click Import media to reference originals without copying, or switch to Copy into project.',
+      'info'
+    );
+  }
+
+  async function handleImportLocalMode(mode: 'reference' | 'copy') {
+    if (!project) return;
+    setBusy(true);
+    try {
+      const picked = await api.pickLocalMediaFiles();
+      if (picked.cancelled || picked.files.length === 0) {
+        const skippedMsg = picked.skipped?.length
+          ? ` Skipped: ${picked.skipped.map(s => s.error).join(' | ')}`
+          : '';
+        showToast(
+          skippedMsg ? `No valid media selected.${skippedMsg}` : 'Selection cancelled. No media imported.',
+          picked.skipped?.length ? 'error' : 'info'
+        );
+        return;
+      }
+
+      const filePaths = picked.files.map(f => f.path);
+      const res = await api.importLocalMedia({
+        mode,
+        filePaths,
+        targetProjectId: picked.targetProjectId
+      });
+
+      if (res.imported.length > 0 && activeProjectIdRef.current === res.targetProjectId) {
+        setProject(current =>
+          current
+            ? {
+                ...current,
+                media: [...current.media, ...res.imported],
+                agentState: current.agentState
+                  ? {
+                      ...current.agentState,
+                      approvals: Object.fromEntries(
+                        Object.entries(current.agentState.approvals).filter(([k]) => k !== 'approve-inventory')
+                      )
+                    }
+                  : current.agentState
+              }
+            : current
+        );
+        if (plan) {
+          const updatedPlan = await api.createPlan(project?.agentState?.instruction);
+          setPlan(updatedPlan);
+          const refreshed = await api.getProject();
+          setProject(refreshed);
+        }
+      }
+
+      await Promise.all([refreshProjectsList(), refreshSync()]);
+      const allFailures = [...(picked.skipped ?? []), ...res.failures];
+      if (allFailures.length > 0) {
+        showToast(
+          `${res.imported.length} imported, ${allFailures.length} failed — ${allFailures.map(f => f.error).join(' | ')}`,
+          res.imported.length > 0 ? 'info' : 'error'
+        );
+      } else {
+        showToast(
+          mode === 'reference'
+            ? `Referenced ${res.imported.length} original file${res.imported.length === 1 ? '' : 's'} without copying.`
+            : `Copied ${res.imported.length} file${res.imported.length === 1 ? '' : 's'} into project storage.`,
+          'ok'
+        );
+      }
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleImportFiles(files: FileList | null) {
     if (!files?.length) return;
     const list = Array.from(files);
@@ -757,6 +834,8 @@ export default function App() {
                   uploadState={uploadState}
                   maxUploadBytes={health?.maxUploadBytes}
                   onImportFiles={handleImportFiles}
+                  onImportLocalMode={handleImportLocalMode}
+                  onNotifyReferenceDropBlocked={handleNotifyReferenceDropBlocked}
                   onCancelUpload={handleCancelUpload}
                   onUpdateStream={handleUpdateStream}
                 />

@@ -162,6 +162,15 @@ import {
 } from './process-utils.mjs';
 import { scanWorkspaceStorage } from './storage.mjs';
 import { createOperationRegistry } from './operations.mjs';
+import { buildManagedLocalStorageMetadata } from './media-storage.mjs';
+import {
+  IMPORT_MODES,
+  LocalImportError,
+  importSingleLocalMedia,
+  isLoopbackLocalRequest,
+  pickLocalMediaFiles,
+  validateLocalMediaCandidatePath
+} from './local-import.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -619,7 +628,16 @@ const server = http.createServer(async (req, res) => {
 
         // Only probe and register once the upload has completely finished on disk.
         const file = { id, name, path: storedPath, sizeBytes, importedAt: new Date().toISOString() };
-        const media = normalizeProbe(file, await runFfprobe(storedPath, { timeoutMs: LIMITS.ffprobeTimeoutMs, signal: abortController.signal }));
+        const media = {
+          ...normalizeProbe(file, await runFfprobe(storedPath, { timeoutMs: LIMITS.ffprobeTimeoutMs, signal: abortController.signal })),
+          storage: buildManagedLocalStorageMetadata({
+            mediaPath: storedPath,
+            projectId: targetProjectId,
+            workspaceRoot: workspace,
+            originPath: null,
+            provenance: 'upload_copy'
+          })
+        };
 
         const targetProject = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
         if (!targetProject) {
@@ -652,6 +670,138 @@ const server = http.createServer(async (req, res) => {
         if (probeSlotAcquired) activeProbes = Math.max(0, activeProbes - 1);
         activeUploads = Math.max(0, activeUploads - 1);
         req.removeListener('aborted', handleDisconnect);
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/media/pick-local') {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetProjectId = project.id;
+      const pickOp = operationRegistry.start({
+        type: 'upload',
+        projectId: targetProjectId,
+        label: 'file-picker'
+      });
+      try {
+        const picked = await pickLocalMediaFiles();
+        if (picked.cancelled || picked.filePaths.length === 0) {
+          return send(res, 200, { targetProjectId, cancelled: true, files: [] });
+        }
+        const files = [];
+        const skipped = [];
+        for (const p of picked.filePaths) {
+          try {
+            const v = await validateLocalMediaCandidatePath(p);
+            files.push({ path: v.normalizedPath, name: v.baseName, sizeBytes: v.sizeBytes });
+          } catch (err) {
+            skipped.push({
+              name: path.basename(String(p)),
+              code: err?.code ?? 'INVALID_LOCAL_PATH',
+              error: err?.message ?? 'Invalid media file.'
+            });
+          }
+        }
+        return send(res, 200, {
+          targetProjectId,
+          cancelled: false,
+          files,
+          ...(skipped.length > 0 ? { skipped } : {})
+        });
+      } catch (err) {
+        const status = err instanceof LocalImportError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to open local file picker.',
+          code: err?.code ?? 'PICKER_FAILED'
+        });
+      } finally {
+        operationRegistry.finish(pickOp.id);
+      }
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/media/import-local') {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const body = await readJson(req);
+      const mode = body?.mode === undefined ? 'reference' : String(body.mode);
+      if (!IMPORT_MODES.includes(mode)) {
+        return send(res, 400, {
+          error: `Invalid import mode "${mode}". Expected "reference" or "copy".`,
+          code: 'INVALID_IMPORT_MODE'
+        });
+      }
+      const filePaths = Array.isArray(body?.filePaths)
+        ? body.filePaths.filter(p => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      if (filePaths.length === 0) {
+        return send(res, 400, {
+          error: 'At least one local file path is required.',
+          code: 'NO_FILES_SELECTED'
+        });
+      }
+      const targetProjectId =
+        typeof body?.targetProjectId === 'string' && body.targetProjectId.trim()
+          ? sanitizeProjectId(body.targetProjectId.trim())
+          : project.id;
+
+      if (activeUploads >= LIMITS.maxConcurrentUploads) {
+        return send(res, 429, {
+          error: `Too many simultaneous media imports (limit: ${LIMITS.maxConcurrentUploads}).`,
+          code: 'TOO_MANY_UPLOADS'
+        });
+      }
+      activeUploads++;
+      const imported = [];
+      const failures = [];
+      try {
+        for (const fp of filePaths) {
+          try {
+            const media = await importSingleLocalMedia({
+              mode,
+              filePath: fp,
+              targetProjectId,
+              workspaceRoot: workspace,
+              loadTargetProject: id => (project.id === id ? project : loadProjectById(id)),
+              saveTargetProject: async (id, latestTarget, nextMedia) => {
+                const normalizedTarget = normalizeProject(latestTarget);
+                normalizedTarget.media.push(nextMedia);
+                normalizedTarget.updatedAt = new Date().toISOString();
+                if (normalizedTarget.agentState?.approvals?.['approve-inventory']) {
+                  delete normalizedTarget.agentState.approvals['approve-inventory'];
+                }
+                refreshSyncStaleness(normalizedTarget);
+                invalidateEdlIfChanged(normalizedTarget, 'New media source imported.');
+                if (project.id === id) {
+                  project = normalizedTarget;
+                  await persistProject();
+                } else {
+                  await saveProjectSnapshot(normalizedTarget);
+                }
+              },
+              operationRegistry,
+              maxBytes: maxUploadBytes
+            });
+            imported.push(media);
+          } catch (err) {
+            failures.push({
+              name: path.basename(String(fp)),
+              code: err?.code ?? 'LOCAL_IMPORT_FAILED',
+              error: err?.message ?? 'Failed to import media file.'
+            });
+          }
+        }
+        const statusCode = imported.length > 0 ? 201 : failures[0]?.code === 'FILE_NOT_FOUND' ? 404 : 400;
+        return send(res, statusCode, {
+          mode,
+          targetProjectId,
+          imported,
+          failures
+        });
+      } finally {
+        activeUploads = Math.max(0, activeUploads - 1);
       }
     }
 

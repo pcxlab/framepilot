@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type {
   Media,
+  MediaImportMode,
   ProductionCategory,
   Stream,
   StreamPatch,
@@ -35,6 +36,8 @@ type MediaInventoryPanelProps = {
   uploadState: UploadProgressState | null;
   maxUploadBytes?: number;
   onImportFiles: (files: FileList | null) => Promise<void>;
+  onImportLocalMode: (mode: MediaImportMode) => Promise<void>;
+  onNotifyReferenceDropBlocked: () => void;
   onCancelUpload: () => void;
   onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
 };
@@ -45,11 +48,14 @@ export function MediaInventoryPanel({
   uploadState,
   maxUploadBytes,
   onImportFiles,
+  onImportLocalMode,
+  onNotifyReferenceDropBlocked,
   onCancelUpload,
   onUpdateStream
 }: MediaInventoryPanelProps) {
   const [expanded, setExpanded] = useState<string[]>(() => (media.length === 1 ? [media[0].id] : []));
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [importMode, setImportMode] = useState<MediaImportMode>('reference');
   const [isDragging, setIsDragging] = useState(false);
 
   const summary = useMemo(() => {
@@ -81,6 +87,10 @@ export function MediaInventoryPanel({
     setIsDragging(false);
     if (busy) return;
     if (e.dataTransfer.files?.length) {
+      if (importMode === 'reference') {
+        onNotifyReferenceDropBlocked();
+        return;
+      }
       void onImportFiles(e.dataTransfer.files);
     }
   }
@@ -110,20 +120,59 @@ export function MediaInventoryPanel({
           <span className="eyebrow">PRODUCTION SOURCES</span>
           <h2>Media &amp; streams</h2>
         </div>
-        <label className={`btn btn-secondary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
-          <UploadIcon size={14} />
-          <span>Import media</span>
-          <input
-            type="file"
-            multiple
-            accept="video/*,audio/*,.mkv,.mov,.mp4,.wav,.mp3,.m4a,.webm,.flac,.aac,.ogg"
+        {importMode === 'reference' ? (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm upload-trigger"
             disabled={busy}
-            onChange={e => {
-              void onImportFiles(e.target.files);
-              e.currentTarget.value = '';
-            }}
-          />
-        </label>
+            onClick={() => void onImportLocalMode('reference')}
+          >
+            <UploadIcon size={14} />
+            <span>Import media</span>
+          </button>
+        ) : (
+          <label className={`btn btn-secondary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
+            <UploadIcon size={14} />
+            <span>Copy media</span>
+            <input
+              type="file"
+              multiple
+              accept="video/*,audio/*,.mkv,.mov,.mp4,.wav,.mp3,.m4a,.webm,.flac,.aac,.ogg"
+              disabled={busy}
+              onChange={e => {
+                void onImportFiles(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+          </label>
+        )}
+      </div>
+
+      <div className="import-mode-bar" role="radiogroup" aria-label="Media import mode">
+        <button
+          type="button"
+          role="radio"
+          aria-checked={importMode === 'reference'}
+          className={`import-mode-option ${importMode === 'reference' ? 'is-active' : ''}`}
+          disabled={busy}
+          onClick={() => setImportMode('reference')}
+        >
+          <span className="import-mode-title">
+            Reference original <span className="import-mode-default">Default</span>
+          </span>
+          <span className="import-mode-desc">Use the file in its current location. No copy is made.</span>
+        </button>
+        <button
+          type="button"
+          role="radio"
+          aria-checked={importMode === 'copy'}
+          className={`import-mode-option ${importMode === 'copy' ? 'is-active' : ''}`}
+          disabled={busy}
+          onClick={() => setImportMode('copy')}
+        >
+          <span className="import-mode-title">Copy into project</span>
+          <span className="import-mode-desc">Copy the file into this project’s managed storage.</span>
+        </button>
       </div>
 
       {/* Production Categories Overview: Audio / Screen / Presenter */}
@@ -323,22 +372,36 @@ export function MediaInventoryPanel({
             <p>
               Import screen recordings, camera footage, and separate audio files. Classify each stream independently into Audio, Screen, or Presenter.
             </p>
-            <label className={`btn btn-primary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
-              <UploadIcon size={14} />
-              <span>Choose files</span>
-              <input
-                type="file"
-                multiple
-                accept="video/*,audio/*,.mkv,.mov,.mp4,.wav,.mp3,.m4a,.webm,.flac,.aac,.ogg"
+            {importMode === 'reference' ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm upload-trigger"
                 disabled={busy}
-                onChange={e => {
-                  void onImportFiles(e.target.files);
-                  e.currentTarget.value = '';
-                }}
-              />
-            </label>
+                onClick={() => void onImportLocalMode('reference')}
+              >
+                <UploadIcon size={14} />
+                <span>Choose files</span>
+              </button>
+            ) : (
+              <label className={`btn btn-primary btn-sm upload-trigger ${busy ? 'is-disabled' : ''}`}>
+                <UploadIcon size={14} />
+                <span>Choose files</span>
+                <input
+                  type="file"
+                  multiple
+                  accept="video/*,audio/*,.mkv,.mov,.mp4,.wav,.mp3,.m4a,.webm,.flac,.aac,.ogg"
+                  disabled={busy}
+                  onChange={e => {
+                    void onImportFiles(e.target.files);
+                    e.currentTarget.value = '';
+                  }}
+                />
+              </label>
+            )}
             <span className="dropzone-hint">
-              MP4 · MOV · MKV · WEBM · WAV · MP3 · M4A · FLAC · Streamed locally (up to {maxUploadBytes ? `${Math.round(maxUploadBytes / (1024 ** 3))} GB` : '50 GB'})
+              {importMode === 'reference'
+                ? 'Reference original uses the native file picker so no copy is made (MP4 · MOV · MKV · WEBM · WAV · MP3 · M4A · FLAC).'
+                : `MP4 · MOV · MKV · WEBM · WAV · MP3 · M4A · FLAC · Streamed locally (up to ${maxUploadBytes ? `${Math.round(maxUploadBytes / (1024 ** 3))} GB` : '50 GB'})`}
             </span>
           </div>
         ) : visibleMedia.length === 0 ? (
@@ -387,6 +450,15 @@ export function MediaInventoryPanel({
                         <span className="mini-pill pill-warn">{unclassifiedCount} unclassified</span>
                       ) : activeCount > 0 ? (
                         <span className="mini-pill pill-ready">classified</span>
+                      ) : null}
+                      {item.storage?.ownership === 'external' ? (
+                        <span className="mini-pill pill-storage-ext" title="Referenced in place — not copied into project storage">
+                          External ref
+                        </span>
+                      ) : item.storage?.ownership === 'managed' ? (
+                        <span className="mini-pill pill-storage-managed" title="Copied into project-managed storage">
+                          Project copy
+                        </span>
                       ) : null}
                     </span>
                   </span>

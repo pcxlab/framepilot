@@ -20,7 +20,10 @@ import type {
   HealthStatus,
   IntelligenceDocument,
   IntelligenceJobStatus,
+  LocalImportResponse,
+  LocalPickResponse,
   Media,
+  MediaImportMode,
   Project,
   ProjectSummary,
   ProposedEdlDocument,
@@ -497,5 +500,21 @@ export const api = {
 
   getStorageSummary: () => request<StorageSummaryResponse>('/api/storage/summary'),
 
-  getStorageMediaReferences: () => request<StorageMediaReferencesResponse>('/api/storage/media-references')
+  getStorageMediaReferences: () => request<StorageMediaReferencesResponse>('/api/storage/media-references'),
+
+  pickLocalMediaFiles: () =>
+    request<LocalPickResponse>('/api/media/pick-local', {
+      method: 'POST'
+    }),
+
+  importLocalMedia: (payload: {
+    mode: MediaImportMode;
+    filePaths: string[];
+    targetProjectId?: string;
+  }) =>
+    request<LocalImportResponse>('/api/media/import-local', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    })
 };

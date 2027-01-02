@@ -109,6 +109,28 @@ export type ResolvedMediaStorageMetadata = {
   warnings: string[];
 };
 
+export type MediaImportMode = 'reference' | 'copy';
+
+export type PickedLocalFile = {
+  path: string;
+  name: string;
+  sizeBytes: number;
+};
+
+export type LocalPickResponse = {
+  targetProjectId: string;
+  cancelled: boolean;
+  files: PickedLocalFile[];
+  skipped?: Array<{ name: string; code: string; error: string }>;
+};
+
+export type LocalImportResponse = {
+  mode: MediaImportMode;
+  targetProjectId: string;
+  imported: Media[];
+  failures: Array<{ name: string; code: string; error: string }>;
+};
+
 export type Media = {
   id: string;
   name: string;
