@@ -1,5 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  isPathWithinRoot,
+  normalizeCanonicalPath,
+  resolveMediaStorageMetadata
+} from './media-storage.mjs';
+
+export { isPathWithinRoot, normalizeCanonicalPath };
 
 export const STORAGE_SCHEMA_VERSION = '1.0.0';
 
@@ -88,99 +95,6 @@ function formatWorkspaceRelative(workspaceRoot, candidatePath, platform) {
   const rel = pathApi.relative(pathApi.resolve(workspaceRoot), pathApi.resolve(candidatePath));
   if (!rel) return '.';
   return toSlashes(rel);
-}
-
-/**
- * Checks whether `candidatePath` resolves strictly inside (or equal to when `allowRoot`) `rootPath`.
- */
-export function isPathWithinRoot(rootPath, candidatePath, { platform = process.platform, allowRoot = false } = {}) {
-  if (typeof rootPath !== 'string' || typeof candidatePath !== 'string') return false;
-  if (!rootPath.trim() || !candidatePath.trim()) return false;
-  if (rootPath.includes('\0') || candidatePath.includes('\0')) return false;
-
-  const pathApi = getPathApi(platform);
-  const rootResolved = pathApi.resolve(rootPath);
-  const candResolved = pathApi.resolve(candidatePath);
-  const cmpRoot = platform === 'win32' ? rootResolved.toLowerCase() : rootResolved;
-  const cmpCand = platform === 'win32' ? candResolved.toLowerCase() : candResolved;
-  const rel = pathApi.relative(cmpRoot, cmpCand);
-  if (rel === '') return allowRoot;
-  return !rel.startsWith('..') && !pathApi.isAbsolute(rel);
-}
-
-/**
- * Normalizes a stored media path into display path + canonical identity key without reading file bytes.
- */
-export function normalizeCanonicalPath(rawPath, { workspaceRoot, platform = process.platform } = {}) {
-  if (typeof rawPath !== 'string') {
-    return {
-      ok: false,
-      rawPath: null,
-      displayPath: null,
-      canonicalPath: null,
-      identityKey: null,
-      inWorkspace: false,
-      pathIdentity: 'uncertain',
-      reason: 'Missing or non-string media path.'
-    };
-  }
-  const trimmed = rawPath.trim();
-  if (!trimmed) {
-    return {
-      ok: false,
-      rawPath,
-      displayPath: null,
-      canonicalPath: null,
-      identityKey: null,
-      inWorkspace: false,
-      pathIdentity: 'uncertain',
-      reason: 'Media path is empty.'
-    };
-  }
-  if (trimmed.includes('\0')) {
-    return {
-      ok: false,
-      rawPath,
-      displayPath: null,
-      canonicalPath: null,
-      identityKey: null,
-      inWorkspace: false,
-      pathIdentity: 'uncertain',
-      reason: 'Media path contains invalid NUL character.'
-    };
-  }
-
-  const pathApi = getPathApi(platform);
-  const isAbs = pathApi.isAbsolute(trimmed);
-  if (!isAbs) {
-    return {
-      ok: false,
-      rawPath: trimmed,
-      displayPath: trimmed,
-      canonicalPath: null,
-      identityKey: null,
-      inWorkspace: false,
-      pathIdentity: 'uncertain',
-      reason: 'Relative media path cannot be resolved unambiguously.'
-    };
-  }
-
-  const normalized = pathApi.normalize(pathApi.resolve(trimmed));
-  const identityKey = toIdentityKey(normalized, platform);
-  const inWorkspace = workspaceRoot
-    ? isPathWithinRoot(workspaceRoot, normalized, { platform, allowRoot: false })
-    : false;
-
-  return {
-    ok: true,
-    rawPath: trimmed,
-    displayPath: normalized,
-    canonicalPath: normalized,
-    identityKey,
-    inWorkspace,
-    pathIdentity: inWorkspace ? 'known' : 'uncertain',
-    reason: inWorkspace ? null : 'Path is outside the configured FramePilot workspace root.'
-  };
 }
 
 /**
@@ -1130,6 +1044,12 @@ export async function collectMediaReferences({
         statErrorCode = 'UNRESOLVED_PATH';
       }
 
+      const storageMetadata = resolveMediaStorageMetadata(media, {
+        projectId,
+        workspaceRoot,
+        platform
+      });
+
       rows.push({
         projectId,
         projectName,
@@ -1140,6 +1060,7 @@ export async function collectMediaReferences({
         identityKey: norm.identityKey,
         workspaceRelativePath,
         ownerProjectId,
+        storageMetadata,
         inWorkspace: norm.inWorkspace,
         pathIdentity,
         resolutionReason: norm.reason,

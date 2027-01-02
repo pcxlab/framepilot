@@ -60,6 +60,55 @@ export type StreamUpdateResponse = Stream & {
   changedStreams?: Stream[];
 };
 
+export type MediaStorageKind =
+  | 'project_managed_local'
+  | 'external_local_reference'
+  | 'legacy_unknown';
+
+export type MediaOwnership = 'managed' | 'external' | 'unknown';
+
+export type MediaStorageProvenance =
+  | 'upload_copy'
+  | 'local_copy'
+  | 'external_reference'
+  | 'legacy_inferred'
+  | 'unknown';
+
+export type MediaPathMode = 'absolute' | 'relative' | 'unknown';
+
+export type MediaStorageStatus =
+  | 'explicit'
+  | 'legacy_inferred'
+  | 'legacy_unknown'
+  | 'invalid_fallback';
+
+export type MediaStorageMetadata = {
+  schemaVersion?: string;
+  kind: MediaStorageKind;
+  ownership: MediaOwnership;
+  provenance?: MediaStorageProvenance;
+  pathMode?: MediaPathMode;
+  originPath?: string | null;
+  managedPath?: string | null;
+  managedRelativePath?: string | null;
+};
+
+export type ResolvedMediaStorageMetadata = {
+  schemaVersion: string;
+  status: MediaStorageStatus;
+  kind: MediaStorageKind;
+  ownership: MediaOwnership;
+  provenance: MediaStorageProvenance;
+  pathMode: MediaPathMode;
+  referencingProjectId: string | null;
+  ownerProjectId: string | null;
+  originPath: string | null;
+  managedPath: string | null;
+  managedRelativePath: string | null;
+  errors: string[];
+  warnings: string[];
+};
+
 export type Media = {
   id: string;
   name: string;
@@ -73,6 +122,7 @@ export type Media = {
   totalBitRate: number | null;
   streamCount?: number;
   streams: Stream[];
+  storage?: MediaStorageMetadata;
 };
 
 export type ProductionSourceRef = {
@@ -1871,6 +1921,7 @@ export type StorageMediaReference = {
   identityKey: string | null;
   workspaceRelativePath: string | null;
   ownerProjectId: string | null;
+  storageMetadata?: ResolvedMediaStorageMetadata;
   inWorkspace: boolean;
   pathIdentity: 'known' | 'uncertain';
   resolutionReason: string | null;
