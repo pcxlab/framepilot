@@ -31,8 +31,19 @@ import type {
   IntelTabKey
 } from './intelligencePresentation';
 
+const SIDEBAR_COLLAPSED_KEY = 'framepilot.sidebarCollapsed';
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [view, setView] = useState<WorkspaceView>('workspace');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [project, setProject] = useState<Project | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [plan, setPlan] = useState<AgentPlan | null>(null);
@@ -577,8 +588,20 @@ export default function App() {
     }
   }
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed(current => {
+      const next = !current;
+      try {
+        window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+      } catch {
+        // Ignore storage errors (private mode / quota); keep in-memory state.
+      }
+      return next;
+    });
+  }, []);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${sidebarCollapsed ? 'is-sidebar-collapsed' : ''}`}>
       <Sidebar
         view={view}
         onSelectView={setView}
@@ -588,6 +611,8 @@ export default function App() {
         deliverableCount={project?.deliverables?.length ?? 0}
         health={health}
         needsAttention={needsAttention}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={handleToggleSidebar}
       />
 
       <main className="main-stage">
