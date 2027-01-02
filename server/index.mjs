@@ -89,6 +89,14 @@ import {
   loadProjectSemanticAnalysis
 } from './semantic-events.mjs';
 import {
+  SemanticProviderError,
+  cancelActiveSemanticJob,
+  getActiveSemanticJob,
+  listSemanticProviders,
+  resolveConfiguredProviderId,
+  runSemanticAnalysis
+} from './semantic-provider.mjs';
+import {
   RECOMMENDATIONS_FLAG_ENV,
   RECOMMENDATIONS_SCHEMA_VERSION,
   RecommendationError,
@@ -1943,6 +1951,71 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/semantic/status') {
+      const intelligence = await loadProjectIntelligence(workspace, project);
+      const currentFingerprint = computeSemanticInputFingerprint({ project, intelligence });
+      const semantic = await loadProjectSemanticAnalysis(workspace, project.id, { currentFingerprint });
+      return send(res, 200, {
+        schemaVersion: SEMANTIC_SCHEMA_VERSION,
+        configuredProviderId: resolveConfiguredProviderId(),
+        providers: listSemanticProviders(),
+        activeJob: getActiveSemanticJob(project.id),
+        semanticState: {
+          state: semantic.state,
+          currentStatus: semantic.currentStatus ?? null,
+          lastValidStatus: semantic.lastValidStatus ?? null,
+          stale: semantic.stale,
+          staleReason: semantic.staleReason,
+          changedComponents: semantic.changedComponents ?? []
+        },
+        guarantees: {
+          noAutoApply: true,
+          readOnlyOnEdl: true,
+          requiresExplicitRun: true
+        }
+      });
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/semantic/run') {
+      let body = {};
+      try {
+        body = (await readJson(req)) ?? {};
+      } catch {
+        body = {};
+      }
+      const targetProject = project;
+      const intelligence = await loadProjectIntelligence(workspace, targetProject);
+      const providerId =
+        typeof body.providerId === 'string' && body.providerId.trim() ? body.providerId.trim() : null;
+      const timeoutMs =
+        typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : null;
+      const analysisConfig =
+        body.analysisConfig && typeof body.analysisConfig === 'object' ? body.analysisConfig : null;
+      const result = await runSemanticAnalysis({
+        project: targetProject,
+        intelligence,
+        workspaceDir: workspace,
+        providerId,
+        timeoutMs,
+        analysisConfig,
+        getLiveInputFingerprint: async () => {
+          const latestProject = (await loadProjectById(targetProject.id)) ?? targetProject;
+          const latestIntel = await loadProjectIntelligence(workspace, latestProject);
+          return computeSemanticInputFingerprint({
+            project: latestProject,
+            intelligence: latestIntel,
+            analysisConfig
+          });
+        }
+      });
+      return send(res, 200, result);
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/intelligence/semantic/cancel') {
+      const cancelled = cancelActiveSemanticJob(project.id);
+      return send(res, 200, { cancelled, projectId: project.id });
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/intelligence/understand') {
       if (!isContentUnderstandingEnabled()) {
         return send(res, 403, {
@@ -2162,7 +2235,7 @@ const server = http.createServer(async (req, res) => {
     return send(res, 404, { error: 'Not found', code: 'NOT_FOUND', requestId: incomingReqId });
   } catch (error) {
     const isKnownDomainError =
-      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof AuditError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError;
+      error instanceof UploadError || error instanceof RenderError || error instanceof ExecutionError || error instanceof QaError || error instanceof AuditError || error instanceof CaptionError || error instanceof GraphicError || error instanceof AudioIntelError || error instanceof VisualIntelError || error instanceof ContentIntelError || error instanceof SemanticProviderError || error instanceof RecommendationError || error instanceof RecommendationEngineError || error instanceof ProposedEdlError;
     const hasExplicitStatus = Number.isInteger(error?.statusCode) && error.statusCode >= 400 && error.statusCode < 600;
     const status = isKnownDomainError ? error.statusCode : hasExplicitStatus ? error.statusCode : 500;
     if (status === 499) {
