@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { api } from '../api';
 import type {
+  DuplicateReferenceItem,
+  StorageDuplicatesResponse,
   StorageMediaReferencesResponse,
   StorageReferenceClassification,
   StorageSummaryResponse
@@ -38,6 +40,34 @@ function classBadgeTone(classification: StorageReferenceClassification): string 
   }
 }
 
+function weakStatusLabel(status: StorageDuplicatesResponse['weakCandidateGroups'][number]['contentStatus']): string {
+  switch (status) {
+    case 'hashes_differ':
+      return 'Hashes differ (not duplicates)';
+    case 'partial':
+      return 'Partially verified (some skipped)';
+    case 'unavailable_or_skipped':
+      return 'Unverified (files skipped/unavailable)';
+    default:
+      return 'Not content verified';
+  }
+}
+
+function formatOwnershipLabel(ref: DuplicateReferenceItem): string {
+  const base =
+    ref.ownership === 'managed'
+      ? 'Managed local'
+      : ref.ownership === 'external'
+        ? 'External ref'
+        : 'Ambiguous/unknown';
+  return ref.metadataStatus === 'legacy_inferred' ? `${base} · legacy inferred` : base;
+}
+
+function truncateHash(hash: string): string {
+  if (hash.length <= 20) return hash;
+  return `${hash.slice(0, 12)}…${hash.slice(-8)}`;
+}
+
 export function StoragePanel() {
   const [summary, setSummary] = useState<StorageSummaryResponse | null>(null);
   const [mediaRefs, setMediaRefs] = useState<StorageMediaReferencesResponse | null>(null);
@@ -45,6 +75,11 @@ export function StoragePanel() {
   const [error, setError] = useState<string | null>(null);
   const [tab, setTab] = useState<StorageTab>('overview');
   const [refFilter, setRefFilter] = useState<RefFilter>('all');
+
+  const [dupReport, setDupReport] = useState<StorageDuplicatesResponse | null>(null);
+  const [dupLoading, setDupLoading] = useState(false);
+  const [dupError, setDupError] = useState<string | null>(null);
+  const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   async function runScan() {
     setLoading(true);
@@ -60,6 +95,32 @@ export function StoragePanel() {
       setError(err instanceof Error ? err.message : 'Unable to scan workspace storage.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function runDuplicateScan() {
+    if (dupLoading) return;
+    setDupLoading(true);
+    setDupError(null);
+    try {
+      const next = await api.getStorageDuplicates();
+      setDupReport(next);
+    } catch (err) {
+      setDupError(err instanceof Error ? err.message : 'Unable to run duplicate media detection.');
+    } finally {
+      setDupLoading(false);
+    }
+  }
+
+  async function copyFullHash(hash: string) {
+    try {
+      await navigator.clipboard.writeText(hash);
+      setCopiedHash(hash);
+      setTimeout(() => {
+        setCopiedHash(curr => (curr === hash ? null : curr));
+      }, 1600);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; full hash remains visible in details.
     }
   }
 
@@ -384,83 +445,430 @@ export function StoragePanel() {
               )}
 
               {tab === 'duplicates' && (
-                <div className="storage-section-grid">
-                  <div className="storage-subpanel">
-                    <h3>Repeated or shared canonical paths</h3>
+                <div className="storage-dup-stack">
+                  <div className="storage-subpanel storage-dup-panel" aria-labelledby="duplicate-detection-heading">
+                    <div className="panel-head-inline storage-dup-head">
+                      <div className="panel-head-title">
+                        <h3 id="duplicate-detection-heading">Duplicate detection</h3>
+                        <span className="storage-readonly-pill">Reporting only</span>
+                        {dupReport && (
+                          <span className={`storage-class-badge ${dupReport.scan.complete ? 'is-ok' : 'is-warn'}`}>
+                            {dupReport.scan.complete ? 'Complete' : 'Partial'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="storage-head-actions">
+                        {dupReport && (
+                          <span className="mono-meta" title={dupReport.scan.scannedAt}>
+                            Checked {fmtClock(dupReport.scan.scannedAt)} · {dupReport.scan.durationMs} ms · {dupReport.hashAlgorithm.toUpperCase()}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={dupLoading}
+                          onClick={() => void runDuplicateScan()}
+                        >
+                          <RefreshIcon size={13} />
+                          <span>
+                            {dupLoading
+                              ? 'Hashing…'
+                              : dupReport
+                                ? 'Rescan duplicates'
+                                : 'Run duplicate check'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
                     <p className="storage-muted">
-                      Repeated references to one physical path do not mean multiple copies exist on
-                      disk. Shared media cannot be safely deleted based on one project’s view.
+                      Streams eligible local regular files with bounded memory ({fmtFileSize(dupReport?.scan.streamBufferBytes ?? 1024 * 1024)} buffer)
+                      using SHA-256 to verify byte-identical duplicates without modifying media or project data.
+                      Cleanup and remediation actions are intentionally outside this milestone.
                     </p>
-                    {duplicateGroups.length === 0 ? (
-                      <p className="storage-muted">No canonical path is referenced more than once.</p>
-                    ) : (
-                      <div className="storage-table-wrap">
-                        <table className="storage-table">
-                          <thead>
-                            <tr>
-                              <th>Path</th>
-                              <th className="num">Refs</th>
-                              <th className="num">Projects</th>
-                              <th className="num">Size</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {duplicateGroups.map(g => (
-                              <tr key={g.identityKey}>
-                                <td className="storage-path-cell" title={g.canonicalPath || undefined}>
-                                  <code>{g.workspaceRelativePath || g.canonicalPath || '—'}</code>
-                                  <div className="storage-sub-meta">
-                                    {g.projectNames.join(', ')}
+
+                    {dupError && (
+                      <div className="storage-alert is-error" role="alert">
+                        <AlertIcon size={15} />
+                        <div>
+                          <strong>Duplicate check failed</strong>
+                          <p>{dupError}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {!dupReport && !dupLoading && !dupError && (
+                      <div className="storage-empty-state">
+                        <p>
+                          Run a manual content-hash scan to distinguish verified byte-identical duplicate
+                          files from weak filename/size matches and shared multi-project references.
+                        </p>
+                      </div>
+                    )}
+
+                    {dupLoading && !dupReport && (
+                      <div className="storage-empty-state" aria-live="polite">
+                        <p>Streaming eligible local media files for SHA-256 verification…</p>
+                      </div>
+                    )}
+
+                    {dupReport && (
+                      <div className="storage-dup-body">
+                        {dupReport.scan.partial && (
+                          <div className="storage-alert is-warn" role="status">
+                            <AlertIcon size={15} />
+                            <div>
+                              <strong>Partial verification ({dupReport.summary.skippedFiles} skipped)</strong>
+                              <p>
+                                One or more files were skipped because they are missing, unresolved,
+                                outside safe local conditions, symlinked, unstable during hashing,
+                                or currently in use by an active operation.
+                              </p>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="storage-kpi-grid">
+                          <div className="storage-kpi">
+                            <span className="stat-label">EXACT DUP GROUPS</span>
+                            <span className={`stat-val ${dupReport.summary.exactDuplicateGroups > 0 ? 'storage-text-warn' : ''}`}>
+                              {dupReport.summary.exactDuplicateGroups}
+                            </span>
+                            <span className="storage-kpi-sub">
+                              {dupReport.summary.filesInExactDuplicateGroups} file{dupReport.summary.filesInExactDuplicateGroups === 1 ? '' : 's'} · {dupReport.summary.redundantPhysicalCopies} extra cop{dupReport.summary.redundantPhysicalCopies === 1 ? 'y' : 'ies'}
+                            </span>
+                          </div>
+                          <div className="storage-kpi">
+                            <span className="stat-label">EXACT EXTRA BYTES</span>
+                            <span className={`stat-val ${dupReport.summary.estimatedReclaimableBytes > 0 ? 'storage-text-warn' : ''}`}>
+                              {fmtFileSize(dupReport.summary.estimatedReclaimableBytes)}
+                            </span>
+                            <span className="storage-kpi-sub">
+                              Workspace: {fmtFileSize(dupReport.summary.workspaceReclaimableBytes)}
+                              {dupReport.summary.externalReclaimableBytes > 0 ? ` · Ext: ${fmtFileSize(dupReport.summary.externalReclaimableBytes)}` : ''}
+                              {dupReport.summary.crossBoundaryCopies > 0 ? ` · ${dupReport.summary.crossBoundaryCopies} cross-boundary` : ''}
+                            </span>
+                          </div>
+                          <div className="storage-kpi">
+                            <span className="stat-label">WEAK CANDIDATES</span>
+                            <span className="stat-val">{dupReport.summary.weakCandidateGroups}</span>
+                            <span className="storage-kpi-sub">Unverified · 0 reclaimable claimed</span>
+                          </div>
+                          <div className="storage-kpi">
+                            <span className="stat-label">SHARED REFERENCES</span>
+                            <span className="stat-val">{dupReport.summary.sharedReferenceGroups}</span>
+                            <span className="storage-kpi-sub">One file · multiple projects</span>
+                          </div>
+                          <div className="storage-kpi">
+                            <span className="stat-label">SKIPPED FILES</span>
+                            <span className={`stat-val ${dupReport.summary.skippedFiles > 0 ? 'storage-text-error' : ''}`}>
+                              {dupReport.summary.skippedFiles}
+                            </span>
+                            <span className="storage-kpi-sub">of {dupReport.summary.uniquePhysicalFilesConsidered} considered</span>
+                          </div>
+                          <div className="storage-kpi">
+                            <span className="stat-label">STREAMED &amp; HASHED</span>
+                            <span className="stat-val">{fmtFileSize(dupReport.scan.bytesHashed)}</span>
+                            <span className="storage-kpi-sub">
+                              {dupReport.scan.hashesComputed} unique file{dupReport.scan.hashesComputed === 1 ? '' : 's'} · no cache
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="storage-subpanel">
+                          <h3>Verified exact duplicate groups ({dupReport.exactDuplicateGroups.length})</h3>
+                          <p className="storage-muted">
+                            Each group contains distinct physical files with identical byte size and full{' '}
+                            {dupReport.hashAlgorithm.toUpperCase()} content hash. Reclaimable bytes equal{' '}
+                            <code>(physical copies - 1) × file size</code> — mathematical extra copies only;
+                            ownership, EDL/sync/sidecar dependencies, and cross-project references still require review.
+                          </p>
+                          {dupReport.exactDuplicateGroups.length === 0 ? (
+                            <p className="storage-muted">No verified byte-identical duplicate files were found among eligible scanned files.</p>
+                          ) : (
+                            <div className="storage-dup-group-list">
+                              {dupReport.exactDuplicateGroups.map(group => (
+                                <div key={group.groupKey} className="storage-dup-group-card">
+                                  <div className="storage-dup-group-head">
+                                    <div>
+                                      <code className="storage-hash-chip" title={group.hash}>
+                                        {group.algorithm}:{truncateHash(group.hash)}
+                                      </code>
+                                      <button
+                                        type="button"
+                                        className="storage-copy-hash-btn"
+                                        onClick={() => void copyFullHash(group.hash)}
+                                      >
+                                        {copiedHash === group.hash ? 'Copied' : 'Copy full hash'}
+                                      </button>
+                                    </div>
+                                    <div className="storage-dup-group-metrics">
+                                      <span>{fmtFileSize(group.sizeBytes)} each</span>
+                                      <span>{group.physicalFileCount} distinct copies</span>
+                                      <span className="storage-text-warn">
+                                        {fmtFileSize(group.estimatedReclaimableBytes)} extra
+                                      </span>
+                                    </div>
                                   </div>
-                                </td>
-                                <td className="num">{g.referenceCount}</td>
-                                <td className="num">{g.projectCount}</td>
-                                <td className="num">{fmtFileSize(g.sizeBytes)}</td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
+                                  <details className="storage-dup-details">
+                                    <summary>Full hash &amp; accounting breakdown</summary>
+                                    <div className="storage-sub-meta">
+                                      <div>Full {group.algorithm.toUpperCase()}: <code className="storage-hash-full">{group.hash}</code></div>
+                                      <div>
+                                        Workspace extra: {fmtFileSize(group.workspaceReclaimableBytes)} ({group.workspacePhysicalFileCount} in workspace) ·
+                                        External extra: {fmtFileSize(group.externalReclaimableBytes)} ({group.externalPhysicalFileCount} external)
+                                        {group.crossBoundaryCopies > 0 ? ` · Cross-boundary copies: ${group.crossBoundaryCopies}` : ''}
+                                      </div>
+                                      <div>{group.reclaimNote}</div>
+                                    </div>
+                                  </details>
+                                  <div className="storage-table-wrap">
+                                    <table className="storage-table">
+                                      <thead>
+                                        <tr>
+                                          <th>Physical file</th>
+                                          <th>Location</th>
+                                          <th>Project / media references</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {group.files.map((file, idx) => (
+                                          <tr key={`${group.groupKey}-${idx}`}>
+                                            <td className="storage-path-cell">
+                                              <strong>{file.fileName}</strong>
+                                              <code className="storage-path-line">{file.displayPath}</code>
+                                            </td>
+                                            <td>
+                                              <span className={`storage-class-badge ${file.inWorkspace ? 'is-info' : 'is-warn'}`}>
+                                                {file.inWorkspace ? 'Workspace' : 'External'}
+                                              </span>
+                                            </td>
+                                            <td>
+                                              {file.references.map((ref, rIdx) => (
+                                                <div key={`${ref.projectId}-${ref.mediaId ?? rIdx}`} className="storage-dup-ref-row">
+                                                  <span>{ref.projectName}</span>
+                                                  <span className="storage-mini-pill is-warn">{formatOwnershipLabel(ref)}</span>
+                                                  {ref.edlReferenced && <span className="storage-mini-pill">EDL</span>}
+                                                  {ref.syncReferenced && <span className="storage-mini-pill">Sync</span>}
+                                                </div>
+                                              ))}
+                                            </td>
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="storage-section-grid">
+                          <div className="storage-subpanel">
+                            <h3>Weak candidates — Possible match — not content verified ({dupReport.weakCandidateGroups.length})</h3>
+                            <p className="storage-muted">
+                              Grouped by matching filename and byte size only. Never counted toward reclaimable space.
+                            </p>
+                            {dupReport.weakCandidateGroups.length === 0 ? (
+                              <p className="storage-muted">No unverified weak filename/size candidates remain.</p>
+                            ) : (
+                              <div className="storage-table-wrap">
+                                <table className="storage-table">
+                                  <thead>
+                                    <tr>
+                                      <th>File &amp; status</th>
+                                      <th className="num">Paths</th>
+                                      <th className="num">Size each</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {dupReport.weakCandidateGroups.map(g => (
+                                      <tr key={g.groupKey}>
+                                        <td>
+                                          <strong>{g.fileName || '—'}</strong>
+                                          <div>
+                                            <span className={`storage-class-badge ${g.contentStatus === 'hashes_differ' ? 'is-ok' : 'is-info'}`}>
+                                              {weakStatusLabel(g.contentStatus)}
+                                            </span>
+                                          </div>
+                                          <div className="storage-sub-meta">
+                                            {g.label}
+                                            {g.entries.map((entry, i) => (
+                                              <code key={i} className="storage-path-line">
+                                                {entry.projectName}: {entry.displayPath} ({entry.verificationStatus})
+                                              </code>
+                                            ))}
+                                          </div>
+                                        </td>
+                                        <td className="num">{g.distinctPathCount}</td>
+                                        <td className="num">{fmtFileSize(g.sizeBytes)}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="storage-subpanel">
+                            <h3>Shared physical files ({dupReport.sharedReferenceGroups.length})</h3>
+                            <p className="storage-muted">
+                              Multiple projects reference the same single physical file on disk. Shared references
+                              do <strong>not</strong> represent duplicate physical storage or reclaimable space.
+                            </p>
+                            {dupReport.sharedReferenceGroups.length === 0 ? (
+                              <p className="storage-muted">No physical file is shared across multiple projects.</p>
+                            ) : (
+                              <div className="storage-table-wrap">
+                                <table className="storage-table">
+                                  <thead>
+                                    <tr>
+                                      <th>Physical file</th>
+                                      <th className="num">Projects</th>
+                                      <th className="num">Size</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {dupReport.sharedReferenceGroups.map(g => (
+                                      <tr key={g.groupKey}>
+                                        <td className="storage-path-cell">
+                                          <strong>{g.fileName || '—'}</strong>
+                                          <code className="storage-path-line">{g.displayPath}</code>
+                                          <div className="storage-sub-meta">
+                                            {g.references.map((r, i) => (
+                                              <span key={i} className="storage-dup-inline-ref">
+                                                {r.projectName} ({formatOwnershipLabel(r)})
+                                              </span>
+                                            ))}
+                                          </div>
+                                          <div className="storage-sub-meta">{g.note}</div>
+                                        </td>
+                                        <td className="num">{g.projectCount}</td>
+                                        <td className="num">{fmtFileSize(g.sizeBytes)}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {dupReport.skipped.length > 0 && (
+                          <details className="storage-subpanel storage-dup-skipped">
+                            <summary>Skipped / unresolved items ({dupReport.skipped.length})</summary>
+                            <div className="storage-table-wrap">
+                              <table className="storage-table">
+                                <thead>
+                                  <tr>
+                                    <th>File</th>
+                                    <th>Reason</th>
+                                    <th>Projects</th>
+                                    <th>Details</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {dupReport.skipped.map(item => (
+                                    <tr key={item.id}>
+                                      <td className="storage-path-cell">
+                                        <strong>{item.fileName || '—'}</strong>
+                                        <code className="storage-path-line">{item.displayPath}</code>
+                                      </td>
+                                      <td>
+                                        <span className="storage-class-badge is-error">{item.reasonLabel}</span>
+                                      </td>
+                                      <td>{item.projectNames.join(', ') || '—'}</td>
+                                      <td className="storage-sub-meta">{item.detail}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </details>
+                        )}
                       </div>
                     )}
                   </div>
 
-                  <div className="storage-subpanel">
-                    <h3>Weak duplicate candidates (unverified)</h3>
-                    <p className="storage-muted">
-                      A weak duplicate candidate matches filename and byte size only. No file hashing
-                      was performed, so this is not proof of identical content.
-                    </p>
-                    {weakDuplicates.length === 0 ? (
-                      <p className="storage-muted">No weak duplicate candidates found.</p>
-                    ) : (
-                      <div className="storage-table-wrap">
-                        <table className="storage-table">
-                          <thead>
-                            <tr>
-                              <th>File name</th>
-                              <th className="num">Paths</th>
-                              <th className="num">Size each</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {weakDuplicates.map(g => (
-                              <tr key={g.groupKey}>
-                                <td>
-                                  <strong>{g.fileName || '—'}</strong>
-                                  <div className="storage-sub-meta">
-                                    {g.paths.map((p, i) => (
-                                      <code key={i} className="storage-path-line">{p || '—'}</code>
-                                    ))}
-                                  </div>
-                                </td>
-                                <td className="num">{g.distinctPathCount}</td>
-                                <td className="num">{fmtFileSize(g.sizeBytes)}</td>
+                  <div className="storage-section-grid">
+                    <div className="storage-subpanel">
+                      <h3>Repeated or shared canonical paths (metadata scan)</h3>
+                      <p className="storage-muted">
+                        Repeated references to one physical path do not mean multiple copies exist on
+                        disk. Shared media cannot be safely deleted based on one project’s view.
+                      </p>
+                      {duplicateGroups.length === 0 ? (
+                        <p className="storage-muted">No canonical path is referenced more than once.</p>
+                      ) : (
+                        <div className="storage-table-wrap">
+                          <table className="storage-table">
+                            <thead>
+                              <tr>
+                                <th>Path</th>
+                                <th className="num">Refs</th>
+                                <th className="num">Projects</th>
+                                <th className="num">Size</th>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                            </thead>
+                            <tbody>
+                              {duplicateGroups.map(g => (
+                                <tr key={g.identityKey}>
+                                  <td className="storage-path-cell" title={g.canonicalPath || undefined}>
+                                    <code>{g.workspaceRelativePath || g.canonicalPath || '—'}</code>
+                                    <div className="storage-sub-meta">
+                                      {g.projectNames.join(', ')}
+                                    </div>
+                                  </td>
+                                  <td className="num">{g.referenceCount}</td>
+                                  <td className="num">{g.projectCount}</td>
+                                  <td className="num">{fmtFileSize(g.sizeBytes)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="storage-subpanel">
+                      <h3>Weak duplicate candidates (metadata scan, unverified)</h3>
+                      <p className="storage-muted">
+                        A weak duplicate candidate matches filename and byte size only. No file hashing
+                        was performed during the overview metadata scan, so this is not proof of identical content.
+                      </p>
+                      {weakDuplicates.length === 0 ? (
+                        <p className="storage-muted">No weak duplicate candidates found.</p>
+                      ) : (
+                        <div className="storage-table-wrap">
+                          <table className="storage-table">
+                            <thead>
+                              <tr>
+                                <th>File name</th>
+                                <th className="num">Paths</th>
+                                <th className="num">Size each</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {weakDuplicates.map(g => (
+                                <tr key={g.groupKey}>
+                                  <td>
+                                    <strong>{g.fileName || '—'}</strong>
+                                    <div className="storage-sub-meta">
+                                      {g.paths.map((p, i) => (
+                                        <code key={i} className="storage-path-line">{p || '—'}</code>
+                                      ))}
+                                    </div>
+                                  </td>
+                                  <td className="num">{g.distinctPathCount}</td>
+                                  <td className="num">{fmtFileSize(g.sizeBytes)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}

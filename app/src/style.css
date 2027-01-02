@@ -4623,6 +4623,112 @@ label.upload-trigger:focus-within {
   color: var(--text-muted);
 }
 
+/* Milestone 8: Duplicate Detection & Storage Optimization (read-only reporting) */
+.storage-dup-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.storage-dup-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.storage-dup-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.storage-dup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.storage-dup-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.storage-dup-group-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 10px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.storage-dup-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.storage-dup-group-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.storage-hash-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.storage-hash-full {
+  word-break: break-all;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.storage-copy-hash-btn {
+  margin-left: 8px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.storage-copy-hash-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--text-muted);
+}
+
+.storage-dup-details summary,
+.storage-dup-skipped summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.storage-dup-ref-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 3px;
+}
+
+.storage-dup-inline-ref {
+  display: inline-block;
+  margin-right: 8px;
+}
+
 /* Milestone 3: Dual Media Import Mode Selector */
 .import-mode-bar {
   display: grid;

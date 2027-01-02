@@ -161,6 +161,7 @@ import {
   runManagedProcess
 } from './process-utils.mjs';
 import { scanWorkspaceStorage } from './storage.mjs';
+import { detectDuplicateMedia } from './media-duplicates.mjs';
 import { createOperationRegistry } from './operations.mjs';
 import { buildManagedLocalStorageMetadata } from './media-storage.mjs';
 import {
@@ -294,6 +295,7 @@ let activeIntelJob = null;
 let activeIntelAbort = null;
 
 let activeUploads = 0;
+let duplicateScanInFlight = false;
 let activeProbes = 0;
 const operationRegistry = createOperationRegistry();
 const deleteTokenSigner = createDeleteTokenSigner();
@@ -516,6 +518,31 @@ const server = http.createServer(async (req, res) => {
         sidecarReferences: report.sidecarReferences,
         sidecarCoverage: report.sidecarCoverage
       });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/storage/duplicates') {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      if (duplicateScanInFlight) {
+        return send(res, 409, {
+          error: 'A duplicate-media scan is already running. Wait for it to finish before starting another.',
+          code: 'DUPLICATE_SCAN_IN_PROGRESS'
+        });
+      }
+      // Strictly read-only: always scan configured server workspace root; never accept caller-supplied paths.
+      duplicateScanInFlight = true;
+      try {
+        const report = await detectDuplicateMedia({
+          workspaceRoot: workspace,
+          activeProjectId: project?.id ?? null,
+          operationRegistry
+        });
+        return send(res, 200, report);
+      } finally {
+        duplicateScanInFlight = false;
+      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/project') {

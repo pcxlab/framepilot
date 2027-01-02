@@ -43,6 +43,7 @@ import type {
   SemanticCancelResponse,
   SemanticRunResponse,
   SemanticStatusResponse,
+  StorageDuplicatesResponse,
   StorageMediaReferencesResponse,
   StorageSummaryResponse,
   StreamPatch,
@@ -533,6 +534,8 @@ export const api = {
   getStorageSummary: () => request<StorageSummaryResponse>('/api/storage/summary'),
 
   getStorageMediaReferences: () => request<StorageMediaReferencesResponse>('/api/storage/media-references'),
+
+  getStorageDuplicates: () => request<StorageDuplicatesResponse>('/api/storage/duplicates'),
 
   pickLocalMediaFiles: (options?: { multiselect?: boolean }) =>
     request<LocalPickResponse>('/api/media/pick-local', {

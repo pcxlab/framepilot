@@ -2150,3 +2150,159 @@ export type StorageMediaReferencesResponse = {
   duplicateGroups: StorageDuplicateGroup[];
   weakDuplicateCandidates: StorageWeakDuplicateCandidate[];
 };
+
+export type DuplicateSkipReason =
+  | 'missing'
+  | 'unresolved'
+  | 'unc_network'
+  | 'cloud_unsupported'
+  | 'path_escape'
+  | 'symlink_or_reparse'
+  | 'not_regular_file'
+  | 'active_operation'
+  | 'operation_state_unavailable'
+  | 'unstable_during_hash'
+  | 'permission_denied'
+  | 'ambiguous_ownership'
+  | 'read_error'
+  | 'stat_error';
+
+export type DuplicateReferenceItem = {
+  projectId: string;
+  projectName: string;
+  mediaId: string | null;
+  mediaName: string | null;
+  ownership: MediaOwnership;
+  kind: MediaStorageKind;
+  provenance: MediaStorageProvenance;
+  metadataStatus: MediaStorageStatus;
+  ownerProjectId: string | null;
+  edlReferenced: boolean;
+  syncReferenced: boolean;
+  sidecarActiveCount: number;
+  sidecarPendingCount: number;
+  sidecarHistoricalCount: number;
+  displayPath: string;
+};
+
+export type ExactDuplicateFile = {
+  displayPath: string;
+  fileName: string;
+  inWorkspace: boolean;
+  sizeBytes: number;
+  mtimeIso: string | null;
+  aliasCount: number;
+  references: DuplicateReferenceItem[];
+};
+
+export type ExactDuplicateGroup = {
+  groupKey: string;
+  algorithm: string;
+  hash: string;
+  sizeBytes: number;
+  physicalFileCount: number;
+  workspacePhysicalFileCount: number;
+  externalPhysicalFileCount: number;
+  redundantCopies: number;
+  workspaceRedundantCopies: number;
+  externalRedundantCopies: number;
+  crossBoundaryCopies: number;
+  estimatedReclaimableBytes: number;
+  workspaceReclaimableBytes: number;
+  externalReclaimableBytes: number;
+  reclaimNote: string;
+  projectIds: string[];
+  files: ExactDuplicateFile[];
+};
+
+export type WeakDuplicateCandidateGroup = {
+  groupKey: string;
+  label: string;
+  matchBasis: 'filename_and_size_only';
+  provenIdentical: false;
+  contentStatus: 'hashes_differ' | 'partial' | 'unavailable_or_skipped' | 'not_attempted';
+  estimatedReclaimableBytes: 0;
+  fileName: string | null;
+  sizeBytes: number;
+  distinctPathCount: number;
+  hashedCount: number;
+  skippedCount: number;
+  entries: Array<{
+    projectId: string;
+    projectName: string;
+    mediaId: string | null;
+    mediaName: string | null;
+    displayPath: string;
+    verificationStatus: string;
+  }>;
+};
+
+export type SharedPhysicalFileGroup = {
+  groupKey: string;
+  displayPath: string;
+  fileName: string | null;
+  inWorkspace: boolean;
+  sizeBytes: number | null;
+  contentVerified: boolean;
+  algorithm: string | null;
+  hash: string | null;
+  isDuplicateCopy: false;
+  estimatedReclaimableBytes: 0;
+  note: string;
+  projectCount: number;
+  projectIds: string[];
+  referenceCount: number;
+  references: DuplicateReferenceItem[];
+};
+
+export type DuplicateSkippedItem = {
+  id: string;
+  fileName: string | null;
+  displayPath: string;
+  reason: DuplicateSkipReason;
+  reasonLabel: string;
+  detail: string;
+  projectIds: string[];
+  projectNames: string[];
+  mediaIds: string[];
+  ownership: string;
+  kind: string;
+};
+
+export type StorageDuplicatesResponse = {
+  schemaVersion: string;
+  readOnly: true;
+  hashAlgorithm: string;
+  scan: {
+    scannedAt: string;
+    durationMs: number;
+    status: 'complete' | 'partial';
+    complete: boolean;
+    partial: boolean;
+    hashingPerformed: boolean;
+    hashesComputed: number;
+    bytesHashed: number;
+    streamBufferBytes: number;
+    cacheUsed: false;
+    warningCount: number;
+    warnings: StorageWarning[];
+    limitations: string[];
+  };
+  summary: {
+    uniquePhysicalFilesConsidered: number;
+    exactDuplicateGroups: number;
+    filesInExactDuplicateGroups: number;
+    redundantPhysicalCopies: number;
+    estimatedReclaimableBytes: number;
+    workspaceReclaimableBytes: number;
+    externalReclaimableBytes: number;
+    crossBoundaryCopies: number;
+    weakCandidateGroups: number;
+    sharedReferenceGroups: number;
+    skippedFiles: number;
+  };
+  exactDuplicateGroups: ExactDuplicateGroup[];
+  weakCandidateGroups: WeakDuplicateCandidateGroup[];
+  sharedReferenceGroups: SharedPhysicalFileGroup[];
+  skipped: DuplicateSkippedItem[];
+};
