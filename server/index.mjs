@@ -124,6 +124,7 @@ import {
 import {
   ExecutionError,
   buildExecutionPlan,
+  commitDeliverableSnapshot,
   executeOrchestratedRender,
   loadExecutionHistory,
   reconcileInterruptedExecutions,
@@ -1178,30 +1179,39 @@ const server = http.createServer(async (req, res) => {
           requestId: incomingReqId,
           source: url.pathname,
           signal: abortController.signal,
+          persistDeliverable: decoratedDeliverable =>
+            commitDeliverableSnapshot({
+              targetProjectId,
+              decoratedDeliverable,
+              jobId,
+              getActiveProject: () => project,
+              loadProjectById,
+              saveSnapshot: saveProjectSnapshot,
+              persistActivePointer: nextSnapshot => persistActivePointer(nextSnapshot),
+              pointerMaxAttempts: 2,
+              onWarning: diag => {
+                console.warn(
+                  JSON.stringify({
+                    level: 'warn',
+                    event: 'deliverable.active_pointer_update_failed',
+                    ...diag
+                  })
+                );
+              }
+            }),
           onUpdate: updatedJob => {
             if (!activeRender || activeRender.id !== jobId) return;
             activeRender = { ...updatedJob };
           }
         })
-          .then(async ({ job, deliverable }) => {
-            const target = project.id === targetProjectId ? project : await loadProjectById(targetProjectId);
-            if (target && deliverable) {
-              if (!Array.isArray(target.deliverables)) target.deliverables = [];
-              target.deliverables = [deliverable, ...target.deliverables];
-              target.updatedAt = new Date().toISOString();
-              if (project.id === targetProjectId) {
-                await persistProject();
-              } else {
-                await saveProjectSnapshot(target);
-              }
-            }
+          .then(({ job }) => {
             if (activeRender && activeRender.id === jobId) {
               activeRender = { ...job };
             }
           })
           .catch(err => {
             if (!activeRender || activeRender.id !== jobId) return;
-            const cancelled = err?.code === 'ABORTED';
+            const cancelled = err?.code !== 'DELIVERABLE_PERSIST_FAILED' && err?.code === 'ABORTED';
             activeRender = {
               ...activeRender,
               status: cancelled ? 'cancelled' : 'failed',
@@ -2434,8 +2444,8 @@ async function saveProjectSnapshot(p) {
   await atomicWriteJson(snapshotPath, p);
 }
 
-async function persistActivePointer() {
-  await atomicWriteJson(projectFile, project);
+async function persistActivePointer(snapshot = project) {
+  await atomicWriteJson(projectFile, snapshot);
 }
 
 async function persistProject() {

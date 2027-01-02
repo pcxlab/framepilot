@@ -59,6 +59,7 @@ import {
   ShieldCheckIcon,
   SparkIcon
 } from './Icons';
+import { PageHeader } from './PageHeader';
 
 type IntelTab = IntelTabKey;
 
@@ -71,7 +72,6 @@ type IntelligenceViewProps = {
   onFocusConsumed?: () => void;
   onInspectEdlRange?: (range: EdlRangeFocusTarget) => void;
   onProjectUpdated: () => Promise<void>;
-  onGoToEdl: () => void;
   onGoToDeliverables: () => void;
 };
 
@@ -84,7 +84,6 @@ export function IntelligenceView({
   onFocusConsumed,
   onInspectEdlRange,
   onProjectUpdated,
-  onGoToEdl,
   onGoToDeliverables
 }: IntelligenceViewProps) {
   const [tab, setTabState] = useState<IntelTab>(initialTab);
@@ -722,24 +721,21 @@ export function IntelligenceView({
 
   return (
     <div className="page-view">
-      <div className="page-header">
-        <div>
-          <span className="eyebrow">ANALYSIS, RECOMMENDATIONS &amp; PROPOSALS</span>
-          <h1>Intelligence</h1>
-          <p className="page-subtitle">
+      <PageHeader
+        eyebrow="ANALYSIS, RECOMMENDATIONS & PROPOSALS"
+        title="Intelligence"
+        description={
+          <>
             Inspect local audio/visual analysis, review evidence-backed recommendations, and manage explicit proposal approvals for <strong>{project.name}</strong>.
-          </p>
-        </div>
-        <div className="sync-header-actions">
-          <button type="button" className="btn btn-secondary" onClick={onGoToEdl}>
-            EDL Plan
-          </button>
+          </>
+        }
+        actions={
           <button type="button" className="btn btn-secondary" disabled={loading || busyAction} onClick={() => void refreshAll()}>
             <RefreshIcon size={14} />
             <span>Refresh</span>
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Live or Last-Run Job Status (Stage 2 helper-driven) */}
       {busyOtherProject && (

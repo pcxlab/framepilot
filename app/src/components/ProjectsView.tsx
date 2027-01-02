@@ -2,6 +2,7 @@ import { useState, type FormEvent } from 'react';
 import type { ProjectSummary } from '../types';
 import { fmtRelativeTime } from '../format';
 import { ArrowRightIcon, CheckIcon, FilmIcon, FolderIcon, PlusIcon } from './Icons';
+import { PageHeader } from './PageHeader';
 
 type ProjectsViewProps = {
   projects: ProjectSummary[];
@@ -40,19 +41,11 @@ export function ProjectsView({
 
   return (
     <div className="page-view">
-      <div className="page-header">
-        <div>
-          <span className="eyebrow">LOCAL WORKSPACE</span>
-          <h1>Projects</h1>
-          <p className="page-subtitle">
-            Create a production workspace or reopen a recent local project. Each project stores its own media inventory, stream choices, and editing brief.
-          </p>
-        </div>
-        <button type="button" className="btn btn-secondary" onClick={onEnterWorkspace}>
-          <span>Current workspace</span>
-          <ArrowRightIcon size={15} />
-        </button>
-      </div>
+      <PageHeader
+        eyebrow="LOCAL WORKSPACE"
+        title="Projects"
+        description="Create a production workspace or reopen a recent local project. Each project stores its own media inventory, stream choices, and editing brief."
+      />
 
       <section className="create-project-panel" aria-labelledby="new-project-heading">
         <div className="panel-head-inline">

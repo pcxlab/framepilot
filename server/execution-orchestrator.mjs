@@ -17,7 +17,7 @@ import {
 import { GRAPHIC_TYPES, validateGraphics } from './graphics.mjs';
 import { resolveGraphicPixelCoords } from './graphics-author.mjs';
 import { detectCaptionCollisions, validateCaptions } from './captions.mjs';
-import { appendAuditEvent } from './audit.mjs';
+import { appendAuditEvent, readAuditEvents } from './audit.mjs';
 
 export const EXECUTION_SCHEMA_VERSION = '1.0.0';
 export const EXECUTION_STAGES = [
@@ -1065,6 +1065,107 @@ function finalizeValidation({ checks, warnings, findings, metrics }) {
 }
 
 /**
+ * Durable commit boundary for a rendered deliverable.
+ * - Deduplicates by deliverable id / executionJobId so retries cannot create duplicates.
+ * - Commits the target project snapshot FIRST; failures throw BEFORE mutating in-memory state.
+ * - Only after snapshot commit, and only if the target project is still active, updates in-memory
+ *   state and performs bounded active-pointer maintenance using the committed snapshot.
+ * - Active-pointer failures emit a diagnostic warning rather than failing a committed deliverable.
+ */
+export async function commitDeliverableSnapshot({
+  targetProjectId,
+  decoratedDeliverable,
+  jobId = null,
+  getActiveProject = null,
+  loadProjectById = null,
+  saveSnapshot,
+  persistActivePointer = null,
+  pointerMaxAttempts = 2,
+  onWarning = null
+}) {
+  if (!targetProjectId) {
+    throw new Error('Target project ID is required to commit a deliverable.');
+  }
+  if (typeof saveSnapshot !== 'function') {
+    throw new Error('saveSnapshot function is required to commit a deliverable.');
+  }
+
+  const activeBefore = typeof getActiveProject === 'function' ? getActiveProject() : null;
+  const target =
+    activeBefore && activeBefore.id === targetProjectId
+      ? activeBefore
+      : typeof loadProjectById === 'function'
+        ? await loadProjectById(targetProjectId)
+        : null;
+  if (!target) {
+    throw new Error(`Target project "${targetProjectId}" not found while persisting deliverable.`);
+  }
+
+  const existingDeliverables = Array.isArray(target.deliverables) ? target.deliverables : [];
+  const alreadyCommitted = existingDeliverables.some(
+    d =>
+      d &&
+      ((decoratedDeliverable?.id && d.id === decoratedDeliverable.id) ||
+        (decoratedDeliverable?.executionJobId && d.executionJobId === decoratedDeliverable.executionJobId))
+  );
+  const nextDeliverables = alreadyCommitted ? existingDeliverables : [decoratedDeliverable, ...existingDeliverables];
+  const nextUpdatedAt = alreadyCommitted ? (target.updatedAt ?? new Date().toISOString()) : new Date().toISOString();
+  const nextSnapshot = alreadyCommitted
+    ? { ...target, deliverables: nextDeliverables }
+    : { ...target, deliverables: nextDeliverables, updatedAt: nextUpdatedAt };
+
+  if (!alreadyCommitted) {
+    // COMMIT BOUNDARY: throws before mutating in-memory state if snapshot write fails.
+    await saveSnapshot(nextSnapshot);
+  }
+
+  const warnings = [];
+  let activePointerUpdated = false;
+  const activeAfter = typeof getActiveProject === 'function' ? getActiveProject() : null;
+  if (activeAfter && activeAfter.id === targetProjectId) {
+    // Reflect the durably committed deliverable in memory before secondary active-pointer maintenance.
+    activeAfter.deliverables = nextDeliverables;
+    activeAfter.updatedAt = nextUpdatedAt;
+
+    if (typeof persistActivePointer === 'function') {
+      const maxAttempts = Math.max(1, Math.min(3, Number(pointerMaxAttempts) || 2));
+      let lastErr = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await persistActivePointer(nextSnapshot, { attempt, maxAttempts });
+          activePointerUpdated = true;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (lastErr) {
+        const diag = {
+          code: 'ACTIVE_POINTER_UPDATE_FAILED',
+          projectId: targetProjectId,
+          deliverableId: decoratedDeliverable?.id ?? null,
+          jobId,
+          attempts: maxAttempts,
+          error: lastErr?.message ?? String(lastErr)
+        };
+        const msg = `Deliverable snapshot committed for project ${targetProjectId}, but active-project pointer update failed after ${maxAttempts} attempt(s): ${diag.error}`;
+        warnings.push(msg);
+        onWarning?.(diag, msg);
+      }
+    }
+  }
+
+  return {
+    committed: true,
+    deduplicated: alreadyCommitted,
+    activePointerUpdated,
+    warnings,
+    snapshot: nextSnapshot
+  };
+}
+
+/**
  * Coordinates the full execution lifecycle for an explicitly approved, validated EDL.
  * Never modifies project.edl or project.sync. Never auto-approves.
  * Failed post-render validation marks the execution job failed and does NOT register a ready deliverable.
@@ -1081,6 +1182,7 @@ export async function executeOrchestratedRender({
   onUpdate = null,
   renderRunner = executeRenderJob,
   outputValidator = validateRenderedOutputQuality,
+  persistDeliverable = null,
   ffmpegBin = 'ffmpeg',
   ffprobeBin = 'ffprobe',
   validationThresholds = {}
@@ -1131,12 +1233,12 @@ export async function executeOrchestratedRender({
       ...patch,
       updatedAt: new Date().toISOString()
     };
-    onUpdate?.(structuredClone(currentJob));
     const now = Date.now();
     if (forcePersist || now - lastPersistAt >= 1500) {
       lastPersistAt = now;
       await upsertExecutionRecord(workspaceDir, targetProjectId, currentJob).catch(() => {});
     }
+    onUpdate?.(structuredClone(currentJob));
   };
 
   await emit({}, { forcePersist: true });
@@ -1324,6 +1426,39 @@ export async function executeOrchestratedRender({
       ]
     };
 
+    if (signal?.aborted) {
+      throw new ExecutionError('Execution cancelled before persisting deliverable.', 499, 'ABORTED');
+    }
+
+    let persistWarnings = [];
+    if (typeof persistDeliverable === 'function') {
+      try {
+        const persistResult = await persistDeliverable(structuredClone(decoratedDeliverable), {
+          job: structuredClone(currentJob),
+          plan,
+          validation
+        });
+        if (Array.isArray(persistResult?.warnings) && persistResult.warnings.length > 0) {
+          persistWarnings = persistResult.warnings.filter(w => typeof w === 'string' && w.trim());
+        }
+      } catch (persistErr) {
+        throw new ExecutionError(
+          `Deliverable rendered and validated, but failed to persist to project: ${persistErr?.message ?? persistErr}`,
+          500,
+          'DELIVERABLE_PERSIST_FAILED',
+          {
+            outputPath: deliverable.outputPath ?? null,
+            logPath: deliverable.logPath ?? null,
+            deliverableId: decoratedDeliverable.id ?? null,
+            validation,
+            cause: persistErr?.message ?? String(persistErr)
+          }
+        );
+      }
+    }
+
+    const finalWarnings = [...new Set([...combinedWarnings, ...persistWarnings])];
+
     await emit(
       {
         status: 'completed',
@@ -1333,7 +1468,7 @@ export async function executeOrchestratedRender({
         currentTimeSeconds: deliverable.durationSeconds ?? currentJob.totalDurationSeconds,
         elapsedSeconds: deliverable.renderElapsedSeconds ?? currentJob.elapsedSeconds,
         deliverableId: decoratedDeliverable.id,
-        warnings: combinedWarnings,
+        warnings: finalWarnings,
         validation,
         error: null,
         errors: [],
@@ -1342,20 +1477,27 @@ export async function executeOrchestratedRender({
       },
       { forcePersist: true }
     );
-    await appendAuditEvent(workspaceDir, {
+    const existingCompleted = await readAuditEvents(workspaceDir, targetProjectId, {
+      limit: 1,
       eventType: 'execution.completed',
-      projectId: targetProjectId,
-      actor: { type: 'system', id: null },
-      requestId,
-      source,
-      targetId: jobId,
-      edlVersion: currentJob.edlVersion,
-      edlHash: currentJob.edlHash,
-      previousState: 'running',
-      newState: 'completed',
-      outcome: 'completed',
-      reason: `Deliverable ${decoratedDeliverable.id} rendered (validation: ${validation.status}; quality approval still pending).`
-    }).catch(() => {});
+      targetId: jobId
+    }).catch(() => null);
+    if (!existingCompleted || existingCompleted.events.length === 0) {
+      await appendAuditEvent(workspaceDir, {
+        eventType: 'execution.completed',
+        projectId: targetProjectId,
+        actor: { type: 'system', id: null },
+        requestId,
+        source,
+        targetId: jobId,
+        edlVersion: currentJob.edlVersion,
+        edlHash: currentJob.edlHash,
+        previousState: 'running',
+        newState: 'completed',
+        outcome: 'completed',
+        reason: `Deliverable ${decoratedDeliverable.id} rendered (validation: ${validation.status}; quality approval still pending).${persistWarnings.length ? ` Warning: ${persistWarnings.join('; ')}` : ''}`
+      }).catch(() => {});
+    }
 
     return {
       job: structuredClone(currentJob),
@@ -1367,7 +1509,8 @@ export async function executeOrchestratedRender({
     if (err?.code === 'OUTPUT_VALIDATION_FAILED') {
       throw err;
     }
-    const cancelled = err?.code === 'ABORTED' || signal?.aborted;
+    const cancelled =
+      err?.code !== 'DELIVERABLE_PERSIST_FAILED' && (err?.code === 'ABORTED' || signal?.aborted);
     const finishedAt = new Date().toISOString();
     const message = err?.message ?? (cancelled ? 'Execution cancelled.' : 'Execution failed.');
     await emit(
@@ -1377,6 +1520,8 @@ export async function executeOrchestratedRender({
         phase: cancelled ? 'cancelled' : 'failed',
         error: message,
         errors: [message],
+        ...(err?.details?.validation ? { validation: err.details.validation } : {}),
+        ...(err?.code === 'DELIVERABLE_PERSIST_FAILED' ? { deliverableId: null } : {}),
         completedAt: finishedAt,
         finishedAt
       },

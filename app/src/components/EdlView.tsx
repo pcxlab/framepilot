@@ -33,6 +33,7 @@ import {
 } from './Icons';
 import { GraphicsOverlaysPanel } from './GraphicsOverlaysPanel';
 import { CaptionsPanel } from './CaptionsPanel';
+import { PageHeader } from './PageHeader';
 
 type EdlViewProps = {
   project: Project;
@@ -43,8 +44,6 @@ type EdlViewProps = {
   onGenerateEdl: (payload?: { instruction?: string; resetOverrides?: boolean }) => Promise<void>;
   onUpdateEdl: (overrides: EdlOverrides) => Promise<void>;
   onDecideApproval: (decision: 'approved' | 'rejected', note?: string | null) => Promise<void>;
-  onGoToSync: () => void;
-  onGoToWorkspace: () => void;
   onGoToIntelligence?: (target?: EditingIntelligenceFocusTarget) => void;
 };
 
@@ -71,8 +70,6 @@ export function EdlView({
   onGenerateEdl,
   onUpdateEdl,
   onDecideApproval,
-  onGoToSync,
-  onGoToWorkspace,
   onGoToIntelligence
 }: EdlViewProps) {
   const [showJson, setShowJson] = useState(false);
@@ -215,29 +212,11 @@ export function EdlView({
 
   return (
     <div className="page-view">
-      <div className="page-header">
-        <div>
-          <span className="eyebrow">
-            EDITING DECISION LIST · {edl ? `v${edl.version} · SCHEMA ${edl.schemaVersion}` : 'PLANNING ONLY'}
-          </span>
-          <h1>EDL Plan</h1>
-          <p className="page-subtitle">
-            Structured, deterministic, renderer-ready editing plan built strictly from your project’s real media, classifications, synchronization offsets, and preferences. Final FFmpeg rendering is not part of this milestone.
-          </p>
-        </div>
-        <div className="sync-header-actions">
-          <button type="button" className="btn btn-secondary" onClick={onGoToWorkspace}>
-            Workspace
-          </button>
-          <button type="button" className="btn btn-secondary" onClick={onGoToSync}>
-            Sync
-          </button>
-          {onGoToIntelligence && (
-            <button type="button" className="btn btn-secondary" onClick={() => onGoToIntelligence()}>
-              <SparkIcon size={14} />
-              <span>Intelligence</span>
-            </button>
-          )}
+      <PageHeader
+        eyebrow={`EDITING DECISION LIST · ${edl ? `v${edl.version} · SCHEMA ${edl.schemaVersion}` : 'PLANNING ONLY'}`}
+        title="EDL Plan"
+        description="Structured, deterministic, renderer-ready editing plan built strictly from your project’s real media, classifications, synchronization offsets, and preferences. Review and approve the plan here before rendering in Deliverables."
+        actions={
           <button
             type="button"
             className="btn btn-primary"
@@ -247,8 +226,8 @@ export function EdlView({
             {edl ? <RefreshIcon size={15} /> : <SparkIcon size={15} />}
             <span>{edl ? 'Regenerate EDL' : 'Generate EDL'}</span>
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Honesty / Planner Provider Strip */}
       <div className="capabilities-strip edl-provider-strip">
@@ -262,9 +241,9 @@ export function EdlView({
             <span className="cap-dot" />
             LLM Adapter <em>future</em>
           </span>
-          <span className="cap-chip is-planned">
+          <span className="cap-chip is-live">
             <span className="cap-dot" />
-            FFmpeg Renderer <em>future</em>
+            FFmpeg Renderer <em>in Deliverables</em>
           </span>
           {edl?.approval?.status === 'approved' && (
             <span className="cap-chip is-live">

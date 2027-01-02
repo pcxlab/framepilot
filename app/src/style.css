@@ -2445,6 +2445,26 @@ label.upload-trigger:focus-within {
 /* Intelligence & Recommendations Workspace */
 .intel-tabs {
   margin-bottom: 14px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.intel-tabs .subtab {
+  flex-shrink: 0;
+  white-space: nowrap;
+  margin-bottom: 0;
+}
+@media (max-width: 1120px) {
+  .intel-tabs {
+    gap: 2px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  .intel-tabs .subtab {
+    gap: 5px;
+    padding: 9px 8px;
+  }
 }
 .intel-banner {
   margin-bottom: 12px;

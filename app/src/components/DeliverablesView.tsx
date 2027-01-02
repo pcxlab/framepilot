@@ -19,6 +19,7 @@ import {
   LockIcon,
   ShieldCheckIcon
 } from './Icons';
+import { PageHeader } from './PageHeader';
 
 type DeliverablesViewProps = {
   project: Project;
@@ -27,7 +28,6 @@ type DeliverablesViewProps = {
   renderJob: RenderJobStatus | null;
   onStartRender: (options: RenderOptions) => void;
   onCancelRender: () => void;
-  onBackToWorkspace: () => void;
 };
 
 const STAGE_LABELS: Record<string, string> = {
@@ -51,8 +51,7 @@ export function DeliverablesView({
   health,
   renderJob,
   onStartRender,
-  onCancelRender,
-  onBackToWorkspace
+  onCancelRender
 }: DeliverablesViewProps) {
   const [normalizeAudio, setNormalizeAudio] = useState(true);
   const [targetLufs, setTargetLufs] = useState('-16');
@@ -256,18 +255,15 @@ export function DeliverablesView({
 
   return (
     <div className="page-view">
-      <div className="page-header">
-        <div>
-          <span className="eyebrow">EXECUTION &amp; DELIVERABLES</span>
-          <h1>Deliverables</h1>
-          <p className="page-subtitle">
+      <PageHeader
+        eyebrow="EXECUTION & DELIVERABLES"
+        title="Deliverables"
+        description={
+          <>
             Execute the approved EDL locally, monitor orchestrator stages, inspect technical validation reports, and play outputs for <strong>{project.name}</strong>.
-          </p>
-        </div>
-        <button type="button" className="btn btn-secondary" onClick={onBackToWorkspace}>
-          Return to workspace
-        </button>
-      </div>
+          </>
+        }
+      />
 
       {/* Execution Orchestrator Controls */}
       <section className={`render-status-banner ${isRendering ? 'is-rendering' : edlApproved ? 'is-ready' : ''}`}>

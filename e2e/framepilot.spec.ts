@@ -58,26 +58,26 @@ test.describe.serial('FramePilot Critical E2E User Journeys (isolated workspace)
     await expect(page.getByText('Prod Ready Trial')).toHaveCount(0);
 
     // Go to Projects view and create two isolated test projects
-    await page.getByTitle('Switch or create a project').click();
+    await navTo(page, 'Projects');
     await expect(page.getByRole('heading', { name: 'Projects', exact: true })).toBeVisible();
 
     await page.getByLabel('Project name').fill('E2E Alpha Project');
     await page.getByRole('button', { name: 'Create & open' }).click();
-    await expect(page.getByTitle('Switch or create a project')).toContainText('E2E Alpha Project');
+    await expect(page.getByRole('status', { name: /^Active project:/i })).toContainText('E2E Alpha Project');
 
-    await page.getByTitle('Switch or create a project').click();
+    await navTo(page, 'Projects');
     await page.getByLabel('Project name').fill('E2E Beta Project');
     await page.getByRole('button', { name: 'Create & open' }).click();
-    await expect(page.getByTitle('Switch or create a project')).toContainText('E2E Beta Project');
+    await expect(page.getByRole('status', { name: /^Active project:/i })).toContainText('E2E Beta Project');
 
     // Switch back to Alpha and confirm persistence across reload
-    await page.getByTitle('Switch or create a project').click();
+    await navTo(page, 'Projects');
     const alphaCard = page.locator('.project-card', { hasText: 'E2E Alpha Project' });
     await alphaCard.getByRole('button', { name: 'Switch & open' }).click();
-    await expect(page.getByTitle('Switch or create a project')).toContainText('E2E Alpha Project');
+    await expect(page.getByRole('status', { name: /^Active project:/i })).toContainText('E2E Alpha Project');
 
     await page.reload();
-    await expect(page.getByTitle('Switch or create a project')).toContainText('E2E Alpha Project');
+    await expect(page.getByRole('status', { name: /^Active project:/i })).toContainText('E2E Alpha Project');
 
     // Verify backend active project is NOT production project
     const activeProj = await (await fetch(`${E2E_API_URL}/api/project`)).json();
@@ -199,10 +199,10 @@ test.describe.serial('FramePilot Critical E2E User Journeys (isolated workspace)
     page.on('pageerror', err => pageErrors.push(err.message));
 
     await page.goto('/');
-    await page.getByTitle('Switch or create a project').click();
+    await navTo(page, 'Projects');
     await page.getByLabel('Project name').fill('E2E Audio Only Project');
     await page.getByRole('button', { name: 'Create & open' }).click();
-    await expect(page.getByTitle('Switch or create a project')).toContainText('E2E Audio Only Project');
+    await expect(page.getByRole('status', { name: /^Active project:/i })).toContainText('E2E Audio Only Project');
 
     const audioMedia = await uploadFixtureToActiveProject('synthetic-audio.wav');
     const aStream = audioMedia.streams.find((s: any) => s.type === 'audio');

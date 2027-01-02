@@ -5,9 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
+  appendAuditEvent,
+  readAuditEvents
+} from '../server/audit.mjs';
+import {
   EXECUTION_SCHEMA_VERSION,
   ExecutionError,
   buildExecutionPlan,
+  commitDeliverableSnapshot,
   executeOrchestratedRender,
   findUnsupportedOperations,
   loadExecutionHistory,
@@ -518,6 +523,631 @@ test('real FFmpeg end-to-end orchestrated render validates output and preserves 
     assert.ok(badVal.findings.blackRegions.length > 0, 'blackdetect must report black region');
     assert.ok(badVal.findings.frozenSections.length > 0, 'freezedetect must report static black video');
     assert.equal(badVal.visualVerification.verified, false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.1: terminal completed is strictly gated on deliverable persistence (no race, immediate read, delayed persist)', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const project = makeFixtureProject({ screenPath, projectId: 'proj-persist-order' });
+    const projectFile = path.join(dir, 'proj-persist-order.json');
+    await fs.writeFile(projectFile, JSON.stringify(project), 'utf8');
+
+    const timeline = [];
+    let releasePersist;
+    let persistStarted;
+    const persistStartedPromise = new Promise(resolve => { persistStarted = resolve; });
+    const persistGate = new Promise(resolve => { releasePersist = resolve; });
+    let observedProjectAtCompletion = null;
+    let observedHistoryAtCompletion = null;
+    const eventsOnUpdate = [];
+
+    const runPromise = executeOrchestratedRender({
+      project,
+      workspaceDir: dir,
+      binding: { edlVersion: 3, edlHash: 'abcdef0123456789' },
+      renderRunner: async ({ deliverablesDir }) => ({
+        id: 'deliv-ordered',
+        name: 'ordered.mp4',
+        status: 'ready',
+        outputPath: path.join(deliverablesDir, 'ordered.mp4'),
+        logPath: path.join(deliverablesDir, 'ordered.log'),
+        durationSeconds: 2,
+        renderElapsedSeconds: 0.2,
+        verification: []
+      }),
+      outputValidator: async () => ({
+        schemaVersion: EXECUTION_SCHEMA_VERSION,
+        validatedAt: new Date().toISOString(),
+        status: 'pass',
+        checks: [{ id: 'av_duration_sync', label: 'A/V sync', status: 'pass', detail: 'delta 0.000s' }],
+        warnings: [],
+        findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+        metrics: { durationSeconds: 2 },
+        visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+      }),
+      persistDeliverable: async decorated => {
+        timeline.push('persist_started');
+        persistStarted();
+        await persistGate;
+        const nextProject = {
+          ...project,
+          deliverables: [decorated, ...project.deliverables],
+          updatedAt: new Date().toISOString()
+        };
+        await fs.writeFile(projectFile, JSON.stringify(nextProject), 'utf8');
+        timeline.push('persist_committed');
+      },
+      onUpdate: job => {
+        eventsOnUpdate.push({ status: job.status, stage: job.stage, deliverableId: job.deliverableId });
+        if (job.status === 'completed') {
+          timeline.push('completed_emitted');
+          // Synchronous immediate reads at the exact moment completion is exposed
+          observedProjectAtCompletion = fs.readFile(projectFile, 'utf8').then(raw => JSON.parse(raw));
+          observedHistoryAtCompletion = loadExecutionHistory(dir, 'proj-persist-order');
+        }
+      }
+    });
+
+    // Wait deterministically until persistDeliverable is actually running and blocked
+    await persistStartedPromise;
+
+    // While persistence is delayed, terminal completed MUST NOT be emitted or persisted
+    assert.equal(eventsOnUpdate.some(e => e.status === 'completed'), false);
+    const historyWhileBlocked = await loadExecutionHistory(dir, 'proj-persist-order');
+    assert.equal(historyWhileBlocked.jobs.length, 1);
+    assert.equal(historyWhileBlocked.jobs[0].status, 'running');
+    assert.equal(historyWhileBlocked.jobs[0].deliverableId, null);
+    const projectWhileBlocked = JSON.parse(await fs.readFile(projectFile, 'utf8'));
+    assert.equal(projectWhileBlocked.deliverables.length, 0);
+
+    // Release the persistence gate and wait for completion
+    releasePersist();
+    const result = await runPromise;
+
+    assert.deepEqual(timeline, ['persist_started', 'persist_committed', 'completed_emitted']);
+    assert.equal(result.job.status, 'completed');
+    assert.equal(result.job.deliverableId, 'deliv-ordered');
+
+    const projAtCompletion = await observedProjectAtCompletion;
+    assert.equal(projAtCompletion.deliverables.length, 1);
+    assert.equal(projAtCompletion.deliverables[0].id, 'deliv-ordered');
+    assert.equal(projAtCompletion.deliverables[0].executionJobId, result.job.id);
+    assert.equal(projAtCompletion.deliverables[0].validationStatus, 'pass');
+
+    const histAtCompletion = await observedHistoryAtCompletion;
+    assert.equal(histAtCompletion.jobs[0].status, 'completed');
+    assert.equal(histAtCompletion.jobs[0].deliverableId, 'deliv-ordered');
+
+    const audit = await readAuditEvents(dir, 'proj-persist-order');
+    assert.equal(audit.chainValid, true);
+    assert.ok(audit.events.some(e => e.eventType === 'execution.completed' && e.outcome === 'completed'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.1: persistence failure prevents completed emission, preserves recovery context, and records failed audit', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const project = makeFixtureProject({ screenPath, projectId: 'proj-persist-fail' });
+    const projectFile = path.join(dir, 'proj-persist-fail.json');
+    await fs.writeFile(projectFile, JSON.stringify(project), 'utf8');
+
+    const eventsOnUpdate = [];
+    const ac = new AbortController();
+    let expectedOutputPath = null;
+    let expectedLogPath = null;
+
+    await assert.rejects(
+      () =>
+        executeOrchestratedRender({
+          project,
+          workspaceDir: dir,
+          signal: ac.signal,
+          binding: { edlVersion: 3, edlHash: 'abcdef0123456789' },
+          renderRunner: async ({ deliverablesDir }) => {
+            expectedOutputPath = path.join(deliverablesDir, 'rendered.mp4');
+            expectedLogPath = path.join(deliverablesDir, 'rendered.log');
+            return {
+              id: 'deliv-unpersisted',
+              name: 'rendered.mp4',
+              status: 'ready',
+              outputPath: expectedOutputPath,
+              logPath: expectedLogPath,
+              durationSeconds: 2,
+              renderElapsedSeconds: 0.2,
+              verification: []
+            };
+          },
+          outputValidator: async () => ({
+            schemaVersion: EXECUTION_SCHEMA_VERSION,
+            validatedAt: new Date().toISOString(),
+            status: 'pass',
+            checks: [{ id: 'av_duration_sync', label: 'A/V sync', status: 'pass', detail: 'delta 0.000s' }],
+            warnings: [],
+            findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+            metrics: { durationSeconds: 2 },
+            visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+          }),
+          persistDeliverable: async () => {
+            // Even if an abort arrives near persistence failure, the failure must stay honest (not masked as cancelled).
+            ac.abort();
+            throw new Error('Simulated ENOSPC during project snapshot write');
+          },
+          onUpdate: job => {
+            eventsOnUpdate.push({ status: job.status, stage: job.stage });
+          }
+        }),
+      err =>
+        err instanceof ExecutionError &&
+        err.code === 'DELIVERABLE_PERSIST_FAILED' &&
+        err.statusCode === 500 &&
+        err.details?.outputPath === expectedOutputPath &&
+        err.details?.logPath === expectedLogPath &&
+        err.details?.deliverableId === 'deliv-unpersisted'
+    );
+
+    assert.equal(eventsOnUpdate.some(e => e.status === 'completed'), false);
+    assert.equal(eventsOnUpdate[eventsOnUpdate.length - 1].status, 'failed');
+
+    const storedProject = JSON.parse(await fs.readFile(projectFile, 'utf8'));
+    assert.equal(storedProject.deliverables.length, 0);
+
+    const history = await loadExecutionHistory(dir, 'proj-persist-fail');
+    assert.equal(history.jobs.length, 1);
+    assert.equal(history.jobs[0].status, 'failed');
+    assert.equal(history.jobs[0].deliverableId, null);
+    assert.equal(history.jobs[0].outputPath, expectedOutputPath);
+    assert.equal(history.jobs[0].logPath, expectedLogPath);
+    assert.equal(history.jobs[0].validation?.status, 'pass');
+    assert.match(history.jobs[0].error, /Simulated ENOSPC/);
+
+    const audit = await readAuditEvents(dir, 'proj-persist-fail');
+    assert.equal(audit.chainValid, true);
+    assert.equal(audit.events.some(e => e.eventType === 'execution.completed'), false);
+    assert.ok(
+      audit.events.some(
+        e => e.eventType === 'execution.failed' && e.errorCode === 'DELIVERABLE_PERSIST_FAILED' && e.outcome === 'failed'
+      )
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.1: cancellation before persist skips persistence; abort during in-flight commit still reports committed deliverable', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+
+    // Case A: abort right after validation, before persistDeliverable begins
+    const projectA = makeFixtureProject({ screenPath, projectId: 'proj-cancel-before-persist' });
+    const acA = new AbortController();
+    let persistCalledA = false;
+    await assert.rejects(
+      () =>
+        executeOrchestratedRender({
+          project: projectA,
+          workspaceDir: dir,
+          signal: acA.signal,
+          renderRunner: async ({ deliverablesDir }) => ({
+            id: 'deliv-a',
+            name: 'a.mp4',
+            status: 'ready',
+            outputPath: path.join(deliverablesDir, 'a.mp4'),
+            logPath: path.join(deliverablesDir, 'a.log'),
+            durationSeconds: 2,
+            renderElapsedSeconds: 0.1,
+            verification: []
+          }),
+          outputValidator: async () => {
+            acA.abort();
+            return {
+              schemaVersion: EXECUTION_SCHEMA_VERSION,
+              validatedAt: new Date().toISOString(),
+              status: 'pass',
+              checks: [],
+              warnings: [],
+              findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+              metrics: { durationSeconds: 2 },
+              visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+            };
+          },
+          persistDeliverable: async () => {
+            persistCalledA = true;
+          }
+        }),
+      err => err instanceof ExecutionError && err.code === 'ABORTED'
+    );
+    assert.equal(persistCalledA, false);
+    const histA = await loadExecutionHistory(dir, 'proj-cancel-before-persist');
+    assert.equal(histA.jobs[0].status, 'cancelled');
+    assert.equal(histA.jobs[0].deliverableId, null);
+    const auditA = await readAuditEvents(dir, 'proj-cancel-before-persist');
+    assert.equal(auditA.events.some(e => e.eventType === 'execution.completed'), false);
+    assert.ok(auditA.events.some(e => e.eventType === 'execution.cancelled'));
+
+    // Case B: abort arrives after persistDeliverable has started and commits successfully
+    const projectB = makeFixtureProject({ screenPath, projectId: 'proj-abort-during-persist' });
+    const acB = new AbortController();
+    let committedIdB = null;
+    const resB = await executeOrchestratedRender({
+      project: projectB,
+      workspaceDir: dir,
+      signal: acB.signal,
+      renderRunner: async ({ deliverablesDir }) => ({
+        id: 'deliv-b',
+        name: 'b.mp4',
+        status: 'ready',
+        outputPath: path.join(deliverablesDir, 'b.mp4'),
+        logPath: path.join(deliverablesDir, 'b.log'),
+        durationSeconds: 2,
+        renderElapsedSeconds: 0.1,
+        verification: []
+      }),
+      outputValidator: async () => ({
+        schemaVersion: EXECUTION_SCHEMA_VERSION,
+        validatedAt: new Date().toISOString(),
+        status: 'pass',
+        checks: [],
+        warnings: [],
+        findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+        metrics: { durationSeconds: 2 },
+        visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+      }),
+      persistDeliverable: async decorated => {
+        acB.abort();
+        committedIdB = decorated.id;
+      }
+    });
+    assert.equal(committedIdB, 'deliv-b');
+    assert.equal(resB.job.status, 'completed');
+    assert.equal(resB.job.deliverableId, 'deliv-b');
+    const histB = await loadExecutionHistory(dir, 'proj-abort-during-persist');
+    assert.equal(histB.jobs[0].status, 'completed');
+    assert.equal(histB.jobs[0].deliverableId, 'deliv-b');
+    const auditB = await readAuditEvents(dir, 'proj-abort-during-persist');
+    assert.ok(auditB.events.some(e => e.eventType === 'execution.completed'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.2 A: snapshot save failure never commits deliverable, never touches active pointer, and fails execution cleanly', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const activeProject = makeFixtureProject({ screenPath, projectId: 'proj-s42-snap-fail' });
+    const snapshotFile = path.join(dir, 'proj-s42-snap-fail.json');
+    await fs.writeFile(snapshotFile, JSON.stringify(activeProject), 'utf8');
+
+    let pointerCalled = false;
+    const warnings = [];
+    const eventsOnUpdate = [];
+
+    await assert.rejects(
+      () =>
+        executeOrchestratedRender({
+          project: activeProject,
+          workspaceDir: dir,
+          binding: { edlVersion: 3, edlHash: 'abcdef0123456789' },
+          renderRunner: async ({ deliverablesDir }) => ({
+            id: 'deliv-snap-fail',
+            name: 'fail.mp4',
+            status: 'ready',
+            outputPath: path.join(deliverablesDir, 'fail.mp4'),
+            logPath: path.join(deliverablesDir, 'fail.log'),
+            durationSeconds: 2,
+            renderElapsedSeconds: 0.1,
+            verification: []
+          }),
+          outputValidator: async () => ({
+            schemaVersion: EXECUTION_SCHEMA_VERSION,
+            validatedAt: new Date().toISOString(),
+            status: 'pass',
+            checks: [],
+            warnings: [],
+            findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+            metrics: { durationSeconds: 2 },
+            visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+          }),
+          persistDeliverable: decoratedDeliverable =>
+            commitDeliverableSnapshot({
+              targetProjectId: activeProject.id,
+              decoratedDeliverable,
+              jobId: 'job-snap-fail',
+              getActiveProject: () => activeProject,
+              saveSnapshot: async () => {
+                throw new Error('Simulated snapshot EIO');
+              },
+              persistActivePointer: async () => {
+                pointerCalled = true;
+              },
+              onWarning: (_diag, msg) => warnings.push(msg)
+            }),
+          onUpdate: job => eventsOnUpdate.push(job.status)
+        }),
+      err => err instanceof ExecutionError && err.code === 'DELIVERABLE_PERSIST_FAILED' && err.statusCode === 500
+    );
+
+    assert.equal(pointerCalled, false, 'active pointer must not run if snapshot commit failed');
+    assert.equal(warnings.length, 0);
+    assert.equal(activeProject.deliverables.length, 0, 'in-memory project must remain untouched on snapshot failure');
+    assert.equal(JSON.parse(await fs.readFile(snapshotFile, 'utf8')).deliverables.length, 0);
+    assert.equal(eventsOnUpdate.includes('completed'), false);
+    assert.equal(eventsOnUpdate[eventsOnUpdate.length - 1], 'failed');
+
+    const hist = await loadExecutionHistory(dir, activeProject.id);
+    assert.equal(hist.jobs[0].status, 'failed');
+    assert.equal(hist.jobs[0].deliverableId, null);
+    assert.equal(hist.jobs[0].validation?.status, 'pass');
+    const audit = await readAuditEvents(dir, activeProject.id);
+    assert.equal(audit.events.some(e => e.eventType === 'execution.completed'), false);
+    assert.ok(audit.events.some(e => e.eventType === 'execution.failed' && e.errorCode === 'DELIVERABLE_PERSIST_FAILED'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.2 B: active-pointer failure after snapshot commit still completes, retries boundedly, passes committed snapshot, and surfaces diagnostic warning', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+
+    // Subcase B1: transient pointer failure recovered on attempt 2, receives COMMITTED snapshot (not stale pre-commit project)
+    const projB1 = makeFixtureProject({ screenPath, projectId: 'proj-s42-ptr-transient' });
+    let b1Attempts = 0;
+    let b1PointerDeliverablesCount = 0;
+    const b1Res = await commitDeliverableSnapshot({
+      targetProjectId: projB1.id,
+      decoratedDeliverable: { id: 'deliv-b1', executionJobId: 'job-b1', name: 'b1.mp4', status: 'ready' },
+      jobId: 'job-b1',
+      getActiveProject: () => projB1,
+      saveSnapshot: async snap => {
+        await fs.writeFile(path.join(dir, `${projB1.id}.json`), JSON.stringify(snap), 'utf8');
+      },
+      persistActivePointer: async snap => {
+        b1Attempts += 1;
+        b1PointerDeliverablesCount = snap.deliverables.length;
+        if (b1Attempts === 1) throw new Error('Transient EBUSY on project.json');
+      },
+      pointerMaxAttempts: 2
+    });
+    assert.equal(b1Attempts, 2);
+    assert.equal(b1PointerDeliverablesCount, 1, 'active pointer must be written with committed snapshot containing new deliverable');
+    assert.equal(b1Res.committed, true);
+    assert.equal(b1Res.activePointerUpdated, true);
+    assert.equal(b1Res.warnings.length, 0);
+
+    // Subcase B2: persistent pointer failure after snapshot commit does NOT fail execution
+    const projB2 = makeFixtureProject({ screenPath, projectId: 'proj-s42-ptr-fail' });
+    const snapshotB2 = path.join(dir, `${projB2.id}.json`);
+    const diags = [];
+    let b2Attempts = 0;
+    const runRes = await executeOrchestratedRender({
+      project: projB2,
+      workspaceDir: dir,
+      jobId: 'job-b2',
+      binding: { edlVersion: 3, edlHash: 'abcdef0123456789' },
+      renderRunner: async ({ deliverablesDir }) => ({
+        id: 'deliv-b2',
+        name: 'b2.mp4',
+        status: 'ready',
+        outputPath: path.join(deliverablesDir, 'b2.mp4'),
+        logPath: path.join(deliverablesDir, 'b2.log'),
+        durationSeconds: 2,
+        renderElapsedSeconds: 0.1,
+        verification: []
+      }),
+      outputValidator: async () => ({
+        schemaVersion: EXECUTION_SCHEMA_VERSION,
+        validatedAt: new Date().toISOString(),
+        status: 'pass',
+        checks: [],
+        warnings: [],
+        findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+        metrics: { durationSeconds: 2 },
+        visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+      }),
+      persistDeliverable: decoratedDeliverable =>
+        commitDeliverableSnapshot({
+          targetProjectId: projB2.id,
+          decoratedDeliverable,
+          jobId: 'job-b2',
+          getActiveProject: () => projB2,
+          saveSnapshot: async snap => {
+            await fs.writeFile(snapshotB2, JSON.stringify(snap), 'utf8');
+          },
+          persistActivePointer: async () => {
+            b2Attempts += 1;
+            throw new Error('Persistent EACCES on project.json');
+          },
+          pointerMaxAttempts: 2,
+          onWarning: diag => diags.push(diag)
+        })
+    });
+
+    assert.equal(b2Attempts, 2, 'pointer retry must be bounded to pointerMaxAttempts');
+    assert.equal(runRes.job.status, 'completed', 'durable snapshot commit must not be falsely marked failed');
+    assert.equal(runRes.job.deliverableId, 'deliv-b2');
+    assert.equal(projB2.deliverables.length, 1);
+    assert.equal(projB2.deliverables[0].id, 'deliv-b2');
+
+    const loadedSnap = JSON.parse(await fs.readFile(snapshotB2, 'utf8'));
+    assert.equal(loadedSnap.deliverables.length, 1);
+    assert.equal(loadedSnap.deliverables[0].id, 'deliv-b2');
+
+    assert.equal(diags.length, 1);
+    assert.equal(diags[0].code, 'ACTIVE_POINTER_UPDATE_FAILED');
+    assert.equal(diags[0].projectId, projB2.id);
+    assert.equal(diags[0].deliverableId, 'deliv-b2');
+    assert.equal(diags[0].attempts, 2);
+    assert.match(diags[0].error, /Persistent EACCES/);
+    assert.ok(runRes.job.warnings.some(w => w.includes('active-project pointer update failed') && w.includes('Persistent EACCES')));
+
+    const histB2 = await loadExecutionHistory(dir, projB2.id);
+    assert.equal(histB2.jobs[0].status, 'completed');
+    assert.equal(histB2.jobs[0].deliverableId, 'deliv-b2');
+    assert.ok(histB2.jobs[0].warnings.some(w => w.includes('active-project pointer update failed')));
+
+    const auditB2 = await readAuditEvents(dir, projB2.id);
+    assert.equal(auditB2.chainValid, true);
+    const completedEvents = auditB2.events.filter(e => e.eventType === 'execution.completed');
+    assert.equal(completedEvents.length, 1);
+    assert.match(completedEvents[0].reason, /active-project pointer update failed/);
+    assert.equal(auditB2.events.some(e => e.eventType === 'execution.failed'), false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.2 C: rendered project no longer active (including mid-snapshot switch) saves only target snapshot without altering active project or pointer', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const renderedProj = makeFixtureProject({ screenPath, projectId: 'proj-rendered' });
+    const otherActive = makeFixtureProject({ screenPath, projectId: 'proj-other-active' });
+    const renderedSnapFile = path.join(dir, 'proj-rendered.json');
+
+    let currentActive = renderedProj;
+    let pointerCalled = false;
+    let releaseSave;
+    let saveStarted;
+    const saveStartedP = new Promise(resolve => { saveStarted = resolve; });
+    const saveGate = new Promise(resolve => { releaseSave = resolve; });
+
+    const commitP = commitDeliverableSnapshot({
+      targetProjectId: renderedProj.id,
+      decoratedDeliverable: { id: 'deliv-c1', executionJobId: 'job-c1', name: 'c1.mp4', status: 'ready' },
+      jobId: 'job-c1',
+      getActiveProject: () => currentActive,
+      loadProjectById: async id => (id === renderedProj.id ? renderedProj : null),
+      saveSnapshot: async snap => {
+        saveStarted();
+        await saveGate;
+        await fs.writeFile(renderedSnapFile, JSON.stringify(snap), 'utf8');
+      },
+      persistActivePointer: async () => {
+        pointerCalled = true;
+      }
+    });
+
+    await saveStartedP;
+    // Simulate user switching active project while snapshot save is in flight
+    currentActive = otherActive;
+    releaseSave();
+
+    const res = await commitP;
+    assert.equal(res.committed, true);
+    assert.equal(res.activePointerUpdated, false);
+    assert.equal(pointerCalled, false, 'active pointer must not be touched after active project switched away');
+    assert.equal(otherActive.deliverables.length, 0, 'newly active project must not be mutated');
+    const savedRendered = JSON.parse(await fs.readFile(renderedSnapFile, 'utf8'));
+    assert.equal(savedRendered.deliverables.length, 1);
+    assert.equal(savedRendered.deliverables[0].id, 'deliv-c1');
+
+    // Also test when target project was already inactive before commit started
+    let inactivePointerCalled = false;
+    const res2 = await commitDeliverableSnapshot({
+      targetProjectId: renderedProj.id,
+      decoratedDeliverable: { id: 'deliv-c2', executionJobId: 'job-c2', name: 'c2.mp4', status: 'ready' },
+      jobId: 'job-c2',
+      getActiveProject: () => otherActive,
+      loadProjectById: async id => (id === renderedProj.id ? savedRendered : null),
+      saveSnapshot: async snap => {
+        await fs.writeFile(renderedSnapFile, JSON.stringify(snap), 'utf8');
+      },
+      persistActivePointer: async () => {
+        inactivePointerCalled = true;
+      }
+    });
+    assert.equal(res2.committed, true);
+    assert.equal(res2.activePointerUpdated, false);
+    assert.equal(inactivePointerCalled, false);
+    assert.equal(otherActive.deliverables.length, 0);
+    const savedRendered2 = JSON.parse(await fs.readFile(renderedSnapFile, 'utf8'));
+    assert.equal(savedRendered2.deliverables.length, 2);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.2 D: replaying completion/commit deduplicates deliverables, execution records, and completion audit events', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const project = makeFixtureProject({ screenPath, projectId: 'proj-s42-dedupe' });
+    const snapshotFile = path.join(dir, `${project.id}.json`);
+    let snapshotWrites = 0;
+
+    const runOnce = () =>
+      executeOrchestratedRender({
+        project,
+        workspaceDir: dir,
+        jobId: 'job-replay-1',
+        binding: { edlVersion: 3, edlHash: 'abcdef0123456789' },
+        renderRunner: async ({ deliverablesDir }) => ({
+          id: 'deliv-replay-1',
+          name: 'replay.mp4',
+          status: 'ready',
+          outputPath: path.join(deliverablesDir, 'replay.mp4'),
+          logPath: path.join(deliverablesDir, 'replay.log'),
+          durationSeconds: 2,
+          renderElapsedSeconds: 0.1,
+          verification: []
+        }),
+        outputValidator: async () => ({
+          schemaVersion: EXECUTION_SCHEMA_VERSION,
+          validatedAt: new Date().toISOString(),
+          status: 'pass',
+          checks: [],
+          warnings: [],
+          findings: { blackRegions: [], frozenSections: [], audioSilences: [] },
+          metrics: { durationSeconds: 2 },
+          visualVerification: { verified: false, status: 'not_performed', note: 'Technical only' }
+        }),
+        persistDeliverable: decoratedDeliverable =>
+          commitDeliverableSnapshot({
+            targetProjectId: project.id,
+            decoratedDeliverable,
+            jobId: 'job-replay-1',
+            getActiveProject: () => project,
+            saveSnapshot: async snap => {
+              snapshotWrites += 1;
+              await fs.writeFile(snapshotFile, JSON.stringify(snap), 'utf8');
+            },
+            persistActivePointer: async () => {}
+          })
+      });
+
+    await runOnce();
+    await runOnce();
+
+    assert.equal(snapshotWrites, 1, 'replaying an already-committed deliverable must not re-append or rewrite snapshot');
+    assert.equal(project.deliverables.length, 1);
+    const saved = JSON.parse(await fs.readFile(snapshotFile, 'utf8'));
+    assert.equal(saved.deliverables.length, 1);
+
+    const hist = await loadExecutionHistory(dir, project.id);
+    assert.equal(hist.jobs.length, 1, 'execution history must stay deduplicated by jobId');
+    assert.equal(hist.jobs[0].status, 'completed');
+
+    const audit = await readAuditEvents(dir, project.id);
+    assert.equal(audit.chainValid, true);
+    const completedEvents = audit.events.filter(e => e.eventType === 'execution.completed');
+    assert.equal(completedEvents.length, 1, 'execution.completed audit event must not duplicate on replay');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

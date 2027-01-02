@@ -14,6 +14,7 @@ import {
 } from '../syncPresentation';
 import { CATEGORY_LABELS, fmtDuration, fmtRelativeTime, isEligibleStream } from '../format';
 import { AlertIcon, CheckIcon, RefreshIcon, SyncIcon } from './Icons';
+import { PageHeader } from './PageHeader';
 
 type SynchronizationViewProps = {
   project: Project;
@@ -24,7 +25,6 @@ type SynchronizationViewProps = {
   onRunSync: (preserveManual: boolean) => Promise<void>;
   onSelectExplicitReference: (mediaId: string, streamId: string | null) => Promise<void>;
   onUpdateManualOffset: (streamId: string, payload: { offsetSeconds?: number; reset?: boolean }) => Promise<void>;
-  onBackToWorkspace: () => void;
 };
 
 const MODE_LABELS: Record<string, string> = {
@@ -53,8 +53,7 @@ export function SynchronizationView({
   syncRunning,
   onRunSync,
   onSelectExplicitReference,
-  onUpdateManualOffset,
-  onBackToWorkspace
+  onUpdateManualOffset
 }: SynchronizationViewProps) {
   const [preserveManual, setPreserveManual] = useState(true);
 
@@ -108,18 +107,11 @@ export function SynchronizationView({
 
   return (
     <div className="page-view">
-      <div className="page-header">
-        <div>
-          <span className="eyebrow">COMMON PROJECT TIMELINE</span>
-          <h1>Synchronization</h1>
-          <p className="page-subtitle">
-            Align active audio and video streams onto a shared timeline using real local evidence (timestamps, same-source pairing, and FFmpeg + FFT audio waveform correlation). Source files are never modified.
-          </p>
-        </div>
-        <div className="sync-header-actions">
-          <button type="button" className="btn btn-secondary" onClick={onBackToWorkspace}>
-            Workspace
-          </button>
+      <PageHeader
+        eyebrow="COMMON PROJECT TIMELINE"
+        title="Synchronization"
+        description="Align active audio and video streams onto a shared timeline using real local evidence (timestamps, same-source pairing, and FFmpeg + FFT audio waveform correlation). Source files are never modified."
+        actions={
           <button
             type="button"
             className="btn btn-primary"
@@ -135,8 +127,8 @@ export function SynchronizationView({
                   : 'Run synchronization'}
             </span>
           </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Reference Selection Bar */}
       <section className="sync-ref-panel" aria-label="Synchronization reference configuration">

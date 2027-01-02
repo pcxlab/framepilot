@@ -17,6 +17,7 @@ import type {
 } from './types';
 import { computeInventoryStats } from './format';
 import { Sidebar } from './components/Sidebar';
+import { PageHeader } from './components/PageHeader';
 import { ProjectsView } from './components/ProjectsView';
 import { AgentCenter } from './components/AgentCenter';
 import { MediaInventoryPanel } from './components/MediaInventoryPanel';
@@ -24,7 +25,7 @@ import { SynchronizationView } from './components/SynchronizationView';
 import { EdlView } from './components/EdlView';
 import { IntelligenceView } from './components/IntelligenceView';
 import { DeliverablesView } from './components/DeliverablesView';
-import { AlertIcon, CheckIcon, FolderIcon } from './components/Icons';
+import { AlertIcon, CheckIcon } from './components/Icons';
 import type {
   EditingIntelligenceFocusTarget,
   EdlRangeFocusTarget,
@@ -635,7 +636,6 @@ export default function App() {
             onRunSync={handleRunSync}
             onSelectExplicitReference={handleSelectExplicitReference}
             onUpdateManualOffset={handleUpdateManualOffset}
-            onBackToWorkspace={() => setView('workspace')}
           />
         ) : view === 'edl' && project ? (
           <EdlView
@@ -647,8 +647,6 @@ export default function App() {
             onGenerateEdl={handleGenerateEdl}
             onUpdateEdl={handleUpdateEdl}
             onDecideApproval={handleDecideEdlApproval}
-            onGoToSync={() => setView('sync')}
-            onGoToWorkspace={() => setView('workspace')}
             onGoToIntelligence={target => {
               if (target?.tab) setLastIntelTab(target.tab);
               setIntelFocus(target ?? { tab: lastIntelTab });
@@ -674,7 +672,6 @@ export default function App() {
               if (refreshed.agentState?.lastPlan) setPlan(refreshed.agentState.lastPlan);
               await refreshProjectsList();
             }}
-            onGoToEdl={() => setView('edl')}
             onGoToDeliverables={() => setView('deliverables')}
           />
         ) : view === 'deliverables' && project ? (
@@ -685,75 +682,63 @@ export default function App() {
             renderJob={renderJob}
             onStartRender={handleStartRender}
             onCancelRender={handleCancelRender}
-            onBackToWorkspace={() => setView('workspace')}
           />
         ) : (
           <div className="workspace-view">
-            <header className="workspace-topbar">
-              <div className="topbar-left">
-                <span className="eyebrow">PROJECT WORKSPACE</span>
-                <div className="topbar-title-row">
-                  {editingName ? (
-                    <input
-                      className="inline-title-input"
-                      value={draftName}
-                      onChange={e => setDraftName(e.target.value)}
-                      onBlur={() => void handleRenameProject()}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter') void handleRenameProject();
-                        if (e.key === 'Escape') {
-                          setDraftName(project?.name ?? '');
-                          setEditingName(false);
-                        }
-                      }}
-                      autoFocus
-                      maxLength={120}
-                    />
-                  ) : (
-                    <button
-                      type="button"
-                      className="title-edit-btn"
-                      onClick={() => {
+            <PageHeader
+              eyebrow="PROJECT WORKSPACE"
+              titleAs="custom"
+              title={
+                editingName ? (
+                  <input
+                    className="inline-title-input"
+                    value={draftName}
+                    onChange={e => setDraftName(e.target.value)}
+                    onBlur={() => void handleRenameProject()}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') void handleRenameProject();
+                      if (e.key === 'Escape') {
                         setDraftName(project?.name ?? '');
-                        setEditingName(true);
-                      }}
-                      title="Click to rename project"
-                    >
-                      <h1>{project?.name ?? 'Loading project…'}</h1>
-                    </button>
-                  )}
+                        setEditingName(false);
+                      }
+                    }}
+                    autoFocus
+                    maxLength={120}
+                  />
+                ) : (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => setView('projects')}
-                    title="Browse or create projects"
+                    className="title-edit-btn"
+                    onClick={() => {
+                      setDraftName(project?.name ?? '');
+                      setEditingName(true);
+                    }}
+                    title="Click to rename project"
                   >
-                    <FolderIcon size={14} />
-                    <span>Projects</span>
+                    <h1 className="fp-page-header-title">{project?.name ?? 'Loading project…'}</h1>
                   </button>
-                </div>
-                {project?.description && (
-                  <p className="topbar-desc">{project.description}</p>
-                )}
-              </div>
-
-              <div className="topbar-metrics">
-                <div className="top-metric">
-                  <span>FILES</span>
-                  <strong>{stats.sources}</strong>
-                </div>
-                <div className="top-metric">
-                  <span>STREAMS</span>
-                  <strong>{stats.enabledStreams}/{stats.totalStreams}</strong>
-                </div>
-                <div className="top-metric">
-                  <span>CLASSIFY</span>
-                  <strong className={stats.classificationReady ? 'text-lime' : stats.unclassifiedEnabled > 0 || stats.categoriesMissingPrimary.length > 0 ? 'text-warn' : ''}>
-                    {!stats.sources ? '—' : stats.classificationReady ? 'Ready' : stats.unclassifiedEnabled > 0 ? `${stats.unclassifiedEnabled} open` : 'No Primary'}
-                  </strong>
-                </div>
-              </div>
-            </header>
+                )
+              }
+              description={project?.description || undefined}
+              metrics={
+                <>
+                  <div className="top-metric">
+                    <span>FILES</span>
+                    <strong>{stats.sources}</strong>
+                  </div>
+                  <div className="top-metric">
+                    <span>STREAMS</span>
+                    <strong>{stats.enabledStreams}/{stats.totalStreams}</strong>
+                  </div>
+                  <div className="top-metric">
+                    <span>CLASSIFY</span>
+                    <strong className={stats.classificationReady ? 'text-lime' : stats.unclassifiedEnabled > 0 || stats.categoriesMissingPrimary.length > 0 ? 'text-warn' : ''}>
+                      {!stats.sources ? '—' : stats.classificationReady ? 'Ready' : stats.unclassifiedEnabled > 0 ? `${stats.unclassifiedEnabled} open` : 'No Primary'}
+                    </strong>
+                  </div>
+                </>
+              }
+            />
 
             {project ? (
               <div className="workspace-grid">
