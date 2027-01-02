@@ -621,3 +621,132 @@ test('Whisper language/model compatibility surfaces warnings honestly and qualif
   assert.deepEqual(pauseMis.contextDependencies, []);
   assert.equal(docMismatch.upstreamStatus.languageCompatibility.status, 'mismatch');
 });
+
+test('Stage 5.1: deliberate-pause assessment excludes noisy scene bursts, recognizes reflection/incomplete cues, preserves provenance & uncertainty', () => {
+  // 1. Rapid noisy visual burst (scroll/flicker) must NOT disguise dead air as a deliberate slide transition
+  const noisyShots = [
+    { id: 'sb-n1', timelineTimeSeconds: 10.0, score: 22 },
+    { id: 'sb-n2', timelineTimeSeconds: 10.8, score: 25 },
+    { id: 'sb-n3', timelineTimeSeconds: 11.4, score: 21 }
+  ];
+  const noisyDeadAir = assessDeliberatePause({
+    startTime: 9.8,
+    endTime: 12.2,
+    captions: [{ id: 'c-plain', text: 'Opening the preferences pane.', timelineStartSeconds: 6.5, timelineEndSeconds: 9.5 }],
+    shotBoundaries: noisyShots
+  });
+  assert.equal(noisyDeadAir.observationType, 'deliberate_pause_assessment');
+  assert.equal(noisyDeadAir.likelyDeliberate, false);
+  assert.equal(noisyDeadAir.methodClass, 'deterministic_no_signal');
+  assert.equal(noisyDeadAir.ignoredNoisySceneCount, 3);
+  assert.equal(noisyDeadAir.signals.length, 0);
+  assert.equal(noisyDeadAir.evidenceRefs.length, 0);
+  assert.equal(noisyDeadAir.confidence.level, 'uncalibrated');
+  assert.equal(noisyDeadAir.confidence.score, null);
+  assert.ok(noisyDeadAir.uncertainty.some(u => /Ignored 3 rapid visual-burst/i.test(u)));
+
+  // 2. Isolated meaningful scene change IS classified as deliberate transition beat
+  const isolatedScene = assessDeliberatePause({
+    startTime: 20.0,
+    endTime: 22.0,
+    captions: [{ id: 'c-plain2', text: 'Opening the preferences pane.', timelineStartSeconds: 17.0, timelineEndSeconds: 19.7 }],
+    shotBoundaries: [{ id: 'sb-meaningful', timelineTimeSeconds: 20.3, score: 28 }]
+  });
+  assert.equal(isolatedScene.likelyDeliberate, true);
+  assert.equal(isolatedScene.methodClass, 'deterministic');
+  assert.deepEqual(isolatedScene.evidenceRefs, ['sb-meaningful']);
+  assert.equal(isolatedScene.signals[0].kind, 'meaningful_scene_change');
+  assert.equal(isolatedScene.confidence.level, 'low');
+  assert.equal(isolatedScene.confidence.score, null);
+
+  // 3. Reflection prompt and incomplete mid-thought clause cues
+  const reflection = assessDeliberatePause({
+    startTime: 10.0,
+    endTime: 12.0,
+    captions: [{ id: 'c-ref', text: 'Take a look at the timeline.', timelineStartSeconds: 7.0, timelineEndSeconds: 9.7 }],
+    shotBoundaries: [{ id: 'sb-meaningful', timelineTimeSeconds: 10.2, score: 28 }]
+  });
+  assert.equal(reflection.likelyDeliberate, true);
+  assert.equal(reflection.methodClass, 'deterministic_pattern');
+  assert.ok(reflection.signals.some(s => s.kind === 'reflection_prompt' && s.evidenceRefId === 'c-ref'));
+  assert.ok(reflection.signals.some(s => s.kind === 'meaningful_scene_change' && s.evidenceRefId === 'sb-meaningful'));
+  assert.deepEqual(reflection.evidenceRefs, ['c-ref', 'sb-meaningful']);
+  assert.equal(reflection.confidence.level, 'medium', 'corroborating speech + visual cues earn medium confidence');
+  assert.equal(reflection.confidence.score, null);
+
+  const incomplete = assessDeliberatePause({
+    startTime: 15.0,
+    endTime: 16.5,
+    captions: [{ id: 'c-inc', text: 'We export lossless audio because', timelineStartSeconds: 12.0, timelineEndSeconds: 14.8 }]
+  });
+  assert.equal(incomplete.likelyDeliberate, true);
+  assert.equal(incomplete.signals[0].kind, 'incomplete_clause');
+  assert.equal(incomplete.evidenceRefs[0], 'c-inc');
+  assert.equal(incomplete.confidence.level, 'low');
+
+  const trailingEllipsis = assessDeliberatePause({
+    startTime: 18.0,
+    endTime: 19.5,
+    captions: [{ id: 'c-ell', text: 'Now wait for the render...', timelineStartSeconds: 15.0, timelineEndSeconds: 17.8 }]
+  });
+  assert.equal(trailingEllipsis.likelyDeliberate, true);
+  assert.equal(trailingEllipsis.signals[0].kind, 'incomplete_clause');
+
+  // 4. Missing modalities report honest uncertainty without fabricating observations
+  const missingModalities = assessDeliberatePause({ startTime: 5.0, endTime: 7.0 });
+  assert.equal(missingModalities.likelyDeliberate, false);
+  assert.ok(missingModalities.uncertainty.some(u => /No transcript captions/i.test(u)));
+  assert.ok(missingModalities.uncertainty.some(u => /No visual shot boundaries/i.test(u)));
+
+  // 5. Missing timeline coordinate returns safe uncalibrated result
+  const unmapped = assessDeliberatePause({ startTime: null, endTime: null });
+  assert.equal(unmapped.likelyDeliberate, false);
+  assert.equal(unmapped.confidence.level, 'uncalibrated');
+});
+
+test('Stage 5.1: detectNoisySceneBursts respects EDL trims and recommendation engine keeps approved EDL immutable', async () => {
+  const project = makeProject({ id: 's51-rec', duration: 30, sourceIn: 5, sourceOut: 30 });
+  const edlBefore = JSON.stringify(project.edl);
+
+  // Two shot boundaries inside the EDL trim (src 10, 10.6 -> tl 5, 5.6) plus one trimmed-out (src 1.0)
+  // must NOT form a 3-event burst inside the active EDL timeline.
+  const trimSafeShots = [
+    { id: 'sb-out', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 1.0, score: 25 },
+    { id: 'sb-in1', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 10.0, score: 25 },
+    { id: 'sb-in2', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 10.6, score: 25 }
+  ];
+  const burstSet = detectNoisySceneBursts(trimSafeShots, { project });
+  assert.equal(burstSet.size, 0, 'trimmed-out shot boundary must not pollute active-timeline burst detection');
+
+  // Full recommendation engine run: noisy burst dead air vs reflection-prompt deliberate pause
+  const understanding = makeUnderstanding('s51-rec', {
+    audioEvents: [
+      { id: 'sp-1', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 5, sourceEndSeconds: 10, durationSeconds: 5, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-noisy', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 10, sourceEndSeconds: 12.5, durationSeconds: 2.5, method: 'ffmpeg-silencedetect' },
+      { id: 'sp-2', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 12.5, sourceEndSeconds: 18, durationSeconds: 5.5, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-reflect', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 18, sourceEndSeconds: 20.5, durationSeconds: 2.5, method: 'ffmpeg-silencedetect' }
+    ],
+    captions: [
+      { id: 'c1', sourceId: 'm1', streamId: 'a1', text: 'Opening the panel.', sourceStartSeconds: 5, sourceEndSeconds: 9.8 },
+      { id: 'c2', sourceId: 'm1', streamId: 'a1', text: 'Take a look at this chart.', sourceStartSeconds: 12.5, sourceEndSeconds: 17.8 }
+    ],
+    shotBoundaries: [
+      { id: 'sb-b1', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 10.3, score: 24 },
+      { id: 'sb-b2', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 11.0, score: 24 },
+      { id: 'sb-b3', sourceId: 'm1', streamId: 'v1', sourceTimeSeconds: 11.8, score: 24 }
+    ]
+  });
+
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const noisyRec = doc.recommendations.find(r => r.evidence.some(e => e.refId === 'p-noisy'));
+  const reflectRec = doc.recommendations.find(r => r.evidence.some(e => e.refId === 'p-reflect'));
+  assert.ok(noisyRec && reflectRec);
+  assert.equal(noisyRec.deliberatePause.likelyDeliberate, false);
+  assert.equal(noisyRec.deliberatePause.ignoredNoisySceneCount, 3);
+  assert.equal(reflectRec.deliberatePause.likelyDeliberate, true);
+  assert.equal(reflectRec.findingKind, 'requires_review');
+  assert.ok(reflectRec.deliberatePause.evidenceRefs.includes('c2'));
+  assert.ok(noisyRec.ranking.priorityIndex > reflectRec.ranking.priorityIndex);
+  assert.equal(JSON.stringify(project.edl), edlBefore, 'approved EDL must remain strictly immutable');
+  assert.equal(doc.recommendations.every(r => r.autoApply === false), true);
+});

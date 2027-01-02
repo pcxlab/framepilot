@@ -127,6 +127,7 @@ import {
   commitDeliverableSnapshot,
   executeOrchestratedRender,
   loadExecutionHistory,
+  reconcileActiveProjectWithSnapshot,
   reconcileInterruptedExecutions,
   validateExecutionRequest
 } from './execution-orchestrator.mjs';
@@ -188,8 +189,44 @@ const maxUploadBytes = (() => {
 
 await fs.mkdir(projectsDir, { recursive: true });
 await cleanupStaleTempFiles(workspace);
-let project = await loadActiveProject();
-await saveProjectSnapshot(project);
+const loadedActive = await loadActiveProject();
+const existingSnapshotRaw = await fs
+  .readFile(path.join(projectsDir, `${loadedActive.id}.json`), 'utf8')
+  .catch(() => null);
+let existingSnapshot = null;
+if (existingSnapshotRaw) {
+  try {
+    existingSnapshot = normalizeProject(JSON.parse(existingSnapshotRaw));
+  } catch {
+    existingSnapshot = null;
+  }
+}
+const reconciledStartup = reconcileActiveProjectWithSnapshot(loadedActive, existingSnapshot);
+let project = reconciledStartup.project;
+if (reconciledStartup.reconciledFromSnapshot) {
+  console.warn(
+    JSON.stringify({
+      level: 'warn',
+      event: 'startup.active_pointer_reconciled',
+      projectId: project.id,
+      pointerUpdatedAt: loadedActive.updatedAt ?? null,
+      snapshotUpdatedAt: existingSnapshot?.updatedAt ?? null,
+      recoveredDeliverableCount: Array.isArray(project.deliverables) ? project.deliverables.length : 0
+    })
+  );
+  await persistActivePointer(project).catch(err => {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'startup.active_pointer_repair_failed',
+        projectId: project.id,
+        error: err?.message ?? String(err)
+      })
+    );
+  });
+} else if (reconciledStartup.shouldSaveSnapshot) {
+  await saveProjectSnapshot(project);
+}
 // Safe startup recovery: only reconciles projects that actually have executions.json (never writes to untouched projects)
 if (existsSync(path.join(workspace, project.id, 'executions.json'))) {
   await reconcileInterruptedExecutions(workspace, project.id, { source: 'startup-recovery' }).catch(() => {});

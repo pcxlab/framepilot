@@ -1065,6 +1065,30 @@ function finalizeValidation({ checks, warnings, findings, metrics }) {
 }
 
 /**
+ * Reconciles a loaded active-pointer project against its project-specific snapshot.
+ * Prevents a lagging active pointer (e.g. after ACTIVE_POINTER_UPDATE_FAILED + restart)
+ * from clobbering a newer durably committed project snapshot.
+ */
+export function reconcileActiveProjectWithSnapshot(activeProject, snapshot) {
+  if (!activeProject || !snapshot || snapshot.id !== activeProject.id) {
+    return { project: activeProject, reconciledFromSnapshot: false, shouldSaveSnapshot: true };
+  }
+  const activeTs = Date.parse(activeProject.updatedAt || activeProject.createdAt || '');
+  const snapTs = Date.parse(snapshot.updatedAt || snapshot.createdAt || '');
+  const activeDelivs = Array.isArray(activeProject.deliverables) ? activeProject.deliverables.length : 0;
+  const snapDelivs = Array.isArray(snapshot.deliverables) ? snapshot.deliverables.length : 0;
+  const snapshotIsNewer =
+    Number.isFinite(snapTs) && (!Number.isFinite(activeTs) || snapTs > activeTs);
+  const sameTsWithMoreDeliverables =
+    Number.isFinite(snapTs) && Number.isFinite(activeTs) && snapTs === activeTs && snapDelivs > activeDelivs;
+
+  if (snapshotIsNewer || sameTsWithMoreDeliverables) {
+    return { project: snapshot, reconciledFromSnapshot: true, shouldSaveSnapshot: false };
+  }
+  return { project: activeProject, reconciledFromSnapshot: false, shouldSaveSnapshot: true };
+}
+
+/**
  * Durable commit boundary for a rendered deliverable.
  * - Deduplicates by deliverable id / executionJobId so retries cannot create duplicates.
  * - Commits the target project snapshot FIRST; failures throw BEFORE mutating in-memory state.

@@ -173,6 +173,13 @@ const RECAP_PATTERNS = [
   /\b(to recap|in summary|to summarize|as a reminder|remember that|quick recap|wrapping up|key takeaway|again,|once again|let's review|just to confirm)\b/i
 ];
 
+const REFLECTION_PAUSE_PATTERNS = [
+  /\b(take a (?:look|moment|second)|notice how|let'?s see what happens|give it a (?:second|moment)|wait for (?:it|this)|read through this|pause here|watch what happens)\b/i
+];
+
+const INCOMPLETE_CLAUSE_PATTERN =
+  /(\.\.\.|…|—)\s*$|(?:\b(?:because|although|unless|since|while|if|so that|for example|such as|including|and|but|or|then|so)\s*[,;:]?\s*)$/i;
+
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'this', 'with', 'you', 'your', 'are', 'was', 'were',
   'have', 'has', 'had', 'not', 'but', 'from', 'they', 'will', 'would', 'can', 'could',
@@ -461,49 +468,189 @@ export function detectContextDependencies({ startTime, endTime, captions = [], p
 
 /**
  * Classifies whether a pause appears potentially deliberate (after a question,
- * recap/conclusion cue, or major scene change) rather than plain dead air.
+ * recap/conclusion cue, reflection prompt, incomplete mid-thought clause, or
+ * non-noisy meaningful scene change) rather than plain dead air.
+ *
+ * Returns backward-compatible `{ likelyDeliberate, reasons }` plus provider-neutral
+ * structured observation metadata (`observationType`, `methodClass`, `signals`,
+ * `evidenceRefs`, `ignoredNoisySceneCount`, `confidence`, `uncertainty`).
+ * Strictly local and deterministic — never claims LLM comprehension.
  */
-export function assessDeliberatePause({ startTime, endTime, captions = [], shotBoundaries = [], project = null }) {
+export function assessDeliberatePause({
+  startTime,
+  endTime,
+  captions = [],
+  shotBoundaries = [],
+  noisyBurstIds = null,
+  project = null
+}) {
   const reasons = [];
-  if (startTime == null) return { likelyDeliberate: false, reasons };
+  const signals = [];
+  const evidenceRefs = [];
+  const uncertainty = [];
+  const addRef = id => {
+    if (id && !evidenceRefs.includes(id)) evidenceRefs.push(id);
+  };
 
-  const prevCaps = captions
+  if (startTime == null) {
+    return {
+      observationType: 'deliberate_pause_assessment',
+      methodClass: 'deterministic_no_signal',
+      likelyDeliberate: false,
+      reasons,
+      signals,
+      evidenceRefs,
+      ignoredNoisySceneCount: 0,
+      confidence: { level: 'uncalibrated', score: null, basis: 'missing-timeline-coordinate' },
+      uncertainty: ['Missing timeline start timestamp; cannot evaluate surrounding context.']
+    };
+  }
+
+  const hasCaptions = Array.isArray(captions) && captions.length > 0;
+  const hasShots = Array.isArray(shotBoundaries) && shotBoundaries.length > 0;
+  if (!hasCaptions) {
+    uncertainty.push('No transcript captions available for speech-context pause evaluation.');
+  }
+  if (!hasShots) {
+    uncertainty.push('No visual shot boundaries available to check for transition beats.');
+  }
+
+  const prevCaps = (captions ?? [])
     .map(c => {
       const span = resolveEvidenceInterval(c, { project, kind: 'interval' });
       return {
+        id: c.id ?? null,
         text: String(c.text ?? '').trim(),
         start: span?.start ?? null,
         end: span?.end ?? null
       };
     })
-    .filter(c => c.end != null && c.end <= startTime + 0.25 && startTime - c.end <= 1.2)
+    .filter(c => c.text && c.end != null && c.end <= startTime + 0.25 && startTime - c.end <= 1.2)
     .sort((a, b) => b.end - a.end);
 
   if (prevCaps.length > 0) {
-    const prev = prevCaps[0].text;
+    const prevCap = prevCaps[0];
+    const prev = prevCap.text;
+    const excerpt = prev.slice(0, 120);
     if (/\?\s*$/.test(prev)) {
       reasons.push('Immediately follows a spoken question (may be deliberate reflection pause).');
+      signals.push({
+        kind: 'spoken_question',
+        basis: 'deterministic_pattern',
+        evidenceRefId: prevCap.id,
+        timelineStartSeconds: prevCap.start != null ? roundSec(prevCap.start) : null,
+        timelineEndSeconds: prevCap.end != null ? roundSec(prevCap.end) : null,
+        excerpt
+      });
+      addRef(prevCap.id);
     }
     if (RECAP_PATTERNS.some(r => r.test(prev))) {
       reasons.push('Follows a recap or conclusion cue (may give viewers time to absorb summary).');
+      signals.push({
+        kind: 'recap_cue',
+        basis: 'deterministic_pattern',
+        evidenceRefId: prevCap.id,
+        timelineStartSeconds: prevCap.start != null ? roundSec(prevCap.start) : null,
+        timelineEndSeconds: prevCap.end != null ? roundSec(prevCap.end) : null,
+        excerpt
+      });
+      addRef(prevCap.id);
+    }
+    if (REFLECTION_PAUSE_PATTERNS.some(r => r.test(prev))) {
+      reasons.push('Follows a viewer-attention or reflection prompt (pause may let viewers inspect the screen).');
+      signals.push({
+        kind: 'reflection_prompt',
+        basis: 'deterministic_pattern',
+        evidenceRefId: prevCap.id,
+        timelineStartSeconds: prevCap.start != null ? roundSec(prevCap.start) : null,
+        timelineEndSeconds: prevCap.end != null ? roundSec(prevCap.end) : null,
+        excerpt
+      });
+      addRef(prevCap.id);
+    }
+    if (!/\?\s*$/.test(prev) && INCOMPLETE_CLAUSE_PATTERN.test(prev)) {
+      reasons.push('Follows an incomplete or trailing mid-thought clause (trimming risks jarring phrasing).');
+      signals.push({
+        kind: 'incomplete_clause',
+        basis: 'deterministic_pattern',
+        evidenceRefId: prevCap.id,
+        timelineStartSeconds: prevCap.start != null ? roundSec(prevCap.start) : null,
+        timelineEndSeconds: prevCap.end != null ? roundSec(prevCap.end) : null,
+        excerpt
+      });
+      addRef(prevCap.id);
     }
   }
 
-  const nearScene = shotBoundaries.some(sb => {
+  const resolvedNoisyIds =
+    noisyBurstIds instanceof Set
+      ? noisyBurstIds
+      : hasShots
+        ? detectNoisySceneBursts(shotBoundaries, { project })
+        : new Set();
+
+  let ignoredNoisySceneCount = 0;
+  let meaningfulSceneHit = null;
+  for (const sb of shotBoundaries ?? []) {
     const span = resolveEvidenceInterval(sb, { project, kind: 'point' });
     const t = span?.start ?? null;
     const minScore = Number.isFinite(sb?.parameters?.sceneThreshold)
       ? sb.parameters.sceneThreshold
       : DEFAULT_VISUAL_PARAMS.sceneThreshold;
-    return t != null && t >= startTime - 0.5 && t <= (endTime ?? startTime) + 0.5 && (sb.score == null || sb.score >= minScore);
-  });
-  if (nearScene) {
-    reasons.push('Coincides with a visual scene change (may cover a slide/transition beat).');
+    const isNear = t != null && t >= startTime - 0.5 && t <= (endTime ?? startTime) + 0.5;
+    if (!isNear || (sb.score != null && sb.score < minScore)) continue;
+    if (sb.id && resolvedNoisyIds.has(sb.id)) {
+      ignoredNoisySceneCount += 1;
+      continue;
+    }
+    if (!meaningfulSceneHit) {
+      meaningfulSceneHit = { sb, time: t };
+    }
   }
 
+  if (meaningfulSceneHit) {
+    reasons.push('Coincides with a visual scene change (may cover a slide/transition beat).');
+    signals.push({
+      kind: 'meaningful_scene_change',
+      basis: 'deterministic',
+      evidenceRefId: meaningfulSceneHit.sb.id ?? null,
+      timelineStartSeconds: roundSec(meaningfulSceneHit.time),
+      timelineEndSeconds: roundSec(meaningfulSceneHit.time),
+      score: meaningfulSceneHit.sb.score ?? null
+    });
+    addRef(meaningfulSceneHit.sb.id ?? null);
+  }
+  if (ignoredNoisySceneCount > 0) {
+    uncertainty.push(
+      `Ignored ${ignoredNoisySceneCount} rapid visual-burst scene event(s) near this pause (likely scroll/animation churn, not a transition beat).`
+    );
+  }
+
+  const hasSpeechCue = signals.some(s => s.basis === 'deterministic_pattern');
+  const hasVisualCue = signals.some(s => s.kind === 'meaningful_scene_change');
+  const methodClass = hasSpeechCue
+    ? 'deterministic_pattern'
+    : hasVisualCue
+      ? 'deterministic'
+      : 'deterministic_no_signal';
+
+  const confidence =
+    signals.length >= 2 || (hasSpeechCue && hasVisualCue)
+      ? { level: 'medium', score: null, basis: 'multiple-local-context-signals' }
+      : signals.length === 1
+        ? { level: 'low', score: null, basis: `single-local-signal:${signals[0].kind}` }
+        : { level: 'uncalibrated', score: null, basis: 'no-deliberate-pause-signal' };
+
   return {
+    observationType: 'deliberate_pause_assessment',
+    methodClass,
     likelyDeliberate: reasons.length > 0,
-    reasons
+    reasons,
+    signals,
+    evidenceRefs,
+    ignoredNoisySceneCount,
+    confidence,
+    uncertainty
   };
 }
 
@@ -619,13 +766,19 @@ export function detectRepetitionAndRecaps(
  * Identifies rapid bursts of scene changes (e.g., scrolling, animations, cursor flicker)
  * so noisy visual churn is distinguished from meaningful section transitions.
  */
-export function detectNoisySceneBursts(shotBoundaries = [], { windowSeconds = 3.0, minBurstCount = 3 } = {}) {
+export function detectNoisySceneBursts(shotBoundaries = [], { windowSeconds = 3.0, minBurstCount = 3, project = null } = {}) {
   const noisyIds = new Set();
   const points = shotBoundaries
-    .map(sb => ({
-      id: sb.id,
-      time: toFiniteOrNull(sb.timelineTimeSeconds ?? sb.sourceTimeSeconds)
-    }))
+    .map(sb => {
+      if (project?.edl?.segments?.length) {
+        const span = resolveEvidenceInterval(sb, { project, kind: 'point' });
+        return { id: sb.id, time: span?.start ?? null };
+      }
+      return {
+        id: sb.id,
+        time: toFiniteOrNull(sb.timelineTimeSeconds ?? sb.sourceTimeSeconds)
+      };
+    })
     .filter(p => p.id && p.time != null)
     .sort((a, b) => a.time - b.time);
 

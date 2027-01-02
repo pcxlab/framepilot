@@ -16,6 +16,7 @@ import {
   executeOrchestratedRender,
   findUnsupportedOperations,
   loadExecutionHistory,
+  reconcileActiveProjectWithSnapshot,
   validateExecutionRequest,
   validateRenderedOutputQuality
 } from '../server/execution-orchestrator.mjs';
@@ -1149,6 +1150,188 @@ test('Stage 4.2 D: replaying completion/commit deduplicates deliverables, execut
     const completedEvents = audit.events.filter(e => e.eventType === 'execution.completed');
     assert.equal(completedEvents.length, 1, 'execution.completed audit event must not duplicate on replay');
   } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.3 D: real validation rejects missing, empty, and unreadable outputs and blocks deliverable commit', async () => {
+  const dir = await createTempDir();
+  try {
+    const screenPath = path.join(dir, 'screen.mp4');
+    await fs.writeFile(screenPath, 'dummy');
+    const project = makeFixtureProject({ screenPath, projectId: 'proj-s43-bad-outputs' });
+    const plan = buildExecutionPlan(project, {});
+
+    const missingPath = path.join(dir, 'does-not-exist.mp4');
+    const missingVal = await validateRenderedOutputQuality({ outputPath: missingPath, plan });
+    assert.equal(missingVal.status, 'fail');
+    assert.equal(missingVal.checks[0].id, 'file_exists');
+    assert.equal(missingVal.checks[0].status, 'fail');
+
+    const emptyPath = path.join(dir, 'empty.mp4');
+    await fs.writeFile(emptyPath, '');
+    const emptyVal = await validateRenderedOutputQuality({ outputPath: emptyPath, plan });
+    assert.equal(emptyVal.status, 'fail');
+    assert.equal(emptyVal.metrics.sizeBytes, 0);
+
+    const corruptPath = path.join(dir, 'corrupt.mp4');
+    await fs.writeFile(corruptPath, 'NOT_A_VALID_MP4_CONTAINER_BYTES_12345');
+    const corruptVal = await validateRenderedOutputQuality({ outputPath: corruptPath, plan });
+    assert.equal(corruptVal.status, 'fail');
+    assert.ok(corruptVal.checks.some(c => c.id === 'ffprobe_readable' && c.status === 'fail'));
+
+    // Full orchestrator path must block commit and leave deliverables empty
+    let persistCalled = false;
+    await assert.rejects(
+      () =>
+        executeOrchestratedRender({
+          project,
+          workspaceDir: dir,
+          renderRunner: async () => ({
+            id: 'deliv-corrupt',
+            name: 'corrupt.mp4',
+            status: 'ready',
+            outputPath: corruptPath,
+            logPath: path.join(dir, 'corrupt.log'),
+            durationSeconds: 2,
+            renderElapsedSeconds: 0.1
+          }),
+          persistDeliverable: async () => {
+            persistCalled = true;
+          }
+        }),
+      err => err instanceof ExecutionError && err.code === 'OUTPUT_VALIDATION_FAILED' && err.statusCode === 422
+    );
+    assert.equal(persistCalled, false);
+    const hist = await loadExecutionHistory(dir, project.id);
+    assert.equal(hist.jobs[0].status, 'failed');
+    assert.equal(hist.jobs[0].deliverableId, null);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 4.3 F: reconcileActiveProjectWithSnapshot recovers newer snapshot without resurrecting deleted deliverables', () => {
+  const olderPointer = {
+    id: 'p1',
+    updatedAt: '2027-01-02T10:00:00.000Z',
+    deliverables: []
+  };
+  const newerSnapshot = {
+    id: 'p1',
+    updatedAt: '2027-01-02T10:00:05.000Z',
+    deliverables: [{ id: 'deliv-1', name: 'out.mp4', status: 'ready' }]
+  };
+  const recovered = reconcileActiveProjectWithSnapshot(olderPointer, newerSnapshot);
+  assert.equal(recovered.reconciledFromSnapshot, true);
+  assert.equal(recovered.shouldSaveSnapshot, false);
+  assert.equal(recovered.project.deliverables.length, 1);
+  assert.equal(recovered.project.deliverables[0].id, 'deliv-1');
+
+  // If pointer is strictly newer (e.g. deliverable deleted later), pointer wins
+  const newerPointerDeleted = {
+    id: 'p1',
+    updatedAt: '2027-01-02T10:01:00.000Z',
+    deliverables: []
+  };
+  const keptPointer = reconcileActiveProjectWithSnapshot(newerPointerDeleted, newerSnapshot);
+  assert.equal(keptPointer.reconciledFromSnapshot, false);
+  assert.equal(keptPointer.shouldSaveSnapshot, true);
+  assert.equal(keptPointer.project.deliverables.length, 0);
+
+  // Same timestamp but snapshot has more deliverables -> recover snapshot
+  const sameTsPointer = { id: 'p1', updatedAt: '2027-01-02T10:00:05.000Z', deliverables: [] };
+  const sameTs = reconcileActiveProjectWithSnapshot(sameTsPointer, newerSnapshot);
+  assert.equal(sameTs.reconciledFromSnapshot, true);
+  assert.equal(sameTs.project.deliverables.length, 1);
+
+  // Mismatched project id or missing snapshot -> keep active pointer
+  const mismatch = reconcileActiveProjectWithSnapshot(olderPointer, { ...newerSnapshot, id: 'p2' });
+  assert.equal(mismatch.reconciledFromSnapshot, false);
+  assert.equal(mismatch.shouldSaveSnapshot, true);
+  const missing = reconcileActiveProjectWithSnapshot(olderPointer, null);
+  assert.equal(missing.reconciledFromSnapshot, false);
+  assert.equal(missing.shouldSaveSnapshot, true);
+});
+
+test('Stage 4.3 F (restart simulation): server startup recovers committed deliverable when active pointer lags behind snapshot', async () => {
+  const dir = await createTempDir();
+  const wsDir = path.join(dir, 'workspace');
+  const projectsDir = path.join(wsDir, 'projects');
+  await fs.mkdir(projectsDir, { recursive: true });
+
+  const projectId = 'proj-restart-lag';
+  const stalePointer = {
+    id: projectId,
+    name: 'Restart Recovery Test',
+    description: '',
+    createdAt: '2027-01-02T10:00:00.000Z',
+    updatedAt: '2027-01-02T10:00:00.000Z',
+    media: [],
+    deliverables: []
+  };
+  const committedSnapshot = {
+    ...stalePointer,
+    updatedAt: '2027-01-02T10:00:05.000Z',
+    deliverables: [
+      {
+        id: 'deliv-restart-1',
+        executionJobId: 'job-restart-1',
+        name: 'restart-out.mp4',
+        status: 'ready',
+        createdAt: '2027-01-02T10:00:05.000Z',
+        durationSeconds: 2,
+        validationStatus: 'pass'
+      }
+    ]
+  };
+  const pointerFile = path.join(wsDir, 'project.json');
+  const snapshotFile = path.join(projectsDir, `${projectId}.json`);
+  await fs.writeFile(pointerFile, JSON.stringify(stalePointer, null, 2), 'utf8');
+  await fs.writeFile(snapshotFile, JSON.stringify(committedSnapshot, null, 2), 'utf8');
+
+  const testPort = 44291;
+  const serverProc = spawn(process.execPath, [path.resolve('server/index.mjs')], {
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {
+      ...process.env,
+      PORT: String(testPort),
+      FRAMEPILOT_TEST_MODE: '1',
+      FRAMEPILOT_WORKSPACE_DIR: wsDir
+    }
+  });
+
+  try {
+    const deadline = Date.now() + 15000;
+    let loaded = null;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${testPort}/api/project`);
+        if (res.ok) {
+          loaded = await res.json();
+          break;
+        }
+      } catch {
+        // retry until listening
+      }
+      await new Promise(r => setTimeout(r, 150));
+    }
+    assert.ok(loaded, 'restarted server must become ready');
+    assert.equal(loaded.id, projectId);
+    assert.equal(loaded.deliverables.length, 1, 'committed deliverable must be recovered on restart');
+    assert.equal(loaded.deliverables[0].id, 'deliv-restart-1');
+
+    const snapshotAfter = JSON.parse(await fs.readFile(snapshotFile, 'utf8'));
+    assert.equal(snapshotAfter.deliverables.length, 1, 'project snapshot must not be clobbered by lagging pointer');
+    assert.equal(snapshotAfter.deliverables[0].id, 'deliv-restart-1');
+
+    const pointerAfter = JSON.parse(await fs.readFile(pointerFile, 'utf8'));
+    assert.equal(pointerAfter.deliverables.length, 1, 'lagging active pointer must be repaired on startup');
+    assert.equal(pointerAfter.deliverables[0].id, 'deliv-restart-1');
+  } finally {
+    serverProc.kill();
+    await new Promise(resolve => serverProc.once('close', resolve));
     await fs.rm(dir, { recursive: true, force: true });
   }
 });

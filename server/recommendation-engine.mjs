@@ -179,7 +179,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
       const speechEvents = (understanding.audioEvents ?? []).filter(e => e.eventType === 'speech');
       const captions = understanding.captions ?? [];
       const shots = understanding.shotBoundaries ?? [];
-      const noisyBurstIds = detectNoisySceneBursts(shots);
+      const noisyBurstIds = detectNoisySceneBursts(shots, { project });
       const languageCompatibility =
         intelligence?.transcription?.languageCompatibility ??
         (intelligence?.model?.file
@@ -340,6 +340,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
           endTime: tlEnd,
           captions: semanticCaptions,
           shotBoundaries: shots,
+          noisyBurstIds,
           project
         });
         const extraLangRisks =
@@ -376,7 +377,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
           startTime: tlStart,
           endTime: tlEnd,
           rationale: deliberatePause.likelyDeliberate
-            ? 'Pause follows a question, recap cue, or scene transition; retain if it aids comprehension.'
+            ? 'Pause follows a question, recap/reflection prompt, incomplete clause, or meaningful scene transition; retain if it aids comprehension.'
             : isLong
               ? 'Long silent intervals can stall tutorial pacing; trim only the safe interior window after verification.'
               : 'Multiple moderate pauses may reduce flow depending on speaking style.',
