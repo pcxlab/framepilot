@@ -180,6 +180,18 @@ const REFLECTION_PAUSE_PATTERNS = [
 const INCOMPLETE_CLAUSE_PATTERN =
   /(\.\.\.|…|—)\s*$|(?:\b(?:because|although|unless|since|while|if|so that|for example|such as|including|and|but|or|then|so)\s*[,;:]?\s*)$/i;
 
+const SETUP_LEAD_PATTERN =
+  /\b(for example|here(?:'s| is) (?:how|why|what)|let(?:'s| us) (?:see|check|look at))\b/i;
+
+const EXPLICIT_BACKWARD_REF_PATTERN =
+  /\b(the previous (?:one|step|section|example)|as shown (?:here|above)|earlier step|mentioned (?:above|earlier))\b/i;
+
+const WEAK_BACKWARD_REF_PATTERN =
+  /\b(this|that|it|these|those|they)\b/i;
+
+const VISUAL_DEMO_REF_PATTERN =
+  /\b(as (?:you can see|shown)|look at|on (?:the )?screen|right here|click (?:here|this|that|next)|notice)\b/i;
+
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'this', 'with', 'you', 'your', 'are', 'was', 'were',
   'have', 'has', 'had', 'not', 'but', 'from', 'they', 'will', 'would', 'can', 'could',
@@ -427,9 +439,285 @@ export function computeSafeTrimWindow({
 }
 
 /**
- * Detects context-dependency markers in transcript segments near a timeline interval.
+ * Detects bounded, deterministic context-dependency links across adjacent transcript/caption
+ * spans using canonical timeline mapping. Never infers arbitrary semantics or calls an LLM.
+ *
+ * Returns `{ dependencies, uncertainty }` where each dependency distinguishes:
+ * - `dependencyStatus: 'supported'` (explicit structural/relational evidence)
+ * - `dependencyStatus: 'possible'` (weak/ambiguous evidence — must not over-protect edits)
  */
-export function detectContextDependencies({ startTime, endTime, captions = [], project = null, lookaroundSeconds = 3.0 }) {
+export function detectAdjacentSpanDependencies({
+  captions = [],
+  shotBoundaries = [],
+  noisyBurstIds = null,
+  project = null,
+  maxGapSeconds = 2.0,
+  startTime = null,
+  endTime = null,
+  lookaroundSeconds = 3.0
+} = {}) {
+  const dependencies = [];
+  const uncertainty = [];
+  if (!Array.isArray(captions) || captions.length < 2) {
+    if (!Array.isArray(captions) || captions.length === 0) {
+      uncertainty.push('No transcript captions available for adjacent-span dependency linking.');
+    }
+    return { dependencies, uncertainty };
+  }
+
+  let skippedUnmapped = 0;
+  let skippedMissingText = 0;
+  let missingIdCount = 0;
+
+  const resolved = [];
+  for (const cap of captions) {
+    if (!cap || typeof cap !== 'object') continue;
+    const text = String(cap.text ?? '').trim();
+    if (!text) {
+      skippedMissingText += 1;
+      continue;
+    }
+    const span = resolveEvidenceInterval(cap, { project, kind: 'interval' });
+    if (!span || span.start == null || span.end == null || span.end < span.start) {
+      skippedUnmapped += 1;
+      continue;
+    }
+    const hasId = typeof cap.id === 'string' && cap.id.trim().length > 0;
+    if (!hasId) missingIdCount += 1;
+    resolved.push({
+      id: hasId ? cap.id.trim() : null,
+      text,
+      start: span.start,
+      end: span.end,
+      mappingStatus: span.mappingStatus ?? null
+    });
+  }
+
+  if (skippedMissingText > 0) {
+    uncertainty.push(`Skipped ${skippedMissingText} caption span(s) with missing text.`);
+  }
+  if (skippedUnmapped > 0) {
+    uncertainty.push(`Skipped ${skippedUnmapped} caption span(s) without valid timeline mapping.`);
+  }
+  if (missingIdCount > 0) {
+    uncertainty.push(`${missingIdCount} caption span(s) lacked explicit span IDs; fallback timestamp keys were used.`);
+  }
+
+  // Sort canonically by timeline interval (never trust raw input array order).
+  resolved.sort((a, b) =>
+    a.start - b.start ||
+    a.end - b.end ||
+    String(a.id ?? '').localeCompare(String(b.id ?? '')) ||
+    a.text.localeCompare(b.text)
+  );
+
+  const hasShots = Array.isArray(shotBoundaries) && shotBoundaries.length > 0;
+  const resolvedNoisyIds =
+    noisyBurstIds instanceof Set
+      ? noisyBurstIds
+      : hasShots
+        ? detectNoisySceneBursts(shotBoundaries, { project })
+        : new Set();
+
+  const findMeaningfulShotNear = (sStart, sEnd) => {
+    if (!hasShots) return null;
+    for (const sb of shotBoundaries) {
+      if (sb?.id && resolvedNoisyIds.has(sb.id)) continue;
+      const span = resolveEvidenceInterval(sb, { project, kind: 'point' });
+      const t = span?.start ?? null;
+      const minScore = Number.isFinite(sb?.parameters?.sceneThreshold)
+        ? sb.parameters.sceneThreshold
+        : DEFAULT_VISUAL_PARAMS.sceneThreshold;
+      if (t != null && t >= sStart - 0.5 && t <= sEnd + 0.5 && (sb.score == null || sb.score >= minScore)) {
+        return { id: sb.id ?? null, time: t, score: sb.score ?? null };
+      }
+    }
+    return null;
+  };
+
+  const winStart = startTime != null ? Math.max(0, startTime - lookaroundSeconds) : null;
+  const winEnd = startTime != null ? (endTime ?? startTime) + lookaroundSeconds : null;
+
+  const seen = new Set();
+  const pushDep = ({ kind, status, label, matchedText, sourceSpan, dependentSpan, confidence, extraRefs = [], itemUncertainty = [] }) => {
+    const depStart = roundSec(Math.min(sourceSpan.start, dependentSpan.start));
+    const depEnd = roundSec(Math.max(sourceSpan.end, dependentSpan.end));
+    if (winStart != null && winEnd != null && (depEnd < winStart || depStart > winEnd)) return;
+
+    const srcKey = sourceSpan.id ?? `${roundSec(sourceSpan.start)}-${roundSec(sourceSpan.end)}`;
+    const tgtKey = dependentSpan.id ?? `${roundSec(dependentSpan.start)}-${roundSec(dependentSpan.end)}`;
+    const dedupKey = `${kind}:${srcKey}->${tgtKey}:${String(matchedText ?? '').toLowerCase()}`;
+    if (seen.has(dedupKey)) return;
+    seen.add(dedupKey);
+
+    const evidenceRefs = [];
+    for (const ref of [sourceSpan.id, dependentSpan.id, ...extraRefs]) {
+      if (ref && !evidenceRefs.includes(ref)) evidenceRefs.push(ref);
+    }
+    const notes = [...itemUncertainty];
+    if (!sourceSpan.id || !dependentSpan.id) {
+      notes.push('One or both linked spans lacked explicit IDs.');
+    }
+
+    dependencies.push({
+      kind,
+      dependencyStatus: status,
+      methodClass: 'deterministic_pattern',
+      label,
+      matchedText: String(matchedText ?? ''),
+      captionId: dependentSpan.id ?? sourceSpan.id ?? null,
+      sourceSpanIds: sourceSpan.id ? [sourceSpan.id] : [],
+      dependentSpanIds: dependentSpan.id ? [dependentSpan.id] : [],
+      evidenceRefs,
+      timelineStartSeconds: depStart,
+      timelineEndSeconds: depEnd,
+      sourceTimelineStartSeconds: roundSec(sourceSpan.start),
+      sourceTimelineEndSeconds: roundSec(sourceSpan.end),
+      dependentTimelineStartSeconds: roundSec(dependentSpan.start),
+      dependentTimelineEndSeconds: roundSec(dependentSpan.end),
+      excerpt: `${sourceSpan.text.slice(0, 60)} -> ${dependentSpan.text.slice(0, 60)}`,
+      confidence,
+      uncertainty: notes
+    });
+  };
+
+  for (let i = 0; i < resolved.length - 1; i++) {
+    const prev = resolved[i];
+    const next = resolved[i + 1];
+    const gap = next.start - prev.end;
+    if (gap > maxGapSeconds || gap < -0.5) continue;
+
+    // 1. Incomplete clause continued by the next adjacent span
+    const contMatch = prev.text.match(INCOMPLETE_CLAUSE_PATTERN);
+    if (contMatch) {
+      const startsLower = /^[a-z]/.test(next.text);
+      pushDep({
+        kind: 'sentence_continuation',
+        status: startsLower ? 'supported' : 'possible',
+        label: 'Sentence or clause appears to continue into the next adjacent span',
+        matchedText: contMatch[0].trim(),
+        sourceSpan: prev,
+        dependentSpan: next,
+        confidence: startsLower
+          ? { level: 'medium', score: null, basis: 'adjacent-incomplete-clause-lowercase-continuation' }
+          : { level: 'low', score: null, basis: 'adjacent-incomplete-clause-ambiguous-continuation' },
+        itemUncertainty: startsLower
+          ? []
+          : ['Next span begins with a capital letter; continuation is plausible but ambiguous.']
+      });
+    }
+
+    // 2. Question or setup lead followed by explanation/answer
+    const nextWordCount = next.text.split(/\s+/).filter(Boolean).length;
+    if (nextWordCount >= 2) {
+      const isQuestion = /\?\s*$/.test(prev.text);
+      const setupMatch = !isQuestion ? prev.text.match(SETUP_LEAD_PATTERN) : null;
+      if (isQuestion || setupMatch) {
+        pushDep({
+          kind: 'setup_follow_up',
+          status: 'supported',
+          label: isQuestion
+            ? 'Spoken question followed by linked explanation in next span'
+            : 'Setup phrase followed by linked explanation in next span',
+          matchedText: isQuestion ? '?' : setupMatch[0],
+          sourceSpan: prev,
+          dependentSpan: next,
+          confidence: {
+            level: 'medium',
+            score: null,
+            basis: isQuestion ? 'adjacent-question-answer-pair' : 'adjacent-setup-explanation-pair'
+          }
+        });
+      }
+    }
+
+    // 3. Explicit vs weak backward reference to previous span
+    const explicitRef = next.text.match(EXPLICIT_BACKWARD_REF_PATTERN);
+    if (explicitRef) {
+      pushDep({
+        kind: 'backward_reference',
+        status: 'supported',
+        label: 'Explicitly references the preceding spoken span',
+        matchedText: explicitRef[0],
+        sourceSpan: prev,
+        dependentSpan: next,
+        confidence: { level: 'medium', score: null, basis: 'explicit-relational-reference' }
+      });
+    } else {
+      const weakRef = next.text.match(WEAK_BACKWARD_REF_PATTERN);
+      if (weakRef) {
+        pushDep({
+          kind: 'backward_reference',
+          status: 'possible',
+          label: 'Possible pronoun reference to preceding span (ambiguous)',
+          matchedText: weakRef[0],
+          sourceSpan: prev,
+          dependentSpan: next,
+          confidence: { level: 'low', score: null, basis: 'ambiguous-backward-reference' },
+          itemUncertainty: [
+            'Weak pronoun/deictic reference alone does not prove semantic dependency on the previous span.'
+          ]
+        });
+      }
+    }
+
+    // 4. Recap cue bridging directly from the preceding span
+    const recapCue = RECAP_PATTERNS.map(r => next.text.match(r)).find(Boolean);
+    if (recapCue) {
+      pushDep({
+        kind: 'recap_bridge',
+        status: 'supported',
+        label: 'Recap phrase connects directly from the preceding span',
+        matchedText: recapCue[0],
+        sourceSpan: prev,
+        dependentSpan: next,
+        confidence: { level: 'medium', score: null, basis: 'adjacent-recap-bridge' }
+      });
+    }
+
+    // 5. Visual demo reference corroborated by an actual non-noisy shot boundary
+    const visMatch = next.text.match(VISUAL_DEMO_REF_PATTERN) || prev.text.match(VISUAL_DEMO_REF_PATTERN);
+    if (visMatch) {
+      const shotHit = findMeaningfulShotNear(Math.min(prev.start, next.start), Math.max(prev.end, next.end));
+      if (shotHit) {
+        pushDep({
+          kind: 'visual_demo_reference',
+          status: 'supported',
+          label: 'Spoken visual cue corroborated by a non-noisy scene transition',
+          matchedText: visMatch[0],
+          sourceSpan: prev,
+          dependentSpan: next,
+          extraRefs: shotHit.id ? [shotHit.id] : [],
+          confidence: { level: 'medium', score: null, basis: 'visual-cue-with-shot-boundary' }
+        });
+      }
+    }
+  }
+
+  dependencies.sort((a, b) =>
+    a.timelineStartSeconds - b.timelineStartSeconds ||
+    a.timelineEndSeconds - b.timelineEndSeconds ||
+    a.kind.localeCompare(b.kind) ||
+    a.matchedText.localeCompare(b.matchedText)
+  );
+
+  return { dependencies, uncertainty };
+}
+
+/**
+ * Detects context-dependency markers in transcript segments near a timeline interval,
+ * including supported adjacent-span context links (excluding weak/ambiguous pronouns
+ * from adjacent-span escalation so unrelated intervals are not over-protected).
+ */
+export function detectContextDependencies({
+  startTime,
+  endTime,
+  captions = [],
+  shotBoundaries = [],
+  noisyBurstIds = null,
+  project = null,
+  lookaroundSeconds = 3.0
+}) {
   if (startTime == null) return [];
   const winStart = Math.max(0, startTime - lookaroundSeconds);
   const winEnd = (endTime ?? startTime) + lookaroundSeconds;
@@ -445,24 +733,58 @@ export function detectContextDependencies({ startTime, endTime, captions = [], p
     const text = String(cap.text ?? '').trim();
     if (!text) continue;
 
+    const idPart = typeof cap.id === 'string' && cap.id.trim() ? cap.id.trim() : `${roundSec(cStart)}-${roundSec(cEnd)}`;
+    const hasId = typeof cap.id === 'string' && cap.id.trim().length > 0;
     for (const pat of CONTEXT_PATTERNS) {
       const m = text.match(pat.regex);
       if (m) {
-        const key = `${cap.id}:${pat.kind}`;
+        const key = `${idPart}:${pat.kind}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        const isWeak = pat.kind === 'deictic_reference';
         hits.push({
           kind: pat.kind,
+          dependencyStatus: isWeak ? 'possible' : 'supported',
+          methodClass: 'deterministic_pattern',
           label: pat.label,
           matchedText: m[0],
-          captionId: cap.id ?? null,
+          captionId: hasId ? cap.id.trim() : null,
+          sourceSpanIds: hasId ? [cap.id.trim()] : [],
+          dependentSpanIds: [],
+          evidenceRefs: hasId ? [cap.id.trim()] : [],
           timelineStartSeconds: roundSec(cStart),
           timelineEndSeconds: roundSec(cEnd),
-          excerpt: text.slice(0, 120)
+          excerpt: text.slice(0, 120),
+          confidence: isWeak
+            ? { level: 'low', score: null, basis: 'single-span-deictic-cue' }
+            : { level: 'low', score: null, basis: `single-span-pattern:${pat.kind}` },
+          uncertainty: [
+            ...(isWeak ? ['Deictic word alone is ambiguous without linked context.'] : []),
+            ...(!hasId ? ['Caption span lacked an explicit ID.'] : [])
+          ]
         });
       }
     }
   }
+
+  // Append only supported adjacent-span links to avoid over-protecting on weak pronouns.
+  const adjacent = detectAdjacentSpanDependencies({
+    captions,
+    shotBoundaries,
+    noisyBurstIds,
+    project,
+    startTime,
+    endTime,
+    lookaroundSeconds
+  });
+  for (const dep of adjacent.dependencies) {
+    if (dep.dependencyStatus !== 'supported') continue;
+    const dedupKey = `adj:${dep.kind}:${dep.sourceSpanIds.join(',')}->${dep.dependentSpanIds.join(',')}:${dep.timelineStartSeconds}-${dep.timelineEndSeconds}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    hits.push(dep);
+  }
+
   return hits;
 }
 

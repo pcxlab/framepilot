@@ -333,6 +333,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
           startTime: tlStart,
           endTime: tlEnd,
           captions: semanticCaptions,
+          shotBoundaries: shots,
+          noisyBurstIds,
           project
         });
         const deliberatePause = assessDeliberatePause({
@@ -503,6 +505,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
           startTime: tlStart,
           endTime: tlEnd,
           captions: semanticCaptions,
+          shotBoundaries: shots,
+          noisyBurstIds,
           project
         });
         makeRec({
@@ -663,6 +667,8 @@ export function createDeterministicRecommendationProvider(options = {}) {
           startTime: curMap.timelineStartSeconds ?? rf.timelineStartSeconds,
           endTime: curMap.timelineEndSeconds ?? rf.timelineEndSeconds,
           captions: semanticCaptions,
+          shotBoundaries: shots,
+          noisyBurstIds,
           project
         });
         const isRecap = rf.kind === 'deliberate_recap';

@@ -1747,3 +1747,207 @@ export type ProposedEdlDocument = {
     baseEdlHash: string;
   };
 };
+
+export type StorageCategoryKey =
+  | 'media'
+  | 'deliverables'
+  | 'logs_executions'
+  | 'snapshots_metadata'
+  | 'qa_reports'
+  | 'temp_cache'
+  | 'other';
+
+export type StorageReferenceClassification =
+  | 'single_reference'
+  | 'repeated_reference_same_project'
+  | 'shared_across_projects'
+  | 'missing_file'
+  | 'path_unresolved'
+  | 'weak_duplicate_candidate'
+  | 'unknown';
+
+export type StorageCategorySummary = {
+  key: StorageCategoryKey;
+  label: string;
+  bytes: number;
+  files: number;
+};
+
+export type StorageWarning = {
+  code: string;
+  message: string;
+  path?: string;
+};
+
+export type StorageScanMeta = {
+  scannedAt: string;
+  durationMs: number;
+  workspaceLabel: string;
+  partial: boolean;
+  complete: boolean;
+  rootExists: boolean;
+  projectsDirExists: boolean;
+  filesCounted: number;
+  directoriesVisited: number;
+  entriesVisited: number;
+  entriesLimitHit: boolean;
+  depthLimitHit: boolean;
+  hashingPerformed: boolean;
+  mediaContentsRead: boolean;
+  warningCount: number;
+  warnings: StorageWarning[];
+  limitations: string[];
+};
+
+export type StorageTotals = {
+  projectsScanned: number;
+  projectDirectoriesFound: number;
+  physicalBytes: number;
+  physicalFiles: number;
+  logicalProjectBytes: number;
+  sharedMediaBytes: number;
+  sharedMediaFiles: number;
+  workspaceOverheadBytes: number;
+  workspaceOverheadFiles: number;
+  unclassifiedBytes: number;
+  unclassifiedFiles: number;
+};
+
+export type StorageProjectSummary = {
+  projectId: string;
+  projectName: string;
+  isActive: boolean;
+  snapshotFound: boolean;
+  directoryExists: boolean;
+  updatedAt: string | null;
+  ownedPhysicalBytes: number;
+  ownedPhysicalFiles: number;
+  referencedExternalMediaBytes: number;
+  sharedMediaBytes: number;
+  logicalBytes: number;
+  categories: Record<StorageCategoryKey, { bytes: number; files: number }>;
+  mediaReferenceCount: number;
+  missingMediaCount: number;
+  unresolvedMediaCount: number;
+  sharedMediaCount: number;
+  repeatedReferenceCount: number;
+  weakDuplicateCount: number;
+  warnings: StorageWarning[];
+};
+
+export type StorageReferenceSummary = {
+  counts: {
+    total: number;
+    single_reference: number;
+    repeated_reference_same_project: number;
+    shared_across_projects: number;
+    missing_file: number;
+    path_unresolved: number;
+    weak_duplicate_candidate: number;
+    unknown: number;
+  };
+  exactDuplicateGroupCount: number;
+  weakDuplicateGroupCount: number;
+};
+
+export type StorageSummaryResponse = {
+  schemaVersion: string;
+  readOnly: true;
+  freeDiskBytes: number | null;
+  scan: StorageScanMeta;
+  totals: StorageTotals;
+  categories: StorageCategorySummary[];
+  projects: StorageProjectSummary[];
+  referenceSummary: StorageReferenceSummary;
+};
+
+export type StorageMediaReference = {
+  projectId: string;
+  projectName: string;
+  mediaId: string | null;
+  mediaName: string | null;
+  storedPath: string | null;
+  canonicalPath: string | null;
+  identityKey: string | null;
+  workspaceRelativePath: string | null;
+  ownerProjectId: string | null;
+  inWorkspace: boolean;
+  pathIdentity: 'known' | 'uncertain';
+  resolutionReason: string | null;
+  exists: boolean | null;
+  isRegularFile: boolean | null;
+  isSymlink: boolean;
+  sizeBytes: number | null;
+  declaredSizeBytes: number | null;
+  mtimeIso: string | null;
+  importedAt: string | null;
+  statErrorCode: string | null;
+  roles: string[];
+  enabledStreamCount: number;
+  totalStreamCount: number;
+  edlReferenced: boolean;
+  edlPresent: boolean;
+  syncReferenced: boolean;
+  syncPresent: boolean;
+  referenceCount: number;
+  projectCount: number;
+  sameProjectReferenceCount: number;
+  referencingProjectIds: string[];
+  repeatedSameProject: boolean;
+  sharedAcrossProjects: boolean;
+  weakDuplicateCandidate: boolean;
+  weakDuplicateGroupKey: string | null;
+  weakDuplicateDisclaimer: string | null;
+  classification: StorageReferenceClassification;
+  flags: StorageReferenceClassification[];
+};
+
+export type StorageDuplicateGroup = {
+  identityKey: string;
+  canonicalPath: string | null;
+  workspaceRelativePath: string | null;
+  matchBasis: 'exact_canonical_path';
+  physicalCopiesInWorkspace: number;
+  referenceCount: number;
+  projectCount: number;
+  sharedAcrossProjects: boolean;
+  sizeBytes: number | null;
+  exists: boolean | null;
+  projectIds: string[];
+  projectNames: string[];
+  mediaIds: string[];
+};
+
+export type StorageWeakDuplicateCandidate = {
+  groupKey: string;
+  matchBasis: 'filename_and_size_only';
+  provenIdentical: false;
+  disclaimer: string;
+  fileName: string | null;
+  sizeBytes: number;
+  distinctPathCount: number;
+  referenceCount: number;
+  projectIds: string[];
+  paths: Array<string | null>;
+  entries: Array<{
+    projectId: string;
+    projectName: string;
+    mediaId: string | null;
+    mediaName: string | null;
+    canonicalPath: string | null;
+    workspaceRelativePath: string | null;
+    sizeBytes: number | null;
+    exists: boolean | null;
+  }>;
+};
+
+export type StorageMediaReferencesResponse = {
+  schemaVersion: string;
+  readOnly: true;
+  scan: StorageScanMeta;
+  totals: StorageTotals;
+  referenceSummary: StorageReferenceSummary;
+  references: StorageMediaReference[];
+  duplicateGroups: StorageDuplicateGroup[];
+  weakDuplicateCandidates: StorageWeakDuplicateCandidate[];
+};

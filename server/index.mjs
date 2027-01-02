@@ -160,6 +160,7 @@ import {
   resolveResourceLimits,
   runManagedProcess
 } from './process-utils.mjs';
+import { scanWorkspaceStorage } from './storage.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -421,6 +422,42 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/projects') {
       const list = await listProjects(project.id);
       return send(res, 200, { projects: list, activeProjectId: project.id });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/storage/summary') {
+      // Strictly read-only: always scan configured server workspace root; never accept caller-supplied paths.
+      const [report, freeDiskBytes] = await Promise.all([
+        scanWorkspaceStorage({ workspaceRoot: workspace, activeProjectId: project?.id ?? null }),
+        getAvailableDiskBytes(workspace)
+      ]);
+      return send(res, 200, {
+        schemaVersion: report.schemaVersion,
+        readOnly: true,
+        freeDiskBytes,
+        scan: report.scan,
+        totals: report.totals,
+        categories: report.categories,
+        projects: report.projects,
+        referenceSummary: report.referenceSummary
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/storage/media-references') {
+      // Strictly read-only: always scan configured server workspace root; never accept caller-supplied paths.
+      const report = await scanWorkspaceStorage({
+        workspaceRoot: workspace,
+        activeProjectId: project?.id ?? null
+      });
+      return send(res, 200, {
+        schemaVersion: report.schemaVersion,
+        readOnly: true,
+        scan: report.scan,
+        totals: report.totals,
+        referenceSummary: report.referenceSummary,
+        references: report.references,
+        duplicateGroups: report.duplicateGroups,
+        weakDuplicateCandidates: report.weakDuplicateCandidates
+      });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/project') {

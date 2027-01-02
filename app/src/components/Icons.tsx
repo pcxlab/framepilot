@@ -241,3 +241,13 @@ export function ChevronsUpDownIcon({ size = 16, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function HardDriveIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <path d="M4 13l2.2-7.2A2 2 0 0 1 8.1 4.4h7.8a2 2 0 0 1 1.9 1.4L20 13" />
+      <rect x="3" y="13" width="18" height="6.5" rx="2" />
+      <path d="M7.5 16.25h.01M11 16.25h.01" />
+    </svg>
+  );
+}

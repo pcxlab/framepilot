@@ -32,6 +32,8 @@ import type {
   SemanticCancelResponse,
   SemanticRunResponse,
   SemanticStatusResponse,
+  StorageMediaReferencesResponse,
+  StorageSummaryResponse,
   StreamPatch,
   StreamUpdateResponse,
   SyncState
@@ -491,5 +493,9 @@ export const api = {
   applyProposal: (proposalId: string) =>
     request<{ edl: EdlDocument; proposal: ProposedEdlDocument }>(`/api/edl/proposals/${encodeURIComponent(proposalId)}/apply`, {
       method: 'POST'
-    })
+    }),
+
+  getStorageSummary: () => request<StorageSummaryResponse>('/api/storage/summary'),
+
+  getStorageMediaReferences: () => request<StorageMediaReferencesResponse>('/api/storage/media-references')
 };

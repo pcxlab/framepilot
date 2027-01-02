@@ -3,6 +3,7 @@ import type { ProjectSummary } from '../types';
 import { fmtRelativeTime } from '../format';
 import { ArrowRightIcon, CheckIcon, FilmIcon, FolderIcon, PlusIcon } from './Icons';
 import { PageHeader } from './PageHeader';
+import { StoragePanel } from './StoragePanel';
 
 type ProjectsViewProps = {
   projects: ProjectSummary[];
@@ -184,6 +185,8 @@ export function ProjectsView({
           </div>
         )}
       </section>
+
+      <StoragePanel />
     </div>
   );
 }

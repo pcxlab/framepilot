@@ -6,6 +6,7 @@ import {
   assessDeliberatePause,
   computePriorityRanking,
   computeSafeTrimWindow,
+  detectAdjacentSpanDependencies,
   detectCompositionOverlapRisks,
   detectContextDependencies,
   detectNoisySceneBursts,
@@ -749,4 +750,208 @@ test('Stage 5.1: detectNoisySceneBursts respects EDL trims and recommendation en
   assert.ok(noisyRec.ranking.priorityIndex > reflectRec.ranking.priorityIndex);
   assert.equal(JSON.stringify(project.edl), edlBefore, 'approved EDL must remain strictly immutable');
   assert.equal(doc.recommendations.every(r => r.autoApply === false), true);
+});
+
+test('Stage 5.2: adjacent-span dependencies link continuations, explicit references, setups, recap bridges, and corroborated visual demos honestly', () => {
+  // 1. Sentence continuation: lowercase next span = supported; capitalized = possible with uncertainty
+  const contSupported = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'c1', text: 'We export lossless audio because', timelineStartSeconds: 1.0, timelineEndSeconds: 3.0 },
+      { id: 'c2', text: 'it preserves full dynamic range.', timelineStartSeconds: 3.4, timelineEndSeconds: 5.5 }
+    ]
+  });
+  const sc = contSupported.dependencies.find(d => d.kind === 'sentence_continuation');
+  assert.ok(sc);
+  assert.equal(sc.dependencyStatus, 'supported');
+  assert.equal(sc.methodClass, 'deterministic_pattern');
+  assert.deepEqual(sc.sourceSpanIds, ['c1']);
+  assert.deepEqual(sc.dependentSpanIds, ['c2']);
+  assert.deepEqual(sc.evidenceRefs, ['c1', 'c2']);
+  assert.equal(sc.confidence.level, 'medium');
+  assert.equal(sc.confidence.score, null);
+  assert.equal(sc.timelineStartSeconds, 1.0);
+  assert.equal(sc.timelineEndSeconds, 5.5);
+
+  const contCap = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'c1', text: 'Then check the output...', timelineStartSeconds: 1.0, timelineEndSeconds: 3.0 },
+      { id: 'c2', text: 'Next we open Settings.', timelineStartSeconds: 3.3, timelineEndSeconds: 5.0 }
+    ]
+  });
+  const scCap = contCap.dependencies.find(d => d.kind === 'sentence_continuation');
+  assert.ok(scCap);
+  assert.equal(scCap.dependencyStatus, 'possible');
+  assert.equal(scCap.confidence.level, 'low');
+  assert.ok(scCap.uncertainty.some(u => /capital letter/i.test(u)));
+
+  // 2. Explicit backward reference = supported; weak pronoun alone = possible (NOT promoted to trim-blocking)
+  const refRes = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'r1', text: 'Configure the sample rate first.', timelineStartSeconds: 10.0, timelineEndSeconds: 12.0 },
+      { id: 'r2', text: 'This builds directly on the previous step.', timelineStartSeconds: 12.5, timelineEndSeconds: 15.0 }
+    ]
+  });
+  const expRef = refRes.dependencies.find(d => d.kind === 'backward_reference');
+  assert.ok(expRef);
+  assert.equal(expRef.dependencyStatus, 'supported');
+  assert.equal(expRef.confidence.level, 'medium');
+  assert.deepEqual(expRef.evidenceRefs, ['r1', 'r2']);
+
+  const weakRes = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'w1', text: 'The export panel opens quickly.', timelineStartSeconds: 10.0, timelineEndSeconds: 12.0 },
+      { id: 'w2', text: 'It works reliably.', timelineStartSeconds: 12.4, timelineEndSeconds: 14.0 }
+    ]
+  });
+  const weakRef = weakRes.dependencies.find(d => d.kind === 'backward_reference');
+  assert.ok(weakRef);
+  assert.equal(weakRef.dependencyStatus, 'possible');
+  assert.equal(weakRef.confidence.level, 'low');
+  assert.equal(weakRef.confidence.score, null);
+  assert.ok(weakRef.uncertainty.length > 0);
+  // Weak adjacent pronoun MUST NOT escalate into detectContextDependencies (avoids over-protection)
+  const depsWeak = detectContextDependencies({
+    startTime: 12.0,
+    endTime: 12.4,
+    captions: [
+      { id: 'w1', text: 'The export panel opens quickly.', timelineStartSeconds: 10.0, timelineEndSeconds: 12.0 },
+      { id: 'w2', text: 'It works reliably.', timelineStartSeconds: 12.4, timelineEndSeconds: 14.0 }
+    ]
+  });
+  assert.equal(depsWeak.some(d => d.kind === 'backward_reference'), false);
+
+  // 3. Setup / question followed by linked explanation
+  const qaRes = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'q1', text: 'Why do we normalize loudness?', timelineStartSeconds: 20.0, timelineEndSeconds: 22.0 },
+      { id: 'q2', text: 'To keep volume consistent across platforms.', timelineStartSeconds: 22.5, timelineEndSeconds: 25.0 }
+    ]
+  });
+  const qa = qaRes.dependencies.find(d => d.kind === 'setup_follow_up');
+  assert.ok(qa);
+  assert.equal(qa.dependencyStatus, 'supported');
+  assert.deepEqual(qa.sourceSpanIds, ['q1']);
+  assert.deepEqual(qa.dependentSpanIds, ['q2']);
+
+  // 4. Recap bridge connecting two adjacent spans
+  const recapRes = detectAdjacentSpanDependencies({
+    captions: [
+      { id: 'rc1', text: 'We validated pixel format and audio levels.', timelineStartSeconds: 30.0, timelineEndSeconds: 33.0 },
+      { id: 'rc2', text: 'To recap, both checks passed before delivery.', timelineStartSeconds: 33.5, timelineEndSeconds: 36.0 }
+    ]
+  });
+  const rb = recapRes.dependencies.find(d => d.kind === 'recap_bridge');
+  assert.ok(rb);
+  assert.equal(rb.dependencyStatus, 'supported');
+  assert.deepEqual(rb.evidenceRefs, ['rc1', 'rc2']);
+
+  // 5. Visual demo reference requires a NON-NOISY shot boundary
+  const visCaps = [
+    { id: 'v1', text: 'Watch the preview window.', timelineStartSeconds: 40.0, timelineEndSeconds: 42.0 },
+    { id: 'v2', text: 'As you can see, the waveform aligns cleanly.', timelineStartSeconds: 42.4, timelineEndSeconds: 45.0 }
+  ];
+  const visNoShot = detectAdjacentSpanDependencies({ captions: visCaps, shotBoundaries: [] });
+  assert.equal(visNoShot.dependencies.some(d => d.kind === 'visual_demo_reference'), false);
+
+  const visNoisyOnly = detectAdjacentSpanDependencies({
+    captions: visCaps,
+    shotBoundaries: [
+      { id: 'n1', timelineTimeSeconds: 42.0, score: 24 },
+      { id: 'n2', timelineTimeSeconds: 42.7, score: 24 },
+      { id: 'n3', timelineTimeSeconds: 43.3, score: 24 }
+    ]
+  });
+  assert.equal(visNoisyOnly.dependencies.some(d => d.kind === 'visual_demo_reference'), false);
+
+  const visWithShot = detectAdjacentSpanDependencies({
+    captions: visCaps,
+    shotBoundaries: [{ id: 'sb-ok', timelineTimeSeconds: 42.5, score: 26 }]
+  });
+  const vdr = visWithShot.dependencies.find(d => d.kind === 'visual_demo_reference');
+  assert.ok(vdr);
+  assert.equal(vdr.dependencyStatus, 'supported');
+  assert.deepEqual(vdr.evidenceRefs, ['v1', 'v2', 'sb-ok']);
+});
+
+test('Stage 5.2: missing text/IDs, unmapped spans, canonical EDL mapping, determinism, and dedup behave safely', () => {
+  const project = makeProject({ id: 's52-map', duration: 30, sourceIn: 5, sourceOut: 30 });
+
+  const noisyInput = [
+    // Trimmed-out span (src 1-3 is outside sourceIn=5)
+    { id: 'c-out', sourceId: 'm1', streamId: 'a1', text: 'Why is this trimmed?', sourceStartSeconds: 1.0, sourceEndSeconds: 3.0 },
+    // Missing text
+    { id: 'c-empty', sourceId: 'm1', streamId: 'a1', text: '   ', sourceStartSeconds: 6.0, sourceEndSeconds: 7.0 },
+    // Unmapped (no sourceId/streamId/timeline)
+    { id: 'c-unmapped', text: 'Missing coordinates entirely.' },
+    // Missing explicit IDs on two distinct valid spans
+    { sourceId: 'm1', streamId: 'a1', text: 'Why do we check the output because', sourceStartSeconds: 10.0, sourceEndSeconds: 12.0 },
+    { sourceId: 'm1', streamId: 'a1', text: 'errors must block delivery.', sourceStartSeconds: 12.4, sourceEndSeconds: 14.5 },
+    // Duplicate of first span (same timing/text) to verify deduplication
+    { sourceId: 'm1', streamId: 'a1', text: 'Why do we check the output because', sourceStartSeconds: 10.0, sourceEndSeconds: 12.0 }
+  ];
+
+  const fwd = detectAdjacentSpanDependencies({ captions: noisyInput, project });
+  const rev = detectAdjacentSpanDependencies({ captions: [...noisyInput].reverse(), project });
+
+  // Deterministic regardless of raw array order
+  assert.deepEqual(fwd.dependencies, rev.dependencies);
+  assert.ok(fwd.uncertainty.some(u => /missing text/i.test(u)));
+  assert.ok(fwd.uncertainty.some(u => /without valid timeline mapping/i.test(u)));
+  assert.ok(fwd.uncertainty.some(u => /lacked explicit span IDs/i.test(u)));
+
+  // Canonical EDL mapping shifts src 10..14.5 -> tl 5..9.5 (sourceIn=5)
+  const cont = fwd.dependencies.find(d => d.kind === 'sentence_continuation');
+  assert.ok(cont);
+  assert.equal(cont.sourceTimelineStartSeconds, 5.0);
+  assert.equal(cont.dependentTimelineEndSeconds, 9.5);
+  assert.equal(cont.dependencyStatus, 'supported');
+  assert.ok(cont.uncertainty.some(u => /lacked explicit IDs/i.test(u)));
+
+  // Two distinct ID-less captions with deictic cues must NOT collapse into one hit
+  const idlessDeps = detectContextDependencies({
+    startTime: 6.0,
+    endTime: 10.0,
+    captions: [
+      { text: 'Click this button first.', timelineStartSeconds: 5.0, timelineEndSeconds: 7.0 },
+      { text: 'Then check that option.', timelineStartSeconds: 7.5, timelineEndSeconds: 9.5 }
+    ]
+  });
+  const deicticHits = idlessDeps.filter(d => d.kind === 'deictic_reference');
+  assert.equal(deicticHits.length, 2);
+  assert.equal(deicticHits[0].dependencyStatus, 'possible');
+  assert.equal(deicticHits[1].dependencyStatus, 'possible');
+});
+
+test('Stage 5.2: adjacent context dependency protects trim interval in recommendation engine without mutating approved EDL', async () => {
+  const project = makeProject({ id: 's52-protect', duration: 30, sourceIn: 0, sourceOut: 30 });
+  const edlBefore = JSON.stringify(project.edl);
+
+  const understanding = makeUnderstanding('s52-protect', {
+    audioEvents: [
+      { id: 'sp-1', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 0, sourceEndSeconds: 4, durationSeconds: 4, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-linked', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 4, sourceEndSeconds: 5.8, durationSeconds: 1.8, method: 'ffmpeg-silencedetect' },
+      { id: 'sp-2', sourceId: 'm1', streamId: 'a1', eventType: 'speech', sourceStartSeconds: 5.8, sourceEndSeconds: 9, durationSeconds: 3.2, method: 'ffmpeg-silencedetect-complement' },
+      { id: 'p-plain', sourceId: 'm1', streamId: 'a1', eventType: 'pause', sourceStartSeconds: 18, sourceEndSeconds: 19.8, durationSeconds: 1.8, method: 'ffmpeg-silencedetect' }
+    ],
+    captions: [
+      { id: 'c-prev', sourceId: 'm1', streamId: 'a1', text: 'Configure the audio bus.', sourceStartSeconds: 0, sourceEndSeconds: 3.8, timelineStartSeconds: 0, timelineEndSeconds: 3.8 },
+      { id: 'c-next', sourceId: 'm1', streamId: 'a1', text: 'To recap, both buses stay synced.', sourceStartSeconds: 5.8, sourceEndSeconds: 8.8, timelineStartSeconds: 5.8, timelineEndSeconds: 8.8 },
+      { id: 'c-far', sourceId: 'm1', streamId: 'a1', text: 'Everything is complete.', sourceStartSeconds: 14, sourceEndSeconds: 17.5, timelineStartSeconds: 14, timelineEndSeconds: 17.5 }
+    ]
+  });
+
+  const doc = await runRecommendationEngine({ project, understanding, persist: false });
+  const linkedRec = doc.recommendations.find(r => r.evidence.some(e => e.refId === 'p-linked'));
+  const plainRec = doc.recommendations.find(r => r.evidence.some(e => e.refId === 'p-plain'));
+  assert.ok(linkedRec && plainRec);
+
+  const bridge = linkedRec.contextDependencies.find(d => d.kind === 'recap_bridge');
+  assert.ok(bridge, 'recap_bridge dependency should protect the adjacent pause');
+  assert.equal(bridge.dependencyStatus, 'supported');
+  assert.deepEqual(bridge.evidenceRefs, ['c-prev', 'c-next']);
+  assert.equal(linkedRec.findingKind, 'requires_review');
+  assert.equal(linkedRec.autoApply, false);
+  assert.equal(plainRec.contextDependencies.length, 0);
+  assert.ok(plainRec.ranking.priorityIndex > linkedRec.ranking.priorityIndex);
+  assert.equal(JSON.stringify(project.edl), edlBefore, 'approved EDL must remain strictly immutable');
 });
