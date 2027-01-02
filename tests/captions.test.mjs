@@ -12,11 +12,13 @@ import {
   generateCaptionsFromTranscript,
   mapSourceIntervalToEdlTimeline,
   resolveCaptionLayoutBox,
+  resolveRenderedCaptionBounds,
+  resolveSafeGraphicsLayout,
   validateCaptions,
   wrapCaptionText
 } from '../server/captions.mjs';
 import { EDL_SCHEMA_VERSION, computeEdlHash, validateEdl } from '../server/edl.mjs';
-import { executeRenderJob } from '../server/render.mjs';
+import { buildRenderPlan, executeRenderJob } from '../server/render.mjs';
 import { executeOrchestratedRender } from '../server/execution-orchestrator.mjs';
 import { runQualityAssurance } from '../server/quality-assurance.mjs';
 
@@ -350,4 +352,137 @@ test('generateCaptionsFromTranscript resolves nested/near-simultaneous Whisper o
   }
   assert.ok(captions.some(c => c.reviewStatus === 'needs_review'));
   assert.ok(warnings.some(w => /overlapping/i.test(w)));
+});
+
+test('resolveSafeGraphicsLayout fixes 700px bottom-left lower-third vs centered caption collision deterministically without mutating EDL', () => {
+  const edl = {
+    output: { width: 1920, height: 1080 },
+    segments: [{
+      id: 'seg-pip',
+      timelineIn: 0,
+      timelineOut: 60,
+      presenter: { visible: true, placement: { position: 'bottom-right', widthRatio: 0.26, marginPx: 28, shape: 'circle' } }
+    }],
+    graphics: [
+      { id: 'gfx-lt', type: 'lower-third', timelineIn: 10, timelineOut: 16, width: 700, height: 118, position: 'bottom-left', marginPx: 32, zIndex: 30, props: { title: 'Title' } },
+      { id: 'gfx-co', type: 'callout', timelineIn: 10, timelineOut: 16, width: 480, height: 120, position: 'top-right', marginPx: 32, zIndex: 25, props: { title: 'Callout' } },
+      { id: 'gfx-hl', type: 'highlight', timelineIn: 10, timelineOut: 16, width: 460, height: 200, position: 'center', marginPx: 0, zIndex: 20, props: { label: 'Highlight' } },
+      { id: 'gfx-lt-nonoverlap', type: 'lower-third', timelineIn: 30, timelineOut: 36, width: 700, height: 118, position: 'bottom-left', marginPx: 32, zIndex: 30, props: { title: 'Later' } },
+      { id: 'gfx-lt-shortcap', type: 'lower-third', timelineIn: 45, timelineOut: 50, width: 700, height: 118, position: 'bottom-left', marginPx: 32, zIndex: 30, props: { title: 'ShortCap' } }
+    ],
+    captions: [
+      { id: 'cap-long', text: '[EARLY 00:12] Both cameras recording, checking audio levels.', startSeconds: 12, endSeconds: 15 },
+      { id: 'cap-short', text: 'Hi!', startSeconds: 46, endSeconds: 49 }
+    ]
+  };
+  const snap = JSON.stringify(edl.graphics);
+  const res1 = resolveSafeGraphicsLayout(edl.graphics, edl);
+  const res2 = resolveSafeGraphicsLayout([...edl.graphics].reverse(), edl);
+
+  // Non-mutating & deterministic regardless of input array order
+  assert.equal(JSON.stringify(edl.graphics), snap);
+  assert.deepEqual(res1.adjustments, res2.adjustments);
+  assert.equal(res1.warnings.length, 0);
+
+  // Colliding 700px bottom-left lower-third lifted vertically above centered caption box
+  const lt = res1.placements.get('gfx-lt');
+  assert.equal(lt.adjusted, true);
+  assert.equal(lt.strategy, 'vertical-lift-above-caption');
+  assert.equal(lt.x, 32);
+  const capBounds = resolveRenderedCaptionBounds(edl.captions[0], null, 1920, 1080);
+  assert.ok(lt.y + 118 < capBounds.y, `expected lifted LT bottom (${lt.y + 118}) < caption top (${capBounds.y})`);
+  assert.ok(lt.y >= 16);
+
+  // Callout, highlight, non-time-overlapping LT, and short-caption LT keep exact original layout
+  assert.equal(res1.placements.get('gfx-co').adjusted, false);
+  assert.equal(res1.placements.get('gfx-hl').adjusted, false);
+  assert.equal(res1.placements.get('gfx-lt-nonoverlap').adjusted, false);
+  assert.equal(res1.placements.get('gfx-lt-shortcap').adjusted, false);
+});
+
+test('resolveSafeGraphicsLayout handles multi-line captions, safe-area fallback, partial overlaps, and emits warning when unresolvable', () => {
+  // 1. Multi-line (3-line) caption pushes bottom-left lower-third higher without overlap
+  const multiEdl = {
+    output: { width: 1920, height: 1080 },
+    overrides: { captionStyle: { presetId: 'clean_dark', maxLines: 3 } },
+    segments: [],
+    graphics: [
+      { id: 'lt-3line', type: 'lower-third', timelineIn: 0, timelineOut: 5, width: 700, height: 118, position: 'bottom-left', marginPx: 32, zIndex: 30, props: { title: 'Multi' } }
+    ],
+    captions: [
+      { id: 'c-3line', text: 'This is a deliberately long multi-line captioncue that wraps cleanly across three full readable lines on screen.', startSeconds: 1, endSeconds: 4 }
+    ]
+  };
+  const multiRes = resolveSafeGraphicsLayout(multiEdl.graphics, multiEdl);
+  const multiCap = resolveRenderedCaptionBounds(multiEdl.captions[0], multiEdl.overrides.captionStyle, 1920, 1080);
+  assert.equal(multiCap.lines.length, 3);
+  assert.equal(multiRes.placements.get('lt-3line').adjusted, true);
+  assert.ok(multiRes.placements.get('lt-3line').y + 118 < multiCap.y);
+
+  // 2. Unresolvable crowded frame emits structured GRAPHICS_CAPTION_COLLISION warning with requiresReview=true
+  const crowdedEdl = {
+    output: { width: 640, height: 360 },
+    segments: [{
+      id: 'seg-full',
+      timelineIn: 0,
+      timelineOut: 5,
+      presenter: { visible: true, placement: { position: 'top-left', widthRatio: 0.45, marginPx: 0, shape: 'circle' } }
+    }],
+    graphics: [
+      { id: 'gfx-huge', type: 'lower-third', timelineIn: 0, timelineOut: 5, width: 580, height: 240, position: 'bottom-left', marginPx: 20, zIndex: 30, props: { title: 'Huge' } }
+    ],
+    captions: [
+      { id: 'c-wide', text: 'Long centered caption occupying bottom safe area across frame.', startSeconds: 1, endSeconds: 4 }
+    ]
+  };
+  const crowdedRes = resolveSafeGraphicsLayout(crowdedEdl.graphics, crowdedEdl);
+  assert.equal(crowdedRes.placements.get('gfx-huge').adjusted, false);
+  assert.equal(crowdedRes.warnings.length, 1);
+  assert.equal(crowdedRes.warnings[0].code, 'GRAPHICS_CAPTION_COLLISION');
+  assert.equal(crowdedRes.warnings[0].requiresReview, true);
+  assert.deepEqual(crowdedRes.warnings[0].conflictingIds, ['c-wide']);
+  assert.equal(crowdedRes.warnings[0].overlapStartSeconds, 1);
+  assert.equal(crowdedRes.warnings[0].overlapEndSeconds, 4);
+});
+
+test('buildRenderPlan applies safe graphic overlay coordinates without mutating EDL hash or timing', () => {
+  const edl = {
+    schemaVersion: EDL_SCHEMA_VERSION,
+    planId: 'plan-layout',
+    projectId: 'proj-layout',
+    version: 1,
+    totalDurationSeconds: 10,
+    output: { width: 1920, height: 1080, frameRate: 30, videoCodec: 'libx264', audioCodec: 'aac', audioSampleRate: 48000, audioChannels: 1, audioChannelLayout: 'mono' },
+    segments: [{
+      id: 's1', index: 0, timelineIn: 0, timelineOut: 10,
+      video: { mediaId: 'm1', streamId: 'v1', streamIndex: 0, sourceIn: 0, sourceOut: 10, scaleMode: 'contain' },
+      presenter: null,
+      audio: { mediaId: 'm1', streamId: 'a1', streamIndex: 1, sourceIn: 0, sourceOut: 10, muted: false },
+      transitionIn: { type: 'none', durationSeconds: 0 }
+    }],
+    graphics: [
+      { id: 'gfx-lt', type: 'lower-third', timelineIn: 1, timelineOut: 6, width: 700, height: 118, position: 'bottom-left', marginPx: 32, zIndex: 30, props: { title: 'Test' } }
+    ],
+    captions: [
+      { id: 'cap-1', text: '[EARLY 00:12] Both cameras recording, checking audio levels.', startSeconds: 2, endSeconds: 5 }
+    ],
+    sources: {}, audioPlan: {}, strategy: {}, overrides: {}
+  };
+  const hashBefore = computeEdlHash(edl);
+  const project = {
+    id: 'proj-layout',
+    media: [{ id: 'm1', name: 'bg.mp4', path: 'bg.mp4', durationSeconds: 10, streams: [{ id: 'v1', streamIndex: 0, type: 'video' }, { id: 'a1', streamIndex: 1, type: 'audio' }] }],
+    edl
+  };
+  const plan = buildRenderPlan(project, { normalizeAudio: false }, {
+    outputPath: 'out.mp4',
+    graphicAssets: [{ graphic: edl.graphics[0], pattern: 'gfx-%03d.png', fps: 30, startNumber: 0 }],
+    captionAssPath: 'caps.ass'
+  });
+  assert.equal(computeEdlHash(edl), hashBefore);
+  assert.equal(plan.layoutAdjustments.length, 1);
+  assert.equal(plan.layoutAdjustments[0].strategy, 'vertical-lift-above-caption');
+  const adjustedY = plan.layoutAdjustments[0].resolved.y;
+  assert.ok(plan.filterGraph.includes(`overlay=x=32:y=${adjustedY}:`), plan.filterGraph);
+  assert.ok(plan.filterGraph.includes("enable='between(t,1,6)'"));
 });

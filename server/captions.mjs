@@ -602,6 +602,280 @@ function rectsOverlap(a, b) {
 }
 
 /**
+ * Resolves the conservative rendered bounding box of a single caption cue in output pixel space,
+ * accounting for wrapped line count, font metrics, ASS BorderStyle=3 box padding, and shadow.
+ * Keeps `x` aligned with the cue's horizontal alignment so narrow/short captions do not falsely
+ * collide with far-away corner graphics.
+ */
+export function resolveRenderedCaptionBounds(cue, styleRaw, outW, outH) {
+  const baseStyle = normalizeCaptionStyle(styleRaw);
+  const effectiveStyle = cue?.alignment || cue?.stylePreset
+    ? normalizeCaptionStyle({
+        ...baseStyle,
+        ...(cue.stylePreset ? CAPTION_STYLE_PRESETS[cue.stylePreset] : {}),
+        ...(cue.alignment ? { alignment: cue.alignment } : {})
+      })
+    : baseStyle;
+
+  const text = cue?.speaker ? `${cue.speaker}: ${cue.text}` : String(cue?.text ?? '');
+  const lines = wrapCaptionText(text, effectiveStyle.maxCharsPerLine, effectiveStyle.maxLines);
+  const box = resolveCaptionLayoutBox(effectiveStyle, outW, outH, Math.max(1, lines.length));
+
+  const assOutline =
+    effectiveStyle.backgroundOpacity > 0
+      ? Math.max(6, Math.round(box.fontSizePx * 0.25))
+      : Math.ceil(effectiveStyle.outlineWidth);
+  const padX = assOutline + Math.ceil(effectiveStyle.shadow) + 12;
+  const padY = assOutline + Math.ceil(effectiveStyle.shadow);
+
+  const maxLineChars = lines.reduce((m, line) => Math.max(m, Array.from(line).length), 1);
+  // Conservative average glyph width factor for Segoe UI / Arial (verified against 1080p libass renders)
+  const glyphWidthFactor = effectiveStyle.bold ? 0.52 : 0.46;
+  const estWidth = Math.min(
+    box.width,
+    Math.max(40, Math.round(maxLineChars * box.fontSizePx * glyphWidthFactor + padX * 2))
+  );
+
+  let x;
+  if (effectiveStyle.alignment === 'bottom-left') {
+    x = box.marginSide;
+  } else if (effectiveStyle.alignment === 'bottom-right') {
+    x = Math.max(0, outW - box.marginSide - estWidth);
+  } else {
+    // bottom-center / top-center
+    x = Math.round((outW - estWidth) / 2);
+  }
+
+  const y = Math.max(0, box.y - padY);
+  // Actual libass box extends below nominal height when MarginV anchors text baseline; include generous bottom clearance
+  const bottom = Math.min(outH, Math.max(box.y + box.height + padY, outH - Math.round(outH * 0.015)));
+  const height = Math.max(1, bottom - y);
+
+  return {
+    x,
+    y,
+    width: estWidth,
+    height,
+    safeAreaBox: box,
+    lines,
+    alignment: effectiveStyle.alignment,
+    padX,
+    padY
+  };
+}
+
+function insideCanvas(rect, outW, outH, safeMargin) {
+  return (
+    rect.x >= safeMargin &&
+    rect.y >= safeMargin &&
+    rect.x + rect.width <= outW - safeMargin &&
+    rect.y + rect.height <= outH - safeMargin
+  );
+}
+
+/**
+ * Computes deterministic, non-mutating safe pixel placements for EDL graphics so they do not
+ * visually collide with time-overlapping burned-in captions, Presenter PiP, or other graphics.
+ *
+ * Strategy (prefers moving graphics rather than captions, preserves original size/appearance):
+ * 1. Keep original coordinates when no time-overlapping collision exists.
+ * 2. Lift vertically above colliding caption box(es) (keeps original x & full dimensions).
+ * 3. Relocate to safe top-corner slot (`top-left` / `top-right`) when vertical lift is blocked.
+ * 4. Try safe horizontal shift at original/lifted vertical positions.
+ * 5. If no safe slot exists, retain original coordinates and emit a clear warning with `requiresReview: true`.
+ */
+export function resolveSafeGraphicsLayout(graphics, edl, { captionStyle = null } = {}) {
+  const outW = Math.max(120, Math.round(Number(edl?.output?.width) || 1920));
+  const outH = Math.max(120, Math.round(Number(edl?.output?.height) || 1080));
+  const safeMargin = Math.max(12, Math.round(Math.min(outW, outH) * 0.015));
+  const gap = Math.max(12, Math.round(Math.min(outW, outH) * 0.017)); // ~18px at 1080p
+  const captions = Array.isArray(edl?.captions) ? edl.captions : [];
+  const effectiveCaptionStyle = normalizeCaptionStyle(
+    captionStyle ?? edl?.overrides?.captionStyle ?? edl?.captionStyle ?? null
+  );
+
+  if (!Array.isArray(graphics) || graphics.length === 0) {
+    return {
+      placements: new Map(),
+      adjustments: [],
+      warnings: []
+    };
+  }
+
+  // Deterministic processing order independent of caller input mutation
+  const ordered = [...graphics].sort(
+    (a, b) =>
+      (a.timelineIn - b.timelineIn) ||
+      ((a.zIndex ?? 0) - (b.zIndex ?? 0)) ||
+      String(a.id).localeCompare(String(b.id))
+  );
+
+  const placements = new Map();
+  const adjustments = [];
+  const warnings = [];
+  const placed = []; // { id, timelineIn, timelineOut, rect }
+
+  const captionEntries = captions.map(cue => ({
+    id: cue.id,
+    start: cue.startSeconds,
+    end: cue.endSeconds,
+    rect: resolveRenderedCaptionBounds(cue, effectiveCaptionStyle, outW, outH)
+  }));
+
+  const findBlockers = (g, rect) => {
+    const blockers = [];
+    for (const c of captionEntries) {
+      if (g.timelineIn < c.end && g.timelineOut > c.start && rectsOverlap(rect, c.rect)) {
+        blockers.push({
+          kind: 'caption',
+          id: c.id,
+          overlapStart: roundSec(Math.max(g.timelineIn, c.start)),
+          overlapEnd: roundSec(Math.min(g.timelineOut, c.end)),
+          rect: { x: c.rect.x, y: c.rect.y, width: c.rect.width, height: c.rect.height }
+        });
+      }
+    }
+    for (const seg of edl?.segments ?? []) {
+      if (!seg.presenter?.visible) continue;
+      if (g.timelineIn < seg.timelineOut && g.timelineOut > seg.timelineIn) {
+        const pip = resolvePresenterPipGeometry(seg.presenter.placement, outW, outH);
+        const pipRect = { x: pip.x, y: pip.y, width: pip.width, height: pip.height };
+        if (rectsOverlap(rect, pipRect)) {
+          blockers.push({
+            kind: 'presenter',
+            id: seg.id,
+            overlapStart: roundSec(Math.max(g.timelineIn, seg.timelineIn)),
+            overlapEnd: roundSec(Math.min(g.timelineOut, seg.timelineOut)),
+            rect: pipRect
+          });
+        }
+      }
+    }
+    for (const p of placed) {
+      if (g.timelineIn < p.timelineOut && g.timelineOut > p.timelineIn && rectsOverlap(rect, p.rect)) {
+        blockers.push({
+          kind: 'graphic',
+          id: p.id,
+          overlapStart: roundSec(Math.max(g.timelineIn, p.timelineIn)),
+          overlapEnd: roundSec(Math.min(g.timelineOut, p.timelineOut)),
+          rect: p.rect
+        });
+      }
+    }
+    return blockers;
+  };
+
+  for (const g of ordered) {
+    const origCoords = resolveGraphicPixelCoords(g, outW, outH);
+    const origRect = { x: origCoords.x, y: origCoords.y, width: g.width, height: g.height };
+    const origBlockers = findBlockers(g, origRect);
+    const captionBlockers = origBlockers.filter(b => b.kind === 'caption');
+
+    // Only reposition when there is an actual time-overlapping caption collision
+    // (preserve exact original layout for collision-free graphics and non-caption presets)
+    if (captionBlockers.length === 0) {
+      placements.set(g.id, { x: origRect.x, y: origRect.y, adjusted: false, reason: null });
+      placed.push({ id: g.id, timelineIn: g.timelineIn, timelineOut: g.timelineOut, rect: origRect });
+      continue;
+    }
+
+    const m = g.marginPx ?? 32;
+    const minCapTop = Math.min(...captionBlockers.map(b => b.rect.y));
+    const maxCapBottom = Math.max(...captionBlockers.map(b => b.rect.y + b.rect.height));
+    const minCapLeft = Math.min(...captionBlockers.map(b => b.rect.x));
+    const maxCapRight = Math.max(...captionBlockers.map(b => b.rect.x + b.rect.width));
+
+    const candidates = [
+      // 1. Lift straight up above colliding caption box(es) — keeps original horizontal anchor & full size
+      {
+        strategy: 'vertical-lift-above-caption',
+        x: origRect.x,
+        y: minCapTop - g.height - gap
+      },
+      // 2. Same side top corner
+      {
+        strategy: 'relocate-top-same-side',
+        x: origRect.x,
+        y: Math.max(safeMargin, m)
+      },
+      // 3. Opposite top corner
+      {
+        strategy: 'relocate-top-opposite-side',
+        x: origRect.x < outW / 2 ? outW - g.width - m : m,
+        y: Math.max(safeMargin, m)
+      },
+      // 4. Below caption (for top-anchored captions)
+      {
+        strategy: 'vertical-shift-below-caption',
+        x: origRect.x,
+        y: maxCapBottom + gap
+      },
+      // 5. Horizontal shift left/right beside caption at original vertical anchor
+      {
+        strategy: 'horizontal-shift-left',
+        x: minCapLeft - g.width - gap,
+        y: origRect.y
+      },
+      {
+        strategy: 'horizontal-shift-right',
+        x: maxCapRight + gap,
+        y: origRect.y
+      }
+    ];
+
+    let chosen = null;
+    for (const c of candidates) {
+      const rect = { x: Math.round(c.x), y: Math.round(c.y), width: g.width, height: g.height };
+      if (!insideCanvas(rect, outW, outH, safeMargin)) continue;
+      if (findBlockers(g, rect).length === 0) {
+        chosen = { ...rect, strategy: c.strategy };
+        break;
+      }
+    }
+
+    if (chosen) {
+      placements.set(g.id, {
+        x: chosen.x,
+        y: chosen.y,
+        adjusted: true,
+        strategy: chosen.strategy,
+        reason: `Repositioned graphic "${g.id}" (${chosen.strategy}) to avoid overlapping caption(s): ${captionBlockers.map(b => b.id).join(', ')}.`
+      });
+      adjustments.push({
+        graphicId: g.id,
+        strategy: chosen.strategy,
+        original: origRect,
+        resolved: { x: chosen.x, y: chosen.y, width: chosen.width, height: chosen.height },
+        conflictingCaptions: captionBlockers.map(b => ({
+          id: b.id,
+          overlapStartSeconds: b.overlapStart,
+          overlapEndSeconds: b.overlapEnd
+        }))
+      });
+      placed.push({ id: g.id, timelineIn: g.timelineIn, timelineOut: g.timelineOut, rect: { x: chosen.x, y: chosen.y, width: chosen.width, height: chosen.height } });
+    } else {
+      const overlapStart = roundSec(Math.min(...captionBlockers.map(b => b.overlapStart)));
+      const overlapEnd = roundSec(Math.max(...captionBlockers.map(b => b.overlapEnd)));
+      placements.set(g.id, { x: origRect.x, y: origRect.y, adjusted: false, reason: 'no_safe_placement' });
+      warnings.push({
+        code: 'GRAPHICS_CAPTION_COLLISION',
+        requiresReview: true,
+        graphicId: g.id,
+        conflictingIds: captionBlockers.map(b => b.id),
+        overlapStartSeconds: overlapStart,
+        overlapEndSeconds: overlapEnd,
+        graphicBox: origRect,
+        conflictingBoxes: captionBlockers.map(b => ({ id: b.id, kind: b.kind, ...b.rect })),
+        message: `Graphic "${g.id}" overlaps caption(s) ${captionBlockers.map(b => b.id).join(', ')} (${overlapStart}–${overlapEnd}s) and no collision-free automatic placement fits within ${outW}×${outH} safe bounds. Manual layout review required.`
+      });
+      placed.push({ id: g.id, timelineIn: g.timelineIn, timelineOut: g.timelineOut, rect: origRect });
+    }
+  }
+
+  return { placements, adjustments, warnings };
+}
+
+/**
  * Checks caption safe-area bounding boxes against visible Presenter PiP windows and EDL graphics.
  * Never silently hides overlaps; returns exact cue/element collision records.
  */

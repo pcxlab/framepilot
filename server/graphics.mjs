@@ -207,8 +207,17 @@ export function validateGraphics(graphics, totalDurationSeconds = null) {
 
 /**
  * Computes FFmpeg overlay `x` and `y` expressions for a graphic placement.
+ * When `overrideCoords` (`{ x, y }` in output pixel space) is provided by layout
+ * collision avoidance, those deterministic coordinates are used without mutating the EDL.
  */
-export function resolveGraphicCoords(graphic) {
+export function resolveGraphicCoords(graphic, overrideCoords = null) {
+  if (
+    overrideCoords &&
+    Number.isFinite(overrideCoords.x) &&
+    Number.isFinite(overrideCoords.y)
+  ) {
+    return { x: `${Math.round(overrideCoords.x)}`, y: `${Math.round(overrideCoords.y)}` };
+  }
   const m = graphic.marginPx ?? 32;
   switch (graphic.position) {
     case 'top-left':

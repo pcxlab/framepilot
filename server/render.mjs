@@ -12,6 +12,7 @@ import {
   buildAssSubtitles,
   escapeFfmpegFilterPath,
   normalizeCaptionStyle,
+  resolveSafeGraphicsLayout,
   validateCaptions
 } from './captions.mjs';
 
@@ -413,8 +414,9 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     fps
   });
 
-  const currentVideoLabel = appendGraphicOverlays({
+  const { videoLabel: currentVideoLabel, layoutAdjustments, layoutWarnings } = appendGraphicOverlays({
     graphicAssets,
+    edl,
     baseVideoLabel: postPipLabel,
     filterParts,
     inputEntries: inputs
@@ -458,6 +460,8 @@ export function buildRenderPlan(project, rawOptions = {}, { outputPath, maskPath
     masks,
     maskConfig,
     presenterLayouts,
+    layoutAdjustments,
+    layoutWarnings,
     compositionMode: 'continuous-base',
     options,
     hasAudio,
@@ -827,8 +831,9 @@ function buildMultiSegmentRenderPlan({
     fps
   });
 
-  const postGfxLabel = appendGraphicOverlays({
+  const { videoLabel: postGfxLabel, layoutAdjustments, layoutWarnings } = appendGraphicOverlays({
     graphicAssets,
+    edl,
     baseVideoLabel: postPipLabel,
     filterParts,
     inputEntries: inputs
@@ -928,6 +933,8 @@ function buildMultiSegmentRenderPlan({
     masks,
     maskConfig,
     presenterLayouts,
+    layoutAdjustments,
+    layoutWarnings,
     compositionMode: 'multi-segment',
     options,
     hasAudio,
@@ -1211,10 +1218,18 @@ function appendPresenterPipOverlays({
   return { videoLabel: currentVideoLabel, masks, maskConfig: masks[0] ?? null, presenterLayouts };
 }
 
-function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inputEntries }) {
+function appendGraphicOverlays({ graphicAssets, edl = null, baseVideoLabel, filterParts, inputEntries }) {
   if (!Array.isArray(graphicAssets) || graphicAssets.length === 0) {
-    return baseVideoLabel;
+    return { videoLabel: baseVideoLabel, layoutAdjustments: [], layoutWarnings: [] };
   }
+  const hasCaptions = Array.isArray(edl?.captions) && edl.captions.length > 0;
+  const layout = hasCaptions
+    ? resolveSafeGraphicsLayout(
+        graphicAssets.map(a => a.graphic),
+        edl
+      )
+    : { placements: new Map(), adjustments: [], warnings: [] };
+
   let currentLabel = baseVideoLabel;
   graphicAssets.forEach((asset, idx) => {
     const g = asset.graphic;
@@ -1223,7 +1238,9 @@ function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inp
       pattern: asset.pattern,
       args: ['-framerate', String(asset.fps), '-start_number', String(asset.startNumber), '-i', asset.pattern]
     });
-    const { x, y } = resolveGraphicCoords(g);
+    const placement = layout.placements.get(g.id);
+    const overrideCoords = placement?.adjusted ? { x: placement.x, y: placement.y } : null;
+    const { x, y } = resolveGraphicCoords(g, overrideCoords);
     const gfxLabel = `gfx${idx}`;
     const outLabel = `vgfx${idx}`;
     filterParts.push(`[${gIdx}:0]format=rgba,setpts=PTS-STARTPTS+${g.timelineIn}/TB[${gfxLabel}]`);
@@ -1232,7 +1249,11 @@ function appendGraphicOverlays({ graphicAssets, baseVideoLabel, filterParts, inp
     );
     currentLabel = outLabel;
   });
-  return currentLabel;
+  return {
+    videoLabel: currentLabel,
+    layoutAdjustments: layout.adjustments,
+    layoutWarnings: layout.warnings
+  };
 }
 
 function appendCaptionBurnIn({ captionAssPath, baseVideoLabel, filterParts }) {
@@ -1249,6 +1270,8 @@ function finalizeRenderPlan({
   masks,
   maskConfig,
   presenterLayouts = [],
+  layoutAdjustments = [],
+  layoutWarnings = [],
   compositionMode,
   options,
   hasAudio,
@@ -1309,6 +1332,8 @@ function finalizeRenderPlan({
     maskConfig,
     masks,
     presenterLayouts,
+    layoutAdjustments,
+    layoutWarnings,
     compositionMode,
     outputFormat: 'mp4',
     mimeType: 'video/mp4',
@@ -1437,7 +1462,7 @@ export async function executeRenderJob({
 
   const hasGraphics = !isAudioOnly && Array.isArray(edl.graphics) && edl.graphics.length > 0;
   const hasCaptions = !isAudioOnly && Array.isArray(edl.captions) && edl.captions.length > 0;
-  const captionStyle = hasCaptions ? normalizeCaptionStyle(edl.overrides?.captionStyle) : null;
+  const captionStyle = hasCaptions ? normalizeCaptionStyle(edl.overrides?.captionStyle ?? edl.captionStyle) : null;
   const startedAt = Date.now();
   const logStream = createWriteStream(logPath, { flags: 'w' });
   logStream.write(
@@ -1544,6 +1569,16 @@ export async function executeRenderJob({
       graphicAssets,
       captionAssPath: activeCaptionAssPath
     });
+    if (Array.isArray(plan.layoutAdjustments) && plan.layoutAdjustments.length > 0) {
+      logStream.write(
+        `Graphics/caption layout adjustments (${plan.layoutAdjustments.length}): ${JSON.stringify(plan.layoutAdjustments)}\n`
+      );
+    }
+    if (Array.isArray(plan.layoutWarnings) && plan.layoutWarnings.length > 0) {
+      logStream.write(
+        `WARNING — Unresolved graphics/caption layout collisions (${plan.layoutWarnings.length}): ${plan.layoutWarnings.map(w => w.message).join(' | ')}\n`
+      );
+    }
     logStream.write(
       `Command: ${ffmpegBin} ${plan.args.map(a => (a.includes(' ') || a.includes(';') ? `"${a}"` : a)).join(' ')}\n\n`
     );
@@ -1655,6 +1690,12 @@ export async function executeRenderJob({
       compositionMetadata: {
         output: plan.expectedOutput,
         presenterLayouts: plan.presenterLayouts ?? [],
+        ...(Array.isArray(plan.layoutAdjustments) && plan.layoutAdjustments.length > 0
+          ? { layoutAdjustments: plan.layoutAdjustments }
+          : {}),
+        ...(Array.isArray(plan.layoutWarnings) && plan.layoutWarnings.length > 0
+          ? { layoutWarnings: plan.layoutWarnings }
+          : {}),
         ...(hasCaptions
           ? {
               captions: {
