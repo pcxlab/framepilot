@@ -969,13 +969,16 @@ const server = http.createServer(async (req, res) => {
       const intel = rawIntel?.visualAnalysis
         ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
         : rawIntel;
+      const semFp = computeSemanticInputFingerprint({ project, intelligence: intel });
+      const semanticAnalysis = await loadProjectSemanticAnalysis(workspace, project.id, { currentFingerprint: semFp });
       // Strictly read-only toward project.edl: stores proposal separately unless persist === false
       const proposal = buildProposedEdl({
         project,
         baseEdl: project.edl,
         recommendations: body.recommendations ?? [],
         approvedRecommendationIds: body.approvedRecommendationIds ?? [],
-        intelligence: intel
+        intelligence: intel,
+        semanticAnalysis
       });
       if (body.persist !== false) {
         const list = await loadProjectProposals(workspace, project.id);
@@ -1028,9 +1031,16 @@ const server = http.createServer(async (req, res) => {
       const list = await loadProjectProposals(workspace, project.id);
       const idx = list.findIndex(p => p.proposalId === proposalId);
       if (idx === -1) return send(res, 404, { error: 'Proposal not found.' });
+      const rawIntel = await loadProjectIntelligence(workspace, project);
+      const intel = rawIntel?.visualAnalysis
+        ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
+        : rawIntel;
+      const semFp = computeSemanticInputFingerprint({ project, intelligence: intel });
+      const semanticAnalysis = await loadProjectSemanticAnalysis(workspace, project.id, { currentFingerprint: semFp });
       const { newEdl, proposal: appliedProposal } = applyApprovedProposal({
         project,
-        proposal: list[idx]
+        proposal: list[idx],
+        semanticAnalysis
       });
       list[idx] = appliedProposal;
       await saveProjectProposals(workspace, project.id, list);
@@ -2044,12 +2054,15 @@ const server = http.createServer(async (req, res) => {
         ? { ...rawIntel, visualAnalysis: projectVisualAnalysisToTimeline(rawIntel.visualAnalysis, project) }
         : rawIntel;
       const sourceRecs = Array.isArray(body.recommendations) ? body.recommendations : (saved?.recommendations ?? []);
+      const semFp = computeSemanticInputFingerprint({ project, intelligence: intel });
+      const semanticAnalysis = await loadProjectSemanticAnalysis(workspace, project.id, { currentFingerprint: semFp });
       const proposal = convertRecommendationsToProposedEdl({
         project,
         baseEdl: project.edl,
         recommendations: sourceRecs,
         approvedRecommendationIds: body.approvedRecommendationIds ?? [],
         intelligence: intel,
+        semanticAnalysis,
         upstreamStatus: saved?.upstreamStatus ?? null
       });
       if (body.persist !== false) {

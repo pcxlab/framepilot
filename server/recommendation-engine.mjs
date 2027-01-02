@@ -3,7 +3,12 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { atomicWriteJson } from './process-utils.mjs';
 import { createEmptyUnifiedDocument, mapExistingIntelligenceToUnified, validateUnderstandingDocument } from './content-intel.mjs';
-import { buildProposedEdl } from './proposed-edl.mjs';
+import { buildProposedEdl, evaluateSemanticTrimProtection } from './proposed-edl.mjs';
+import {
+  computeSemanticInputFingerprint,
+  loadProjectSemanticAnalysis,
+  validateSemanticEnvelope
+} from './semantic-events.mjs';
 import { classifySyncVerification } from './sync.mjs';
 import {
   assessWhisperLanguageCompatibility,
@@ -64,6 +69,94 @@ function deterministicRecId({ projectId, category, type, startTime, endTime, ref
  * Uses strictly available evidence from content understanding, real FFmpeg intelligence,
  * EDL segments, and sync records. Never invents problems or invokes external AI APIs.
  */
+/**
+ * Resolves and validates semantic evidence for recommendation consumption.
+ * Strictly read-only — never writes or mutates `semantic.json`.
+ * Only a validated, complete, current, non-mock analysis matching the current
+ * project fingerprint is marked `trusted: true`.
+ */
+export async function resolveTrustedSemanticState({
+  semanticAnalysis = null,
+  workspaceDir = null,
+  project = null,
+  intelligence = null
+} = {}) {
+  let loaded = semanticAnalysis;
+  if (!loaded && workspaceDir && project?.id) {
+    const currentFingerprint = computeSemanticInputFingerprint({ project, intelligence });
+    loaded = await loadProjectSemanticAnalysis(workspaceDir, project.id, { currentFingerprint });
+  }
+  if (!loaded || loaded.state === 'missing') {
+    return {
+      trusted: false,
+      state: 'missing',
+      currentStatus: null,
+      lastValidStatus: null,
+      isMock: false,
+      stale: false,
+      staleReason: null,
+      providerId: null,
+      providerKind: null,
+      analysisRunId: null,
+      inputFingerprint: null,
+      events: [],
+      raw: loaded ?? { state: 'missing', current: null, lastValid: null, stale: false, staleReason: null, errors: [] }
+    };
+  }
+
+  const current = loaded.current ?? null;
+  const isMock = Boolean(current?.provider?.kind === 'mock' || current?.provider?.isMock === true);
+  const envelopeCheck = current ? validateSemanticEnvelope(current) : { valid: false };
+  const trusted =
+    loaded.state === 'current' &&
+    loaded.stale !== true &&
+    Boolean(current) &&
+    current.status === 'complete' &&
+    envelopeCheck.valid &&
+    !isMock;
+
+  return {
+    trusted,
+    state: loaded.state,
+    currentStatus: loaded.currentStatus ?? current?.status ?? null,
+    lastValidStatus: loaded.lastValidStatus ?? loaded.lastValid?.status ?? null,
+    isMock,
+    stale: Boolean(loaded.stale),
+    staleReason: loaded.staleReason ?? (isMock ? 'Mock-only semantic fixture is not treated as real semantic inference.' : null),
+    providerId: current?.provider?.id ?? null,
+    providerKind: current?.provider?.kind ?? null,
+    analysisRunId: current?.analysisRunId ?? null,
+    inputFingerprint: current?.inputFingerprint?.fingerprint ?? null,
+    events: trusted ? current.semanticEvents ?? [] : [],
+    raw: loaded
+  };
+}
+
+function buildSemanticProvenance(ev, envelope) {
+  const isMapped = ev.timeMappingStatus === 'mapped';
+  return {
+    eventId: ev.id,
+    eventType: ev.eventType,
+    classification: ev.classification,
+    sourceId: ev.sourceId ?? null,
+    streamId: ev.streamId ?? null,
+    sourceStartSeconds: ev.sourceStartSeconds,
+    sourceEndSeconds: ev.sourceEndSeconds,
+    timelineStartSeconds: isMapped ? ev.timelineStartSeconds : null,
+    timelineEndSeconds: isMapped ? ev.timelineEndSeconds : null,
+    timeMappingStatus: ev.timeMappingStatus,
+    transcriptRefs: ev.transcriptRefs ?? [],
+    relatedEvents: ev.relatedEvents ?? [],
+    hypotheses: ev.hypotheses ?? [],
+    uncertaintyReasons: ev.uncertaintyReasons ?? [],
+    providerId: ev.provenance?.providerId ?? envelope?.provider?.id ?? null,
+    providerKind: ev.provenance?.providerKind ?? envelope?.provider?.kind ?? null,
+    isMock: Boolean(envelope?.provider?.isMock || ev.provenance?.providerKind === 'mock'),
+    analysisRunId: ev.provenance?.analysisRunId ?? envelope?.analysisRunId ?? null,
+    inputFingerprint: ev.provenance?.inputFingerprint ?? envelope?.inputFingerprint?.fingerprint ?? null
+  };
+}
+
 export function createDeterministicRecommendationProvider(options = {}) {
   const longSilenceThreshold = options.longSilenceSeconds ?? 2.0;
   const excessPauseThreshold = options.excessPauseSeconds ?? 0.8;
@@ -78,7 +171,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
     id: 'deterministic',
     kind: 'deterministic',
     label: 'Deterministic Evidence-Backed Recommendation Engine (no external AI)',
-    async generate({ project, understanding, intelligence }) {
+    async generate({ project, understanding, intelligence, semanticState = null }) {
       const projectId = project?.id ?? understanding?.projectId ?? 'unknown';
       const now = new Date().toISOString();
       const recs = [];
@@ -119,6 +212,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
         safeTrimWindow = null,
         contextDependencies = [],
         deliberatePause = null,
+        semanticProvenance = null,
         noisyVisualBurst = false,
         expectedEffect = null,
         risks = [],
@@ -192,6 +286,7 @@ export function createDeterministicRecommendationProvider(options = {}) {
           contextDependencies,
           ...(deliberatePause ? { deliberatePause } : {}),
           ...(safeTrimWindow ? { safeTrimWindow } : {}),
+          ...(semanticProvenance ? { semanticProvenance } : {}),
           ...(timeMapping ? { timeMapping } : {}),
           ...(noisyVisualBurst ? { noisyVisualBurst: true } : {}),
           conflictsWith: [],
@@ -555,8 +650,12 @@ export function createDeterministicRecommendationProvider(options = {}) {
         }
       }
 
-      // Lexical repetition vs deliberate recap (honest low/uncalibrated confidence, review-only)
-      const repFindings = detectRepetitionAndRecaps(captions, { minJaccard: repetitionMinJaccard });
+      // Lexical repetition vs deliberate recap (Unicode-safe, canonical timeline mapping, review-only)
+      const repFindings = detectRepetitionAndRecaps(captions, {
+        minJaccard: repetitionMinJaccard,
+        project,
+        language: intelligence?.model?.language ?? null
+      });
       for (const rf of repFindings) {
         const curMap = resolveEventTimeMapping(rf.current, { project, kind: 'interval' });
         const contextDependencies = detectContextDependencies({
@@ -607,6 +706,157 @@ export function createDeterministicRecommendationProvider(options = {}) {
             ? 'Confirm whether keeping this summary helps narrative closure.'
             : 'Compare both spoken segments side-by-side to distinguish a retake from an intentional clarification.'
         });
+      }
+
+      // E. Trusted semantic evidence (review-only mapping; never mutates EDL or bypasses trim gates)
+      if (semanticState?.trusted && Array.isArray(semanticState.events) && semanticState.events.length > 0) {
+        const semEnv = semanticState.raw?.current ?? null;
+        for (const ev of semanticState.events) {
+          const isMapped = ev.timeMappingStatus === 'mapped';
+          const tlStart = isMapped ? ev.timelineStartSeconds : null;
+          const tlEnd = isMapped ? ev.timelineEndSeconds : null;
+          const semProv = buildSemanticProvenance(ev, semEnv);
+          const firstRef = ev.transcriptRefs?.[0] ?? null;
+          const excerptNote = firstRef?.excerpt ? ` Excerpt: "${firstRef.excerpt.slice(0, 120)}"` : '';
+          const evidenceItem = {
+            kind: 'semantic_event',
+            refId: ev.id,
+            sourceId: ev.sourceId ?? null,
+            streamId: ev.streamId ?? null,
+            sourceStartSeconds: ev.sourceStartSeconds,
+            sourceEndSeconds: ev.sourceEndSeconds,
+            timelineStartSeconds: tlStart,
+            timelineEndSeconds: tlEnd,
+            detail: `${ev.eventType} (${semProv.providerId}/${semProv.providerKind})${excerptNote}`
+          };
+          const commonFields = {
+            startTime: tlStart,
+            endTime: tlEnd,
+            findingKind: 'requires_review',
+            evidence: [evidenceItem],
+            sourceReferences: ev.sourceId ? lookupRef(streamLookup, ev.sourceId, ev.streamId) : [],
+            confidence: ev.confidence ?? { level: 'uncalibrated', score: null, basis: 'semantic-evidence' },
+            semanticProvenance: semProv
+          };
+
+          if (ev.eventType === 'topic_boundary') {
+            makeRec({
+              ...commonFields,
+              category: 'presentation',
+              type: 'chapter_opportunity',
+              actionType: 'add_chapter',
+              title: `Topic boundary: ${ev.explanation.slice(0, 64)}`,
+              description: `${ev.explanation}${excerptNote}`,
+              severity: 'info',
+              rationale: 'Review-only chapter marker suggestion derived from validated semantic evidence.',
+              reviewGuidance: 'Confirm topic transition before adding manual chapter markers.'
+            });
+          } else if (ev.eventType === 'repeated_explanation' || ev.eventType === 'redundant_candidate') {
+            makeRec({
+              ...commonFields,
+              category: 'presentation',
+              type: ev.eventType,
+              actionType: 'review_repetition',
+              title: ev.eventType === 'repeated_explanation' ? 'Possible repeated explanation' : 'Candidate redundant explanation',
+              description: `${ev.explanation}${excerptNote}`,
+              severity: 'low',
+              rationale: 'Similar wording alone never proves redundancy; competing hypotheses (including intentional reinforcement/recap) must be reviewed.',
+              risks: ['Removing intentional reinforcement or clarification may harm comprehension.', ...(ev.uncertaintyReasons ?? [])],
+              reviewGuidance: 'Compare competing hypotheses and related segments before deciding to trim.'
+            });
+          } else if (ev.eventType === 'false_start' || ev.eventType === 'restart_retake') {
+            const linked = (ev.relatedEvents ?? []).map(r => `${r.relation}:${r.eventId}`).join(', ');
+            makeRec({
+              ...commonFields,
+              category: 'presentation',
+              type: ev.eventType,
+              actionType: 'review_content',
+              title: ev.eventType === 'false_start' ? 'Possible false start (review retake)' : 'Clean retake (preserve by default)',
+              description: `${ev.explanation}${linked ? ` [Linked: ${linked}]` : ''}${excerptNote}`,
+              severity: ev.eventType === 'false_start' ? 'low' : 'info',
+              rationale: 'Clean retakes are preserved by default; false starts stay review-only until explicitly approved.',
+              risks: ev.eventType === 'restart_retake' ? ['Do not remove clean retake take.'] : (ev.uncertaintyReasons ?? []),
+              reviewGuidance: 'Verify the linked take pair before making any manual cut.'
+            });
+          } else if (ev.eventType === 'mistake_correction') {
+            const linked = (ev.relatedEvents ?? []).map(r => `${r.relation}:${r.eventId}`).join(', ');
+            makeRec({
+              ...commonFields,
+              category: 'presentation',
+              type: 'mistake_correction',
+              actionType: 'review_content',
+              title: 'Mistake & correction detected (protect correction)',
+              description: `${ev.explanation}${linked ? ` [Linked: ${linked}]` : ''}${excerptNote}`,
+              severity: 'medium',
+              rationale: 'The corrected explanation must be preserved by default; any superseded mistake requires explicit human review.',
+              risks: ['Overlapping trims are blocked to protect the correction.', ...(ev.uncertaintyReasons ?? [])],
+              reviewGuidance: linked
+                ? 'Inspect linked mistake vs correction excerpts carefully before manual trimming.'
+                : 'Relationship between mistake and correction is incomplete; review manually.'
+            });
+          } else if (ev.eventType === 'meaningful_pause' || ev.eventType === 'preserve_marker') {
+            makeRec({
+              ...commonFields,
+              category: ev.eventType === 'meaningful_pause' ? 'pacing' : 'presentation',
+              type: ev.eventType,
+              actionType: 'review_content',
+              findingKind: 'verified',
+              title: ev.eventType === 'meaningful_pause' ? 'Protected meaningful pause' : 'Protected content marker',
+              description: `${ev.explanation}${excerptNote}`,
+              severity: 'info',
+              rationale: 'Marked as preservation evidence; blocks overlapping automatic pause/freeze trims.',
+              reviewGuidance: 'Keep intact unless you intentionally override preservation during manual editing.'
+            });
+          } else if (ev.eventType === 'unnecessary_pause_candidate') {
+            makeRec({
+              ...commonFields,
+              category: 'pacing',
+              type: 'unnecessary_pause_candidate',
+              actionType: 'review_content',
+              title: 'Semantic pause candidate (safety gates still required)',
+              description: `${ev.explanation}${excerptNote}`,
+              severity: 'info',
+              rationale: 'Semantic classification alone never authorizes a trim; audio, visual, localized-activity, deliberate-pause, and sync gates remain mandatory.',
+              risks: ev.uncertaintyReasons ?? [],
+              reviewGuidance: 'Use the verified pause/freeze recommendation path after checking all safety gates.'
+            });
+          } else if (ev.eventType === 'uncertain_interpretation') {
+            makeRec({
+              ...commonFields,
+              category: 'presentation',
+              type: 'uncertain_interpretation',
+              actionType: 'review_content',
+              title: 'Uncertain semantic interpretation (review only)',
+              description: `${ev.explanation}${excerptNote}`,
+              severity: 'info',
+              rationale: 'Ambiguous or conflicting interpretation; blocks overlapping automatic trims.',
+              risks: ev.uncertaintyReasons ?? [],
+              reviewGuidance: 'Review alternative hypotheses manually before taking any action.'
+            });
+          }
+        }
+      }
+
+      // Apply semantic protection annotation to any trim_pause / trim_freeze recs
+      if (semanticState?.trusted && Array.isArray(semanticState.events) && semanticState.events.length > 0) {
+        for (const r of recs) {
+          if (r.actionType !== 'trim_pause' && r.actionType !== 'trim_freeze') continue;
+          const sCheck = evaluateSemanticTrimProtection({
+            start: r.startTime,
+            end: r.endTime,
+            semanticAnalysis: semanticState.raw
+          });
+          if (sCheck.blocked) {
+            r.findingKind = 'requires_review';
+            r.semanticProtection = {
+              blocked: true,
+              code: sCheck.code,
+              reason: sCheck.reason,
+              blockingEvents: sCheck.blockingEvents
+            };
+            r.risks = [...(r.risks ?? []), sCheck.reason];
+          }
+        }
       }
 
       for (const topic of understanding.topics ?? []) {
@@ -968,6 +1218,7 @@ export async function runRecommendationEngine({
   project,
   understanding = null,
   intelligence = null,
+  semanticAnalysis = null,
   workspaceDir = null,
   providerId = 'deterministic',
   provider = null,
@@ -1031,7 +1282,14 @@ export async function runRecommendationEngine({
     );
   }
 
-  const generated = await active.generate({ project, understanding: inputUnderstanding, intelligence });
+  const semanticState = await resolveTrustedSemanticState({
+    semanticAnalysis,
+    workspaceDir,
+    project,
+    intelligence
+  });
+
+  const generated = await active.generate({ project, understanding: inputUnderstanding, intelligence, semanticState });
   if (!Array.isArray(generated)) {
     throw new RecommendationEngineError('Provider generate() must return an array of recommendations.', 500, 'INVALID_PROVIDER_OUTPUT');
   }
@@ -1087,7 +1345,22 @@ export async function runRecommendationEngine({
 
   const conflictCount = mergedRecommendations.filter(r => (r.conflictsWith?.length ?? 0) > 0).length;
   const requiresReviewCount = mergedRecommendations.filter(r => r.findingKind === 'requires_review').length;
-  const upstreamStatus = summarizeUpstreamAnalysisStatus(intelligence, Boolean(understanding));
+  const upstreamStatus = {
+    ...summarizeUpstreamAnalysisStatus(intelligence, Boolean(understanding)),
+    semantic: {
+      state: semanticState.state,
+      currentStatus: semanticState.currentStatus,
+      lastValidStatus: semanticState.lastValidStatus,
+      trusted: semanticState.trusted,
+      isMock: semanticState.isMock,
+      stale: semanticState.stale,
+      staleReason: semanticState.staleReason,
+      providerId: semanticState.providerId,
+      providerKind: semanticState.providerKind,
+      analysisRunId: semanticState.analysisRunId,
+      inputFingerprint: semanticState.inputFingerprint
+    }
+  };
 
   const doc = {
     schemaVersion: RECOMMENDATION_ENGINE_SCHEMA_VERSION,
@@ -1134,6 +1407,7 @@ export function convertRecommendationsToProposedEdl({
   recommendations = [],
   approvedRecommendationIds = [],
   intelligence = null,
+  semanticAnalysis = null,
   upstreamStatus = null
 }) {
   if (!Array.isArray(recommendations)) {
@@ -1166,6 +1440,7 @@ export function convertRecommendationsToProposedEdl({
     recommendations: adapted,
     approvedRecommendationIds,
     intelligence,
+    semanticAnalysis,
     upstreamStatus
   });
 }

@@ -7,12 +7,124 @@ import { SUPPORTED_PROPOSED_ACTIONS, resolveEventTimeMapping } from './editing-q
 import { DEFAULT_VISUAL_PARAMS, isVisualAnalysisEnabled } from './visual-intel.mjs';
 import { isSilenceDetectionEnabled } from './audio-intel.mjs';
 import { isLocalizedActivityEnabled } from './localized-activity.mjs';
+import { validateSemanticEnvelope } from './semantic-events.mjs';
 import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_MIN_SEGMENT_DURATION_SECONDS = 0.25;
+export const SEMANTIC_OVERLAP_TOLERANCE_SECONDS = 0.05;
 const TRIM_EPS = 0.001;
 const VERIFIED_SYNC_STATES = new Set(['reference', 'verified_auto', 'inherited_same_source']);
+const SEMANTIC_BLOCKING_TYPES = new Set([
+  'preserve_marker',
+  'meaningful_pause',
+  'mistake_correction',
+  'uncertain_interpretation'
+]);
+
+/**
+ * Evaluates whether validated semantic evidence blocks a candidate timeline trim range.
+ * - Missing/absent semantic analysis does NOT block unrelated deterministic trims.
+ * - Unusable non-missing semantic state (stale, invalid, corrupt, failed, partial, unsupported)
+ *   fails closed (`SEMANTIC_EVIDENCE_UNUSABLE`).
+ * - Source-only unmapped events NEVER receive fabricated timeline positions and cannot block or
+ *   authorize a timeline trim.
+ * - Mapped `preserve_marker`, `meaningful_pause`, `mistake_correction` (protects correction),
+ *   and `uncertain_interpretation` block any overlapping cut within `toleranceSeconds`.
+ */
+export function evaluateSemanticTrimProtection({
+  start,
+  end,
+  semanticAnalysis = null,
+  toleranceSeconds = SEMANTIC_OVERLAP_TOLERANCE_SECONDS
+} = {}) {
+  if (!semanticAnalysis || semanticAnalysis.state === 'missing') {
+    return { blocked: false, code: null, reason: null, blockingEvents: [] };
+  }
+
+  const state = semanticAnalysis.state;
+  const current = semanticAnalysis.current ?? null;
+  if (
+    state === 'stale' ||
+    state === 'invalid' ||
+    state === 'corrupt' ||
+    state === 'unsupported_version' ||
+    state === 'failed' ||
+    state === 'partial' ||
+    semanticAnalysis.stale === true
+  ) {
+    return {
+      blocked: true,
+      code: 'SEMANTIC_EVIDENCE_UNUSABLE',
+      reason: semanticAnalysis.staleReason || `Semantic evidence state is "${state}"; cannot execute timeline trim until refreshed or resolved.`,
+      blockingEvents: []
+    };
+  }
+
+  if (state !== 'current' || !current || current.status !== 'complete') {
+    return {
+      blocked: true,
+      code: 'SEMANTIC_EVIDENCE_UNUSABLE',
+      reason: `Semantic analysis is not complete/current (state="${state}", status="${current?.status ?? 'none'}").`,
+      blockingEvents: []
+    };
+  }
+
+  const check = validateSemanticEnvelope(current);
+  if (!check.valid) {
+    return {
+      blocked: true,
+      code: 'SEMANTIC_EVIDENCE_UNUSABLE',
+      reason: 'Semantic analysis failed validation; cannot authorize timeline trim.',
+      blockingEvents: []
+    };
+  }
+
+  // Mock-only semantic envelopes do not represent real inference and cannot authorize cuts,
+  // nor should synthetic fixtures silently alter unrelated deterministic production trims.
+  if (current.provider?.kind === 'mock' || current.provider?.isMock === true) {
+    return { blocked: false, code: null, reason: null, blockingEvents: [], mockIgnored: true };
+  }
+
+  const tol = typeof toleranceSeconds === 'number' && Number.isFinite(toleranceSeconds) && toleranceSeconds >= 0
+    ? toleranceSeconds
+    : SEMANTIC_OVERLAP_TOLERANCE_SECONDS;
+
+  const blockingEvents = [];
+  for (const ev of current.semanticEvents ?? []) {
+    if (!SEMANTIC_BLOCKING_TYPES.has(ev.eventType)) continue;
+    // Never fabricate timeline coordinates for source-only unmapped events
+    if (ev.timeMappingStatus !== 'mapped') continue;
+    if (typeof ev.timelineStartSeconds !== 'number' || typeof ev.timelineEndSeconds !== 'number') continue;
+    if (ev.timelineStartSeconds <= end + tol && ev.timelineEndSeconds >= start - tol) {
+      blockingEvents.push({
+        id: ev.id,
+        eventType: ev.eventType,
+        timelineStartSeconds: ev.timelineStartSeconds,
+        timelineEndSeconds: ev.timelineEndSeconds,
+        explanation: ev.explanation
+      });
+    }
+  }
+
+  if (blockingEvents.length > 0) {
+    const primary = blockingEvents[0];
+    const code =
+      primary.eventType === 'preserve_marker' || primary.eventType === 'meaningful_pause'
+        ? 'SEMANTIC_PRESERVE_BLOCKED'
+        : primary.eventType === 'mistake_correction'
+          ? 'SEMANTIC_CORRECTION_PROTECTED'
+          : 'SEMANTIC_UNCERTAIN_BLOCKED';
+    return {
+      blocked: true,
+      code,
+      reason: `Overlaps semantic ${primary.eventType} "${primary.id}" (${primary.timelineStartSeconds}–${primary.timelineEndSeconds}s): ${primary.explanation}`,
+      blockingEvents
+    };
+  }
+
+  return { blocked: false, code: null, reason: null, blockingEvents: [] };
+}
 
 export function resolveMinSegmentDurationSeconds(fps = 30) {
   const safeFps = typeof fps === 'number' && Number.isFinite(fps) && fps > 0 ? fps : 30;
@@ -69,6 +181,7 @@ export function evaluateTrimExecutionGate({
   end,
   visualActivityAssessment = null,
   intelligence = null,
+  semanticAnalysis = null,
   project = null,
   baseEdl = null
 }) {
@@ -210,11 +323,23 @@ export function evaluateTrimExecutionGate({
     }
   }
 
+  // Semantic preserve/correction/uncertainty gate (never overrides existing gates)
+  const semanticCheck = evaluateSemanticTrimProtection({ start, end, semanticAnalysis });
+  if (semanticCheck.blocked) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: semanticCheck.code,
+      reason: semanticCheck.reason,
+      blockingEvents: semanticCheck.blockingEvents
+    };
+  }
+
   return {
     status: 'executable',
     executable: true,
     code: null,
-    reason: 'All safety, localized-activity, speech-boundary, and synchronization gates passed.'
+    reason: 'All safety, localized-activity, speech-boundary, semantic, and synchronization gates passed.'
   };
 }
 
@@ -971,6 +1096,7 @@ export function buildProposedEdl({
   recommendations = [],
   approvedRecommendationIds = [],
   intelligence = null,
+  semanticAnalysis = null,
   upstreamStatus = null
 }) {
   if (!baseEdl || typeof baseEdl !== 'object') {
@@ -1137,6 +1263,7 @@ export function buildProposedEdl({
         end: safeWinEnd,
         visualActivityAssessment,
         intelligence,
+        semanticAnalysis,
         project,
         baseEdl: proposedEdl
       });
@@ -1446,7 +1573,7 @@ export function approveProposal(proposal, { decision, proposalId, baseEdlHash, b
  * Never mutates the existing approved EDL object, preserves full version history,
  * leaves `project.sync` untouched, and preserves existing saved graphics.
  */
-export function applyApprovedProposal({ project, proposal }) {
+export function applyApprovedProposal({ project, proposal, semanticAnalysis = null }) {
   if (!project?.edl) {
     throw new ProposedEdlError('Project has no base EDL to apply against.', 400, 'NO_BASE_EDL');
   }
@@ -1505,6 +1632,26 @@ export function applyApprovedProposal({ project, proposal }) {
         400,
         'DISALLOWED_OPERATION'
       );
+    }
+  }
+
+  // Re-evaluate semantic safety on apply if semantic evidence is supplied and proposal includes executable trims
+  if (semanticAnalysis) {
+    for (const op of proposal.operations ?? []) {
+      if (op.executionStatus === 'executable' && (op.actionType === 'trim_pause' || op.actionType === 'trim_freeze')) {
+        const sCheck = evaluateSemanticTrimProtection({
+          start: op.target?.timelineStartSeconds,
+          end: op.target?.timelineEndSeconds,
+          semanticAnalysis
+        });
+        if (sCheck.blocked) {
+          throw new ProposedEdlError(
+            `Cannot apply trim "${op.id}": ${sCheck.reason}`,
+            409,
+            sCheck.code || 'SEMANTIC_EVIDENCE_UNUSABLE'
+          );
+        }
+      }
     }
   }
 

@@ -132,6 +132,11 @@ export const SUPPORTED_PROPOSED_ACTIONS = {
     directEdlPatch: false,
     label: 'Recorded for manual review of potentially repeated narration.'
   },
+  review_content: {
+    executionMode: 'manual_review_operation',
+    directEdlPatch: false,
+    label: 'Recorded for manual editorial review of semantic content evidence.'
+  },
   add_chapter: {
     executionMode: 'manual_review_operation',
     directEdlPatch: false,
@@ -502,30 +507,68 @@ export function assessDeliberatePause({ startTime, endTime, captions = [], shotB
   };
 }
 
-function tokenizeSignificant(text) {
-  return String(text ?? '')
+/**
+ * Unicode-safe significant-word tokenizer preserving Latin accents, Devanagari,
+ * Kannada, and other scripts (including combining marks and internal apostrophes).
+ * English stop words are applied only when language is explicitly English or when
+ * the input is pure ASCII with no non-English language specified.
+ */
+export function tokenizeSignificant(text, { language = null } = {}) {
+  const normalized = String(text ?? '')
+    .normalize('NFC')
     .toLowerCase()
-    .replace(/[^a-z0-9\s']/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s'’]/gu, ' ');
+  const lang = typeof language === 'string' && language.trim() ? language.trim().toLowerCase() : null;
+  const isPureAscii = /^[\x00-\x7F\s]*$/.test(normalized);
+  const applyEnglishStopWords =
+    lang === 'en' || lang === 'english' || (lang === null && isPureAscii);
+
+  return normalized
     .split(/\s+/)
-    .filter(w => w.length >= 3 && !STOP_WORDS.has(w));
+    .map(w => w.replace(/^['’]+|['’]+$/g, ''))
+    .filter(w => {
+      if (!w) return false;
+      const charLen = Array.from(w).length;
+      if (charLen < 3) return false;
+      if (applyEnglishStopWords && STOP_WORDS.has(w)) return false;
+      return true;
+    });
 }
 
 /**
  * Lexical redundancy vs deliberate recap detector (provider-independent, zero LLM).
- * Uses Jaccard overlap over significant tokens and explicit recap phrase markers.
+ * Uses Unicode-safe Jaccard overlap over significant tokens and explicit recap phrase markers.
+ * When `project` is supplied, maps timestamps canonically via `resolveEventTimeMapping`
+ * without leaking offsets across sources or fabricating coordinates for unmapped entries.
  * Always produces review-only candidates with explicit uncertainty caveats.
  */
-export function detectRepetitionAndRecaps(captions = [], { minTokens = 4, minJaccard = 0.6, maxLookbackSegments = 20 } = {}) {
+export function detectRepetitionAndRecaps(
+  captions = [],
+  { minTokens = 4, minJaccard = 0.6, maxLookbackSegments = 20, project = null, language = null } = {}
+) {
   const findings = [];
   const normalized = captions
-    .map(c => ({
-      raw: c,
-      text: String(c.text ?? '').trim(),
-      tokens: new Set(tokenizeSignificant(c.text)),
-      start: toFiniteOrNull(c.timelineStartSeconds ?? c.sourceStartSeconds),
-      end: toFiniteOrNull(c.timelineEndSeconds ?? c.sourceEndSeconds)
-    }))
-    .filter(x => x.text && x.start != null && x.end != null);
+    .map(c => {
+      const mapping = project ? resolveEventTimeMapping(c, { project, kind: 'interval' }) : null;
+      const start = project
+        ? mapping?.timelineStartSeconds ?? null
+        : toFiniteOrNull(c.timelineStartSeconds ?? c.sourceStartSeconds);
+      const end = project
+        ? mapping?.timelineEndSeconds ?? null
+        : toFiniteOrNull(c.timelineEndSeconds ?? c.sourceEndSeconds);
+      const mappingStatus = project ? mapping?.status ?? 'source_only_unmapped' : 'legacy_direct';
+      return {
+        raw: c,
+        text: String(c.text ?? '').trim(),
+        tokens: new Set(tokenizeSignificant(c.text, { language })),
+        start,
+        end,
+        mappingStatus,
+        sourceStartSeconds: toFiniteOrNull(c.sourceStartSeconds),
+        sourceEndSeconds: toFiniteOrNull(c.sourceEndSeconds)
+      };
+    })
+    .filter(x => x.text && x.start != null && x.end != null && x.end >= x.start);
 
   for (let i = 1; i < normalized.length; i++) {
     const cur = normalized[i];
@@ -557,8 +600,13 @@ export function detectRepetitionAndRecaps(captions = [], { minTokens = 4, minJac
         jaccard: best.jaccard,
         sharedTokens: best.shared,
         isRecapCue: isRecap,
+        sourceStartSeconds: cur.sourceStartSeconds,
+        sourceEndSeconds: cur.sourceEndSeconds,
         timelineStartSeconds: roundSec(cur.start),
         timelineEndSeconds: roundSec(cur.end),
+        timeMappingStatus: cur.mappingStatus,
+        priorSourceStartSeconds: best.prev.sourceStartSeconds,
+        priorSourceEndSeconds: best.prev.sourceEndSeconds,
         priorStartSeconds: roundSec(best.prev.start),
         priorEndSeconds: roundSec(best.prev.end)
       });
