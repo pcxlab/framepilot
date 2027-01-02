@@ -216,7 +216,7 @@ test('assessVisualActivityDuringSilence integrates localized activity, cursor cu
   assert.equal(cursor.cursorCueCount, 1);
   assert.match(cursor.reason, /pointer-like cursor cue/i);
 
-  // 3. Disabled/incomplete localized detector discloses limitation explicitly
+  // 3. Disabled localized detector with safeTrimWindow.safe=true MUST stay uncertain & non-trim-eligible
   const disabled = assessVisualActivityDuringSilence({
     startTime: 10,
     endTime: 14,
@@ -231,9 +231,10 @@ test('assessVisualActivityDuringSilence integrates localized activity, cursor cu
       }
     }
   });
-  assert.equal(disabled.classification, 'dead_air_candidate');
-  assert.match(disabled.reason, /localized detector disabled/i);
-  assert.match(disabled.reason, /subtle typing/i);
+  assert.equal(disabled.classification, 'uncertain');
+  assert.equal(disabled.trimEligible, false);
+  assert.equal(disabled.requiresManualReview, true);
+  assert.match(disabled.reason, /disabled/i);
 });
 
 test('localized-activity feature flag defaults enabled, is project-toggleable, preserves history when disabled, and re-projects offsets', async () => {

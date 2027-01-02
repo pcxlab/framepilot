@@ -724,7 +724,7 @@ export async function runVisualIntelligence({
           error: localizedErrors.length > 0 ? localizedErrors.join(' | ') : null
         }
       : preservedLocalized && Array.isArray(preservedLocalized.intervals) && preservedLocalized.intervals.length > 0
-        ? preservedLocalized
+        ? { ...preservedLocalized, preservedFromPriorRun: true }
         : {
             status: 'disabled',
             parameters: locParams,

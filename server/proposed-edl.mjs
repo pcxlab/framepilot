@@ -139,16 +139,83 @@ export function assessVisualActivityDuringSilence({
     }
   }
 
-  // Inspect optional localized screen-activity signal (typing, code edits, subtle UI transitions, cursor cues)
+  // Inspect localized screen-activity signal (typing, code edits, subtle UI transitions, cursor cues).
+  // Missing, failed, partial, disabled, stale, preserved-from-prior-run, unmapped, or conflicting
+  // localized evidence must NEVER be treated as proof of inactivity or authorize trimEligible=true.
   const la = va.localizedActivity ?? null;
-  const laUsable = Boolean(la && la.status === 'complete' && Array.isArray(la.intervals));
+  let laBlockReason = null;
+  if (!la || typeof la !== 'object') {
+    laBlockReason = 'Localized screen-activity evidence is missing; cannot confirm whether subtle screen activity occurs during silence.';
+  } else if (la.stale === true) {
+    laBlockReason = `Localized screen-activity evidence is stale${la.staleReason ? ` (${la.staleReason})` : ''}; re-run visual analysis before trimming.`;
+  } else if (la.preservedFromPriorRun === true) {
+    laBlockReason = 'Localized screen-activity detector was disabled on the latest run (historical intervals preserved only); cannot treat prior scan as current evidence.';
+  } else if (la.status !== 'complete') {
+    laBlockReason = `Localized screen-activity status is "${la.status ?? 'unknown'}"${la.error ? ` (${la.error})` : ''}; insufficient certainty to authorize trimming.`;
+  } else if (!Array.isArray(la.intervals)) {
+    laBlockReason = 'Localized screen-activity intervals are missing or malformed; insufficient certainty to authorize trimming.';
+  }
+
   let localizedMeaningfulCount = 0;
   let localizedCursorCueCount = 0;
   const localizedKinds = new Set();
 
   if (la && Array.isArray(la.intervals)) {
     for (const iv of la.intervals) {
-      const span = mapTime(iv, 'interval');
+      if (!iv || typeof iv !== 'object') {
+        if (!laBlockReason) laBlockReason = 'Localized screen-activity interval entry is malformed; review manually before trimming.';
+        continue;
+      }
+      // Validate raw interval bounds and detect explicit unmapped/conflicting timeline coordinates
+      const hasRawBounds =
+        typeof iv.sourceStartSeconds === 'number' &&
+        Number.isFinite(iv.sourceStartSeconds) &&
+        typeof iv.sourceEndSeconds === 'number' &&
+        Number.isFinite(iv.sourceEndSeconds) &&
+        iv.sourceStartSeconds >= 0 &&
+        iv.sourceEndSeconds >= iv.sourceStartSeconds;
+      const hasTlStart = iv.timelineStartSeconds !== undefined;
+      const hasTlEnd = iv.timelineEndSeconds !== undefined;
+      const explicitNullTl = iv.timelineStartSeconds === null || iv.timelineEndSeconds === null;
+      const invalidTlBounds =
+        (hasTlStart && iv.timelineStartSeconds !== null && (typeof iv.timelineStartSeconds !== 'number' || !Number.isFinite(iv.timelineStartSeconds))) ||
+        (hasTlEnd && iv.timelineEndSeconds !== null && (typeof iv.timelineEndSeconds !== 'number' || !Number.isFinite(iv.timelineEndSeconds))) ||
+        (typeof iv.timelineStartSeconds === 'number' && typeof iv.timelineEndSeconds === 'number' && iv.timelineEndSeconds < iv.timelineStartSeconds);
+
+      let span = null;
+      if (project?.edl?.segments?.length) {
+        const m = resolveEventTimeMapping(iv, { project, kind: 'interval' });
+        if (m.status === 'source_only_unmapped') {
+          if (!laBlockReason) laBlockReason = 'Localized screen-activity evidence is unmapped to the active EDL timeline; review manually before trimming.';
+        } else if (m.status !== 'outside_edl_trim') {
+          if (m.timelineStartSeconds == null || m.timelineEndSeconds == null) {
+            if (!laBlockReason) laBlockReason = 'Localized screen-activity evidence could not be mapped to the EDL timeline; review manually before trimming.';
+          } else {
+            // Detect conflict between persisted timeline coords and live EDL projection
+            if (
+              typeof iv.timelineStartSeconds === 'number' &&
+              typeof iv.timelineEndSeconds === 'number' &&
+              (Math.abs(iv.timelineStartSeconds - m.timelineStartSeconds) > 0.05 ||
+                Math.abs(iv.timelineEndSeconds - m.timelineEndSeconds) > 0.05)
+            ) {
+              if (!laBlockReason) laBlockReason = 'Localized screen-activity timeline coordinates conflict with the current EDL mapping; re-project or re-run analysis before trimming.';
+            }
+            span = { start: m.timelineStartSeconds, end: m.timelineEndSeconds };
+          }
+        }
+      } else {
+        if (!hasRawBounds || explicitNullTl || invalidTlBounds) {
+          if (!laBlockReason) laBlockReason = 'Localized screen-activity evidence has unmapped or invalid timeline coordinates; review manually before trimming.';
+        } else {
+          const s = Number(iv.timelineStartSeconds ?? iv.sourceStartSeconds);
+          const e = Number(iv.timelineEndSeconds ?? iv.sourceEndSeconds);
+          span = { start: s, end: e };
+        }
+      }
+
+      if (invalidTlBounds && !laBlockReason) {
+        laBlockReason = 'Localized screen-activity evidence has conflicting/invalid timeline bounds; review manually before trimming.';
+      }
       if (!span) continue;
       if (span.end > startTime && span.start < endTime) {
         if (iv.meaningful === true && (iv.kind === 'persistent_localized_change' || iv.kind === 'subtle_ui_change')) {
@@ -194,12 +261,29 @@ export function assessVisualActivityDuringSilence({
     };
   }
 
-  const eligible = rec?.safeTrimWindow ? rec.safeTrimWindow.safe === true : false;
   const cursorNote =
     localizedCursorCueCount > 0
       ? ` Note: ${localizedCursorCueCount} small pointer-like cursor cue(s) observed (supporting cue only, not proof of meaningful content).`
       : '';
-  const localizedUnavailable = !laUsable;
+
+  // Hard gate: unusable localized-activity evidence MUST remain uncertain and non-trim-eligible,
+  // even when `safeTrimWindow.safe === true` and `visualAnalysis.status === 'complete'`.
+  if (laBlockReason) {
+    return {
+      classification: 'uncertain',
+      trimEligible: false,
+      requiresManualReview: true,
+      sceneChangeCount: 0,
+      localizedActivityCount: 0,
+      cursorCueCount: localizedCursorCueCount,
+      localizedActivityStatus: la?.status ?? 'missing',
+      freezeCovered,
+      blackCovered,
+      reason: `${laBlockReason}${cursorNote}`
+    };
+  }
+
+  const eligible = rec?.safeTrimWindow ? rec.safeTrimWindow.safe === true : false;
   return {
     classification: eligible ? 'dead_air_candidate' : 'uncertain',
     trimEligible: eligible,
@@ -207,16 +291,14 @@ export function assessVisualActivityDuringSilence({
     sceneChangeCount: 0,
     localizedActivityCount: 0,
     cursorCueCount: localizedCursorCueCount,
-    localizedActivityStatus: la?.status ?? 'missing',
+    localizedActivityStatus: la.status,
     freezeCovered,
     blackCovered,
     reason: eligible
       ? blackCovered
-        ? `Covered by detected black frame with no scene changes${laUsable ? ' or localized activity' : ''} and safe speech boundaries — eligible reviewable dead-air trim candidate (requires explicit approval).${cursorNote}`
-        : localizedUnavailable
-          ? `No coarse scene changes detected (localized detector ${la?.status ?? 'unavailable'}; subtle typing, cursor movement, or small UI edits are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).${cursorNote}`
-          : `No coarse scene changes or localized screen activity detected (at ${la.parameters?.sampleFps ?? 2} fps grid diff; changes below threshold are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).${cursorNote}`
-      : `No coarse scene changes${laUsable ? ' or localized activity' : ''} detected, but a verified safe trim window is absent; remains review-only.${cursorNote}`
+        ? `Covered by detected black frame with no scene changes or localized activity and safe speech boundaries — eligible reviewable dead-air trim candidate (requires explicit approval).${cursorNote}`
+        : `No coarse scene changes or localized screen activity detected (at ${la.parameters?.sampleFps ?? 2} fps grid diff; changes below threshold are not ruled out) and speech boundaries are safe — reviewable dead-air candidate only (requires manual visual check and explicit approval).${cursorNote}`
+      : `No coarse scene changes or localized activity detected, but a verified safe trim window is absent; remains review-only.${cursorNote}`
   };
 }
 

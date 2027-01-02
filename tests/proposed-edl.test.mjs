@@ -316,7 +316,7 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
   assert.equal(natural.classification, 'natural_pause');
   assert.equal(natural.trimEligible, false);
 
-  // 3. Dead air with complete visual analysis & zero scene changes -> eligible reviewable trim candidate
+  // 3. Dead air with complete visual analysis, complete localized-activity scan (empty intervals), & zero scene changes -> eligible reviewable trim candidate
   const deadAir = assessVisualActivityDuringSilence({
     startTime: 10,
     endTime: 16,
@@ -325,7 +325,8 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
       visualAnalysis: {
         status: 'complete',
         stale: false,
-        events: [{ type: 'freeze', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 8, sourceEndSeconds: 20 }]
+        events: [{ type: 'freeze', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 8, sourceEndSeconds: 20 }],
+        localizedActivity: { status: 'complete', parameters: { sampleFps: 2 }, intervals: [] }
       }
     },
     project
@@ -365,7 +366,8 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
         events: [
           { type: 'freeze', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 8, sourceEndSeconds: 20 },
           { type: 'scene_change', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 12, score: 25 }
-        ]
+        ],
+        localizedActivity: { status: 'complete', parameters: { sampleFps: 2 }, intervals: [] }
       }
     },
     project
@@ -382,7 +384,8 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
       visualAnalysis: {
         status: 'complete',
         stale: false,
-        events: [{ type: 'scene_change', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 44, score: 14.844 }]
+        events: [{ type: 'scene_change', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 44, score: 14.844 }],
+        localizedActivity: { status: 'complete', parameters: { sampleFps: 2 }, intervals: [] }
       }
     },
     project
@@ -391,8 +394,8 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
   assert.equal(midScoreDemo.trimEligible, false);
   assert.equal(midScoreDemo.sceneChangeCount, 1);
 
-  // 7. Non-black dead-air candidate must honestly disclose coarse scdet/freezedetect limitation
-  assert.match(deadAir.reason, /subtle typing, cursor movement, or small UI edits are not ruled out/i);
+  // 7. Non-black dead-air candidate discloses sampling/threshold limitation honestly
+  assert.match(deadAir.reason, /grid diff; changes below threshold are not ruled out/i);
 
   // 8. Black-covered dead-air candidate states black-frame coverage explicitly
   const blackDeadAir = assessVisualActivityDuringSilence({
@@ -403,7 +406,8 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
       visualAnalysis: {
         status: 'complete',
         stale: false,
-        events: [{ type: 'black_frame', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 9, sourceEndSeconds: 15 }]
+        events: [{ type: 'black_frame', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 9, sourceEndSeconds: 15 }],
+        localizedActivity: { status: 'complete', parameters: { sampleFps: 2 }, intervals: [] }
       }
     },
     project
@@ -411,6 +415,86 @@ test('assessVisualActivityDuringSilence protects demos, natural pauses, and unce
   assert.equal(blackDeadAir.classification, 'dead_air_candidate');
   assert.equal(blackDeadAir.blackCovered, true);
   assert.match(blackDeadAir.reason, /black frame/i);
+});
+
+test('Closure 1.1.2: unusable localizedActivity states always remain uncertain and cannot be overridden by safeTrimWindow.safe', () => {
+  const baseEdl = makeBaseEdl();
+  const project = { id: 'proj-1', edl: baseEdl };
+  const safeRec = { safeTrimWindow: { safe: true, removableSeconds: 3.6, reason: 'safe' } };
+
+  const unusableCases = [
+    ['missing', undefined],
+    ['failed', { status: 'failed', intervals: [], error: 'FFmpeg pipe error' }],
+    ['partial', { status: 'partial', intervals: [], error: 'Secondary stream failed' }],
+    ['disabled', { status: 'disabled', intervals: [] }],
+    ['stale', { status: 'complete', stale: true, staleReason: 'Source changed', intervals: [] }],
+    ['preservedFromPriorRun', { status: 'complete', preservedFromPriorRun: true, intervals: [] }],
+    ['unmapped_stream', {
+      status: 'complete',
+      intervals: [{ id: 'lact-u', sourceId: 'other', streamId: 'unmapped-v', sourceStartSeconds: 2, sourceEndSeconds: 4, kind: 'cursor_only', meaningful: false, supportingCueOnly: true }]
+    }],
+    ['conflicting_timeline_coords', {
+      status: 'complete',
+      intervals: [{ id: 'lact-c', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 2, sourceEndSeconds: 4, timelineStartSeconds: 9, timelineEndSeconds: 11, kind: 'cursor_only', meaningful: false, supportingCueOnly: true }]
+    }]
+  ];
+
+  for (const [label, localizedActivity] of unusableCases) {
+    const va = { status: 'complete', stale: false, events: [] };
+    if (localizedActivity !== undefined) va.localizedActivity = localizedActivity;
+    const res = assessVisualActivityDuringSilence({
+      startTime: 10,
+      endTime: 14,
+      rec: safeRec,
+      intelligence: { visualAnalysis: va },
+      project
+    });
+    assert.equal(res.classification, 'uncertain', `${label} must be uncertain`);
+    assert.equal(res.trimEligible, false, `${label} must not be trim-eligible`);
+    assert.equal(res.requiresManualReview, true, `${label} must require manual review`);
+  }
+
+  // Meaningful localized activity overlapping the interval remains protected as meaningful_visual_demo
+  const meaningful = assessVisualActivityDuringSilence({
+    startTime: 10,
+    endTime: 14,
+    rec: safeRec,
+    intelligence: {
+      visualAnalysis: {
+        status: 'complete',
+        stale: false,
+        events: [],
+        localizedActivity: {
+          status: 'complete',
+          parameters: { sampleFps: 2 },
+          intervals: [{ id: 'lact-m', sourceId: 'm1', streamId: 'v1', sourceStartSeconds: 11, sourceEndSeconds: 13, kind: 'persistent_localized_change', meaningful: true, supportingCueOnly: false }]
+        }
+      }
+    },
+    project
+  });
+  assert.equal(meaningful.classification, 'meaningful_visual_demo');
+  assert.equal(meaningful.trimEligible, false);
+  assert.equal(meaningful.requiresManualReview, true);
+
+  // Completed localized-activity scan with valid empty intervals permits dead_air_candidate when safe
+  const validEmpty = assessVisualActivityDuringSilence({
+    startTime: 10,
+    endTime: 14,
+    rec: safeRec,
+    intelligence: {
+      visualAnalysis: {
+        status: 'complete',
+        stale: false,
+        events: [],
+        localizedActivity: { status: 'complete', parameters: { sampleFps: 2 }, intervals: [] }
+      }
+    },
+    project
+  });
+  assert.equal(validEmpty.classification, 'dead_air_candidate');
+  assert.equal(validEmpty.trimEligible, true);
+  assert.equal(validEmpty.requiresManualReview, true);
 });
 
 test('deterministic proposalKey, metadata preservation, language warnings, and invalid-range rejection', () => {
