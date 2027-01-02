@@ -9,8 +9,25 @@ import type {
   Project,
   ProposedEdlDocument,
   RecommendationStatusResponse,
-  RecommendationUpstreamStatus
+  RecommendationUpstreamStatus,
+  SemanticActiveJob,
+  SemanticAnalysisResponse,
+  SemanticStatusResponse
 } from '../types';
+import {
+  canTriggerSemanticRun,
+  filterSemanticEvents,
+  formatSemanticClassification,
+  formatSemanticConfidenceLabel,
+  formatSemanticErrorGuidance,
+  formatSemanticEventTimes,
+  formatSemanticEventTypeLabel,
+  formatSemanticLifecycleStatus,
+  formatSemanticProviderStatus,
+  summarizeSemanticRecommendationBadges,
+  summarizeUpstreamSemanticStatus,
+  type SemanticEventFilter
+} from '../semanticPresentation';
 import {
   buildAppliedHistoryRows,
   buildIntelSourceRows,
@@ -107,8 +124,17 @@ export function IntelligenceView({
   const [recBusyId, setRecBusyId] = useState<string | null>(null);
   const [proposals, setProposals] = useState<ProposedEdlDocument[]>([]);
 
+  const [semanticStatus, setSemanticStatus] = useState<SemanticStatusResponse | null>(null);
+  const [semanticData, setSemanticData] = useState<SemanticAnalysisResponse | null>(null);
+  const [semanticBusy, setSemanticBusy] = useState(false);
+  const [semanticCancelInFlight, setSemanticCancelInFlight] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
+  const [semanticFilter, setSemanticFilter] = useState<SemanticEventFilter>('all');
+  const [expandedSemanticEventId, setExpandedSemanticEventId] = useState<string | null>(null);
+
   const activeProjectIdRef = useRef<string>(project.id);
   const fetchGenRef = useRef<number>(0);
+  const semanticReqGenRef = useRef<number>(0);
 
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [catFilter, setCatFilter] = useState('all');
@@ -137,14 +163,18 @@ export function IntelligenceView({
 
     setError(null);
     try {
-      const [intelRes, statusRes, featRes, rStatusRes, propRes] = await Promise.all([
+      const [intelRes, statusRes, featRes, rStatusRes, propRes, semStatusRes, semDataRes] = await Promise.all([
         api.getIntelligence(),
         api.getIntelligenceStatus(),
         api.getFeatures().catch(() => null),
         api.getRecommendStatus(),
-        api.getProposals()
+        api.getProposals(),
+        api.getSemanticStatus().catch(() => null),
+        api.getSemanticAnalysis().catch(() => null)
       ]);
       if (!isCurrent()) return;
+      setSemanticStatus(semStatusRes);
+      setSemanticData(semDataRes);
       setIntelligence(intelRes.intelligence);
       const scopedJob =
         statusRes.activeJob && statusRes.activeJob.projectId === reqProjectId
@@ -190,6 +220,7 @@ export function IntelligenceView({
     // Immediately clear previous project's live status before loading the new project.
     activeProjectIdRef.current = project.id;
     fetchGenRef.current += 1;
+    semanticReqGenRef.current += 1;
     setLoading(true);
     setJob(null);
     setBusyOtherProject(false);
@@ -200,8 +231,47 @@ export function IntelligenceView({
     setRecUpstreamStatus(null);
     setRecBusyId(null);
     setSelectedRecIds(new Set());
+    setSemanticStatus(null);
+    setSemanticData(null);
+    setSemanticBusy(false);
+    setSemanticCancelInFlight(false);
+    setSemanticError(null);
+    setExpandedSemanticEventId(null);
     void refreshAll();
   }, [project.id, refreshAll]);
+
+  const semanticActiveJob: SemanticActiveJob | null =
+    semanticStatus?.activeJob && semanticStatus.activeJob.projectId === project.id
+      ? semanticStatus.activeJob
+      : null;
+
+  // Poll semantic status ONLY while a semantic job is actively running for the current project.
+  useEffect(() => {
+    if (!semanticActiveJob || semanticActiveJob.status !== 'running') return;
+    const pollProjectId = project.id;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const st = await api.getSemanticStatus();
+        if (cancelled || activeProjectIdRef.current !== pollProjectId) return;
+        setSemanticStatus(st);
+        const stillRunning = st.activeJob && st.activeJob.projectId === pollProjectId && st.activeJob.status === 'running';
+        if (!stillRunning) {
+          setSemanticCancelInFlight(false);
+          const data = await api.getSemanticAnalysis().catch(() => null);
+          if (!cancelled && activeProjectIdRef.current === pollProjectId && data) {
+            setSemanticData(data);
+          }
+        }
+      } catch {
+        // transient poll error; keep current view state
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [semanticActiveJob?.analysisRunId, semanticActiveJob?.status, project.id]);
 
   // Poll active intelligence jobs for the current project (or while another project holds the lock)
   useEffect(() => {
@@ -380,6 +450,79 @@ export function IntelligenceView({
     await handleRunAudio();
   }
 
+  async function handleRunSemanticAnalysis() {
+    const reqProjectId = project.id;
+    const reqGen = ++semanticReqGenRef.current;
+    const isCurrent = () => activeProjectIdRef.current === reqProjectId && semanticReqGenRef.current === reqGen;
+    setSemanticBusy(true);
+    setSemanticError(null);
+    setNotice(null);
+    try {
+      const res = await api.runSemanticAnalysis(
+        semanticStatus?.configuredProviderId ? { providerId: semanticStatus.configuredProviderId } : {}
+      );
+      if (!isCurrent()) return;
+      const [nextStatus, nextData] = await Promise.all([
+        api.getSemanticStatus().catch(() => null),
+        api.getSemanticAnalysis().catch(() => null)
+      ]);
+      if (!isCurrent()) return;
+      if (nextStatus) setSemanticStatus(nextStatus);
+      if (nextData) setSemanticData(nextData);
+      if (res.envelope.status === 'complete') {
+        setNotice(`Semantic analysis complete: ${res.envelope.semanticEvents.length} validated event(s). Evidence only (autoApply disabled).`);
+      } else if (res.envelope.status === 'partial') {
+        setNotice(`Semantic analysis partial: ${res.envelope.semanticEvents.length} valid event(s), ${res.rejectedCount} rejected. Prior complete lastValid preserved.`);
+      } else {
+        setSemanticError(res.envelope.error || 'Semantic analysis failed to produce valid events.');
+      }
+      setTab('semantic');
+    } catch (err) {
+      if (!isCurrent()) return;
+      setSemanticError(formatSemanticErrorGuidance(err));
+      const [nextStatus, nextData] = await Promise.all([
+        api.getSemanticStatus().catch(() => null),
+        api.getSemanticAnalysis().catch(() => null)
+      ]);
+      if (!isCurrent()) return;
+      if (nextStatus) setSemanticStatus(nextStatus);
+      if (nextData) setSemanticData(nextData);
+    } finally {
+      if (isCurrent()) {
+        setSemanticBusy(false);
+        setSemanticCancelInFlight(false);
+      }
+    }
+  }
+
+  async function handleCancelSemanticAnalysis() {
+    if (semanticCancelInFlight || !semanticActiveJob) return;
+    const reqProjectId = project.id;
+    setSemanticCancelInFlight(true);
+    setSemanticError(null);
+    try {
+      const res = await api.cancelSemanticAnalysis();
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      const [nextStatus, nextData] = await Promise.all([
+        api.getSemanticStatus().catch(() => null),
+        api.getSemanticAnalysis().catch(() => null)
+      ]);
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      if (nextStatus) setSemanticStatus(nextStatus);
+      if (nextData) setSemanticData(nextData);
+      if (res.cancelled) {
+        setNotice('Semantic analysis cancellation requested. Previously saved complete results remain preserved.');
+      }
+    } catch (err) {
+      if (activeProjectIdRef.current !== reqProjectId) return;
+      setSemanticError(formatSemanticErrorGuidance(err));
+    } finally {
+      if (activeProjectIdRef.current === reqProjectId) {
+        setSemanticCancelInFlight(false);
+      }
+    }
+  }
+
   async function handleGenerateRecommendations() {
     setBusyAction(true);
     setError(null);
@@ -542,6 +685,31 @@ export function IntelligenceView({
     if (tone === 'info' || tone === 'active') return 'pill-selected';
     return 'pill-muted';
   };
+
+  const semanticProviderDisplay = useMemo(
+    () => formatSemanticProviderStatus(semanticStatus, semanticData),
+    [semanticStatus, semanticData]
+  );
+  const semanticLifecycle = useMemo(
+    () => formatSemanticLifecycleStatus(semanticStatus, semanticData, semanticActiveJob),
+    [semanticStatus, semanticData, semanticActiveJob]
+  );
+  const semanticRunGate = useMemo(
+    () => canTriggerSemanticRun(semanticStatus, semanticActiveJob, intelligence, semanticBusy),
+    [semanticStatus, semanticActiveJob, intelligence, semanticBusy]
+  );
+  const semanticEvents = useMemo(
+    () => semanticData?.current?.semanticEvents ?? [],
+    [semanticData]
+  );
+  const filteredSemanticEvents = useMemo(
+    () => filterSemanticEvents(semanticEvents, semanticFilter),
+    [semanticEvents, semanticFilter]
+  );
+  const upstreamSemanticBadge = useMemo(
+    () => summarizeUpstreamSemanticStatus(recUpstreamStatus?.semantic),
+    [recUpstreamStatus?.semantic]
+  );
 
   const presenterSpans = useMemo(
     () => (edl?.segments ?? []).filter(s => s.presenter?.visible),
@@ -719,6 +887,7 @@ export function IntelligenceView({
           ['transcript', 'Transcript', overview.transcriptCount],
           ['visual', 'Visual', overview.sceneCount + overview.freezeCount + overview.blackCount],
           ['audio', 'Audio', overview.pauseCount + overview.speechCount],
+          ['semantic', 'Semantic', semanticEvents.length],
           ['recommendations', 'Recommendations', overview.totalRecommendations],
           ['proposals', 'Proposed EDL', proposals.length]
         ] as const).map(([key, label, count]) => (
@@ -892,6 +1061,85 @@ export function IntelligenceView({
                 )}
               </div>
             ))}
+          </div>
+
+          {/* Compact Semantic Provider Status Panel (explicit trigger only; never auto-runs) */}
+          <span className="stat-label intel-section-label">SEMANTIC ANALYSIS PROVIDER</span>
+          <div className="intel-semantic-panel" role="region" aria-label="Semantic analysis provider status">
+            <div className="intel-status-row-main">
+              <strong>{semanticProviderDisplay.configuredProviderId ?? 'No provider selected'}</strong>
+              <span className={`mini-pill ${toneToPill(semanticProviderDisplay.tone)}`}>
+                {semanticProviderDisplay.badgeLabel}
+              </span>
+              <span className="mini-pill pill-muted">{semanticProviderDisplay.kindLabel}</span>
+              <span className={`mini-pill ${toneToPill(semanticLifecycle.tone)}`}>
+                {semanticLifecycle.label}
+              </span>
+              {semanticProviderDisplay.model && (
+                <span className="mono-meta">model: {semanticProviderDisplay.model}</span>
+              )}
+              {semanticLifecycle.isTrustedRealEvidence ? (
+                <span className="mini-pill pill-ready">Trusted evidence</span>
+              ) : (
+                <span className="mini-pill pill-muted">
+                  {semanticLifecycle.isMockEvidence ? 'Mock / untrusted' : 'Real evidence unverified'}
+                </span>
+              )}
+            </div>
+            <div className="intel-actions-row">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={!semanticRunGate.canRun}
+                title={semanticRunGate.reason ?? 'Explicitly run semantic analysis on the current transcript'}
+                onClick={() => void handleRunSemanticAnalysis()}
+              >
+                <SparkIcon size={14} />
+                <span>{semanticBusy || semanticLifecycle.state === 'running' ? 'Running semantic…' : 'Run semantic analysis'}</span>
+              </button>
+              {semanticLifecycle.canCancel && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={semanticCancelInFlight}
+                  onClick={() => void handleCancelSemanticAnalysis()}
+                >
+                  {semanticCancelInFlight ? 'Cancelling…' : 'Cancel'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="link-btn btn-xs"
+                onClick={() => setTab('semantic')}
+              >
+                Inspect events ({semanticEvents.length})
+              </button>
+            </div>
+            <div className="intel-semantic-meta">
+              <div>{semanticProviderDisplay.privacyNotice}</div>
+              <div>{semanticProviderDisplay.verificationNotice}</div>
+              {(semanticProviderDisplay.supportedLanguages.length > 0 || semanticProviderDisplay.capabilities.length > 0) && (
+                <div>
+                  {semanticProviderDisplay.supportedLanguages.length > 0 && `Languages: ${semanticProviderDisplay.supportedLanguages.join(', ')}`}
+                  {semanticProviderDisplay.supportedLanguages.length > 0 && semanticProviderDisplay.capabilities.length > 0 && ' · '}
+                  {semanticProviderDisplay.capabilities.length > 0 && `Capabilities: ${semanticProviderDisplay.capabilities.join(', ')}`}
+                </div>
+              )}
+            </div>
+            {semanticProviderDisplay.missingPrerequisites.length > 0 && (
+              <div className="mono-meta intel-risk-line">
+                Missing: {semanticProviderDisplay.missingPrerequisites.join('; ')}
+              </div>
+            )}
+            {semanticError && (
+              <div className="edl-warning-row sev-error intel-banner" role="alert">
+                <AlertIcon size={14} />
+                <span>{semanticError}</span>
+              </div>
+            )}
+            {semanticLifecycle.hasLastValid && semanticLifecycle.state !== 'complete' && (
+              <div className="mono-meta">{semanticLifecycle.lastValidSummary}</div>
+            )}
           </div>
 
           {/* Grounded Source Attribution & Sync Provenance Rows */}
@@ -1309,6 +1557,219 @@ export function IntelligenceView({
             </div>
           )}
         </section>
+      ) : tab === 'semantic' ? (
+        <section className="edl-panel">
+          <div className="panel-head-inline">
+            <div className="panel-head-title">
+              <h2>Semantic Events</h2>
+              <span className={`mini-pill ${toneToPill(semanticLifecycle.tone)}`}>
+                {semanticLifecycle.label}
+              </span>
+              {semanticLifecycle.isTrustedRealEvidence ? (
+                <span className="mini-pill pill-ready">Trusted real evidence</span>
+              ) : (
+                <span className="mini-pill pill-muted">
+                  {semanticLifecycle.isMockEvidence ? 'Mock / test only' : 'Unverified / advisory'}
+                </span>
+              )}
+            </div>
+            <div className="intel-actions-row">
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                disabled={!semanticRunGate.canRun}
+                title={semanticRunGate.reason ?? 'Explicitly run semantic analysis on the current transcript'}
+                onClick={() => void handleRunSemanticAnalysis()}
+              >
+                <SparkIcon size={13} />
+                <span>{semanticBusy || semanticLifecycle.state === 'running' ? 'Running…' : 'Run semantic analysis'}</span>
+              </button>
+              {semanticLifecycle.canCancel && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={semanticCancelInFlight}
+                  onClick={() => void handleCancelSemanticAnalysis()}
+                >
+                  {semanticCancelInFlight ? 'Cancelling…' : 'Cancel'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="intel-semantic-panel">
+            <div className="mono-meta">
+              <strong>Provider:</strong> {semanticProviderDisplay.configuredProviderId ?? 'None'} ({semanticProviderDisplay.kindLabel})
+              {semanticProviderDisplay.model ? ` · model: ${semanticProviderDisplay.model}` : ''}
+              {' · '}
+              <strong>External transfer:</strong> {semanticProviderDisplay.externalDataTransfer ? (semanticProviderDisplay.externalConsentGranted ? 'Yes (backend consent granted)' : 'Blocked (consent required)') : 'No (local boundary)'}
+              {' · '}
+              <strong>Guarantees:</strong> evidence only · autoApply: false · manual run required
+            </div>
+            <div className="mono-meta">{semanticLifecycle.summary}</div>
+            {semanticLifecycle.actionHint && (
+              <div className="mono-meta">{semanticLifecycle.actionHint}</div>
+            )}
+            {semanticLifecycle.changedComponents.length > 0 && (
+              <div className="mono-meta intel-risk-line">
+                Changed since last run: {semanticLifecycle.changedComponents.join(', ')}
+              </div>
+            )}
+            {semanticLifecycle.errorDetail && (
+              <div className="mono-meta intel-risk-line">Detail: {semanticLifecycle.errorDetail}</div>
+            )}
+            {semanticLifecycle.hasLastValid && semanticLifecycle.state !== 'complete' && (
+              <div className="mono-meta">{semanticLifecycle.lastValidSummary}</div>
+            )}
+            {semanticError && (
+              <div className="edl-warning-row sev-error intel-banner" role="alert">
+                <AlertIcon size={14} />
+                <span>{semanticError}</span>
+              </div>
+            )}
+          </div>
+
+          <div className="intel-filters" role="group" aria-label="Filter semantic events by classification">
+            {([
+              ['all', `All (${semanticEvents.length})`],
+              ['preserve', `Protective (${semanticEvents.filter(e => e.classification === 'preserve').length})`],
+              ['review', `Review only (${semanticEvents.filter(e => e.classification === 'review').length})`],
+              ['candidate_trim', `Trim candidates (${semanticEvents.filter(e => e.classification === 'candidate_trim').length})`],
+              ['uncertain', `Uncertain (${semanticEvents.filter(e => e.classification === 'uncertain').length})`]
+            ] as const).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                className={`btn btn-xs ${semanticFilter === val ? 'btn-primary' : 'btn-secondary'}`}
+                aria-pressed={semanticFilter === val}
+                onClick={() => setSemanticFilter(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {semanticEvents.length === 0 ? (
+            <div className="empty-state">
+              <SparkIcon size={24} className="empty-icon-svg" />
+              <h3>{semanticLifecycle.label}</h3>
+              <p>{semanticRunGate.reason ?? semanticLifecycle.summary}</p>
+            </div>
+          ) : filteredSemanticEvents.length === 0 ? (
+            <p className="mono-meta">No semantic events match the selected filter.</p>
+          ) : (
+            <div className="intel-list">
+              {filteredSemanticEvents.map(ev => {
+                const cls = formatSemanticClassification(ev.classification);
+                const times = formatSemanticEventTimes(ev);
+                const confLabel = formatSemanticConfidenceLabel(ev.confidence);
+                const isExpanded = expandedSemanticEventId === ev.id;
+                const detailId = `sem-ev-detail-${ev.id}`;
+                const isMockEv = ev.provenance?.providerKind === 'mock';
+                return (
+                  <article key={ev.id} className={`intel-rec-card ${ev.stale ? 'is-stale' : ''}`}>
+                    <div className="intel-rec-head">
+                      <div className="intel-status-row-main">
+                        <span className={`mini-pill ${toneToPill(cls.tone)}`}>{cls.label}</span>
+                        <strong>{formatSemanticEventTypeLabel(ev.eventType)}</strong>
+                        {isMockEv && <span className="mini-pill pill-warn">Mock / test</span>}
+                        <span className="mini-pill pill-muted">conf: {confLabel}</span>
+                      </div>
+                      <div className="intel-rec-badges">
+                        <span className="mono-meta">{times.sourceLabel}</span>
+                        {times.hasValidTimelineJump && times.jumpSeconds !== null ? (
+                          <button
+                            type="button"
+                            className="intel-ts-btn"
+                            onClick={() => handleSeek(times.jumpSeconds)}
+                            title={previewVideoUrl ? 'Seek preview video to canonical timeline position' : 'Canonical timeline timestamp'}
+                          >
+                            {times.timelineLabel}
+                          </button>
+                        ) : (
+                          <span className="mini-pill pill-muted">{times.timelineLabel}</span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="intel-rec-desc">{ev.explanation}</p>
+                    <div className="intel-rec-foot">
+                      <span className="mono-meta">
+                        Source: {ev.sourceId ?? '—'}{ev.streamId ? ` / ${ev.streamId}` : ''} · suggested: {ev.suggestedAction.actionType} · review only · autoApply: false
+                      </span>
+                      <div className="intel-actions-row">
+                        {times.hasValidTimelineJump && times.jumpSeconds !== null && onInspectEdlRange && edl && (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              onInspectEdlRange({
+                                startSeconds: times.jumpSeconds!,
+                                endSeconds: ev.timelineEndSeconds ?? times.jumpSeconds!,
+                                label: formatSemanticEventTypeLabel(ev.eventType),
+                                source: 'recommendation',
+                                refId: ev.id
+                              })
+                            }
+                          >
+                            Inspect on EDL
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="link-btn btn-xs"
+                          aria-expanded={isExpanded}
+                          aria-controls={detailId}
+                          onClick={() => setExpandedSemanticEventId(isExpanded ? null : ev.id)}
+                        >
+                          {isExpanded ? 'Hide evidence' : 'Inspect evidence & provenance'}
+                        </button>
+                      </div>
+                    </div>
+                    {isExpanded && (
+                      <div id={detailId} className="intel-evidence-box">
+                        {ev.transcriptRefs.length > 0 && (
+                          <div className="intel-ev-group">
+                            <div className="intel-ev-heading">Transcript references</div>
+                            {ev.transcriptRefs.map((ref, idx) => (
+                              <div key={idx} className="mono-meta">
+                                [{ref.segmentId}] {ref.excerpt ? `“${ref.excerpt}”` : '(no excerpt)'}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {ev.hypotheses.length > 0 && (
+                          <div className="intel-ev-group">
+                            <div className="intel-ev-heading">Hypotheses</div>
+                            {ev.hypotheses.map((h, idx) => (
+                              <div key={idx} className="mono-meta">• {h.label}: {h.explanation}</div>
+                            ))}
+                          </div>
+                        )}
+                        {ev.uncertaintyReasons.length > 0 && (
+                          <div className="intel-ev-group">
+                            <div className="intel-ev-heading">Uncertainty</div>
+                            {ev.uncertaintyReasons.map((u, idx) => (
+                              <div key={idx} className="mono-meta intel-risk-line">• {u}</div>
+                            ))}
+                          </div>
+                        )}
+                        {ev.relatedEvents.length > 0 && (
+                          <div className="mono-meta">
+                            Related events: {ev.relatedEvents.map(r => `${r.relation} → ${r.eventId}`).join(', ')}
+                          </div>
+                        )}
+                        <div className="mono-meta">
+                          Provenance: {ev.provenance.providerId} ({ev.provenance.providerKind}
+                          {ev.provenance.model ? ` · ${ev.provenance.model}` : ''}) · run {ev.provenance.analysisRunId.slice(0, 8)} · lang: {ev.provenance.transcriptLanguageCompatibility} · conf basis: {ev.confidence.basis}
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
       ) : tab === 'recommendations' ? (
         <section className="edl-panel">
           <div className="panel-head-inline">
@@ -1365,6 +1826,15 @@ export function IntelligenceView({
               <option value="requires_review">requires_review</option>
             </select>
           </div>
+
+          {upstreamSemanticBadge && (
+            <div className={`intel-semantic-banner tone-${upstreamSemanticBadge.tone}`} role="status">
+              <SparkIcon size={14} />
+              <span>
+                <strong>{upstreamSemanticBadge.label}</strong> — {upstreamSemanticBadge.detail}
+              </span>
+            </div>
+          )}
 
           {recUpstreamStatus && (recUpstreamStatus.stale || recUpstreamStatus.partial || recUpstreamStatus.warnings.length > 0) && (() => {
             const flags = [
@@ -1495,6 +1965,24 @@ export function IntelligenceView({
                         ))}
                       </div>
                     )}
+                    {(() => {
+                      const semBadges = summarizeSemanticRecommendationBadges(rec);
+                      if (semBadges.length === 0) return null;
+                      return (
+                        <div className="intel-rec-badges">
+                          {semBadges.map((b, idx) => (
+                            <span key={idx} className={`mini-pill ${toneToPill(b.tone)}`} title={b.title}>
+                              {b.label}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                    {rec.semanticProtection?.blocked && (
+                      <p className="mono-meta intel-risk-line">
+                        Semantic protection ({rec.semanticProtection.code}): {rec.semanticProtection.reason}
+                      </p>
+                    )}
                     {rec.risks && rec.risks.length > 0 && (
                       <p className="mono-meta intel-risk-line">Risk / caution: {rec.risks.join(' · ')}</p>
                     )}
@@ -1592,6 +2080,30 @@ export function IntelligenceView({
                         {rec.ranking && (
                           <div className="mono-meta">
                             [ranking] {rec.ranking.priorityIndex}/100 ({rec.ranking.tier}) — {rec.ranking.factors.map(f => `${f.factor} ${f.delta >= 0 ? '+' : ''}${f.delta}`).join(', ')}
+                          </div>
+                        )}
+                        {rec.semanticProvenance && (
+                          <div className="intel-conflict-list">
+                            <div className="mono-meta">
+                              [semantic] {formatSemanticEventTypeLabel(rec.semanticProvenance.eventType)} · {rec.semanticProvenance.isMock ? 'MOCK/UNTRUSTED' : rec.semanticProvenance.providerKind ?? 'provider'}
+                              {rec.semanticProvenance.analysisRunId ? ` · run ${rec.semanticProvenance.analysisRunId.slice(0, 8)}` : ''}
+                              {' · '}map: {rec.semanticProvenance.timeMappingStatus}
+                            </div>
+                            {rec.semanticProvenance.hypotheses.map((h, idx) => (
+                              <div key={`h-${idx}`} className="mono-meta">• hypothesis {h.label}: {h.explanation}</div>
+                            ))}
+                            {rec.semanticProvenance.uncertaintyReasons.map((u, idx) => (
+                              <div key={`u-${idx}`} className="mono-meta intel-risk-line">• uncertainty: {u}</div>
+                            ))}
+                          </div>
+                        )}
+                        {rec.semanticProtection?.blocked && rec.semanticProtection.blockingEvents && rec.semanticProtection.blockingEvents.length > 0 && (
+                          <div className="intel-conflict-list">
+                            {rec.semanticProtection.blockingEvents.map((be, idx) => (
+                              <div key={`bp-${idx}`} className="mono-meta intel-risk-line">
+                                [semantic-block] {be.eventId ?? 'event'} ({be.eventType ?? be.classification ?? 'protective'}): {be.reason ?? rec.semanticProtection!.reason}
+                              </div>
+                            ))}
                           </div>
                         )}
                       </div>

@@ -50,10 +50,19 @@ To run genuine real-provider inference locally:
 ## 6. How to Verify a Real Provider Run
 1. Check `GET /api/intelligence/semantic/status` and confirm `ready: true` and expected `externalDataTransfer`.
 2. Ensure current audio intelligence (`transcription.status === 'ok'`) exists for the target disposable project.
-3. Run `POST /api/intelligence/semantic/run`.
+3. Run `POST /api/intelligence/semantic/run` (or click **Run semantic analysis** in the Intelligence view).
 4. Confirm response `envelope.status === 'complete'`, `envelope.provider.kind` is `'local-llm'` or `'cloud-llm'` (not `'mock'`), and downstream `runRecommendationEngine` reports `upstreamStatus.semantic.trusted === true`.
 
-## 7. Known Limitations & Deferred Work
-- **No real-provider execution was run on this host** during Milestone 8A.3 (no local LLM binary/model or external credentials/consent configured; network calls disallowed).
-- **Deferred to Milestone 8A.4:** Semantic Provider & Event Review UI.
+## 7. Intelligence UI Integration (Milestone 8A.4)
+- **Where it appears:**
+  - **Intelligence → Overview:** Compact **Semantic Analysis Provider** panel showing configured provider ID, kind (`Local LLM` vs `Cloud / external LLM` vs `Mock / test only`), backend readiness, model ID, supported languages/capabilities, external data transfer & consent notice, explicit **Run semantic analysis** button, and conditional **Cancel** button (visible only while a job is actively running).
+  - **Intelligence → Semantic tab:** Full semantic lifecycle banner, privacy/verification notice, `lastValid` preservation summary, classification filter chips (`All`, `Protective`, `Review only`, `Trim candidates`, `Uncertain`), and expandable event rows with evidence/transcript excerpts, competing hypotheses, uncertainty reasons, uncalibrated confidence display, and provenance.
+  - **Intelligence → Recommendations tab:** Surfaces `upstreamStatus.semantic` banner, `semanticProtection` blocked-trim reasons, `semanticProvenance` badges (including mock-vs-real distinction and source-only warning), hypotheses, and uncertainty inside each recommendation card.
+- **Explicit run & cancellation:** Analysis never starts automatically on tab open, project load, polling, or recommendation refresh. Duplicate runs are blocked while active. External endpoints clearly warn that redacted transcript text may leave the machine and require backend consent. No progress percentage is fabricated while running.
+- **Source vs. timeline ranges:** Source intervals are labeled `src MM:SS.ss→MM:SS.ss`. Canonical timeline intervals (`tl ...`) and jump actions appear **only** when `timeMappingStatus === 'mapped'`; `source_only_unmapped` and `outside_edl_trim` events never show fabricated timeline coordinates or jump links.
+- **Lifecycle states shown:** `not_configured`, `unavailable` / `consent required`, `idle` (`Not analyzed`), `running`, `complete`, `partial`, `failed`, `stale`, `unsupported` (`Unsupported schema`), `corrupt`, and `invalid`. Mock/test runs are explicitly labeled untrusted and excluded from recommendation trust.
+- **Safety:** Semantic events are strictly review-only (`autoApply: false`) with no direct apply button. `topic_boundary` remains a review-only suggestion (no chapter export/rendering). Existing proposal approval remains the sole path for EDL changes.
+
+## 8. Known Limitations & Deferred Work
+- **No real-provider execution was run on this host** during Milestones 8A.3–8A.4 (no local LLM binary/model or external credentials/consent configured; network calls disallowed). The UI truthfully reports real-provider evidence as unverified until a real backend run returns `status: 'complete'` from a non-mock provider.
 - **Deferred to Milestone 8A.5:** Real-recording semantic evaluation and prompt/quality calibration (including multilingual model benchmarking).

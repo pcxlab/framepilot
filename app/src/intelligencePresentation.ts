@@ -695,7 +695,7 @@ export function buildIntelSourceRows(intelligence: IntelligenceDocument | null |
   return rows;
 }
 
-export type IntelTabKey = 'overview' | 'transcript' | 'visual' | 'audio' | 'recommendations' | 'proposals';
+export type IntelTabKey = 'overview' | 'transcript' | 'visual' | 'audio' | 'semantic' | 'recommendations' | 'proposals';
 
 export type EditingIntelligenceFocusTarget = {
   tab?: IntelTabKey;

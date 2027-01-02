@@ -28,6 +28,10 @@ import type {
   RecommendationStatusResponse,
   RenderJobStatus,
   RenderOptions,
+  SemanticAnalysisResponse,
+  SemanticCancelResponse,
+  SemanticRunResponse,
+  SemanticStatusResponse,
   StreamPatch,
   StreamUpdateResponse,
   SyncState
@@ -49,7 +53,14 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `Request failed (${response.status})`;
-    throw new Error(errMsg);
+    const errCode =
+      data && typeof data === 'object' && 'code' in data && typeof (data as { code: unknown }).code === 'string'
+        ? (data as { code: string }).code
+        : undefined;
+    const err = new Error(errMsg) as Error & { code?: string; statusCode?: number };
+    if (errCode) err.code = errCode;
+    err.statusCode = response.status;
+    throw err;
   }
   return data as T;
 }
@@ -410,6 +421,24 @@ export const api = {
 
   cancelIntelligence: () =>
     request<{ activeJob: IntelligenceJobStatus }>('/api/intelligence/cancel', {
+      method: 'POST'
+    }),
+
+  getSemanticStatus: () =>
+    request<SemanticStatusResponse>('/api/intelligence/semantic/status'),
+
+  getSemanticAnalysis: () =>
+    request<SemanticAnalysisResponse>('/api/intelligence/semantic'),
+
+  runSemanticAnalysis: (payload: { providerId?: string; timeoutMs?: number; analysisConfig?: Record<string, unknown> } = {}) =>
+    request<SemanticRunResponse>('/api/intelligence/semantic/run', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  cancelSemanticAnalysis: () =>
+    request<SemanticCancelResponse>('/api/intelligence/semantic/cancel', {
       method: 'POST'
     }),
 

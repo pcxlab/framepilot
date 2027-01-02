@@ -1355,6 +1355,8 @@ export type EngineRecommendation = {
   reviewNote?: string | null;
   autoApply: boolean;
   createdAt: string;
+  semanticProvenance?: SemanticProvenance;
+  semanticProtection?: SemanticProtection;
 };
 
 export type WhisperLanguageCompatibility = {
@@ -1367,6 +1369,230 @@ export type WhisperLanguageCompatibility = {
   warning: string | null;
 };
 
+export type SemanticEventType =
+  | 'topic_boundary'
+  | 'repeated_explanation'
+  | 'false_start'
+  | 'restart_retake'
+  | 'mistake_correction'
+  | 'redundant_candidate'
+  | 'meaningful_pause'
+  | 'unnecessary_pause_candidate'
+  | 'preserve_marker'
+  | 'uncertain_interpretation';
+
+export type SemanticClassification = 'preserve' | 'review' | 'candidate_trim' | 'uncertain';
+export type SemanticTimeMappingStatus = 'mapped' | 'source_only_unmapped' | 'outside_edl_trim';
+export type SemanticProviderKind = 'mock' | 'deterministic' | 'local-llm' | 'cloud-llm';
+export type SemanticEnvelopeStatus = 'complete' | 'partial' | 'failed' | 'stale';
+export type SemanticLoadState =
+  | 'missing'
+  | 'current'
+  | 'partial'
+  | 'stale'
+  | 'failed'
+  | 'corrupt'
+  | 'unsupported_version'
+  | 'invalid';
+
+export type SemanticConfidence = {
+  level: 'low' | 'medium' | 'high' | 'uncalibrated';
+  score: number | null;
+  basis: string;
+};
+
+export type SemanticHypothesis = {
+  label: string;
+  explanation: string;
+};
+
+export type SemanticTranscriptRef = {
+  segmentId: string;
+  excerpt: string | null;
+};
+
+export type SemanticRelatedEvent = {
+  eventId: string;
+  relation: string;
+};
+
+export type SemanticEvent = {
+  schemaVersion: string;
+  id: string;
+  eventType: SemanticEventType;
+  classification: SemanticClassification;
+  sourceId: string | null;
+  streamId: string | null;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  timelineStartSeconds: number | null;
+  timelineEndSeconds: number | null;
+  timeMappingStatus: SemanticTimeMappingStatus;
+  transcriptRefs: SemanticTranscriptRef[];
+  relatedEvents: SemanticRelatedEvent[];
+  hypotheses: SemanticHypothesis[];
+  confidence: SemanticConfidence;
+  uncertaintyReasons: string[];
+  explanation: string;
+  suggestedAction: {
+    actionType: string;
+    autoApply: false;
+  };
+  provenance: {
+    providerId: string;
+    providerKind: SemanticProviderKind;
+    model: string | null;
+    analysisRunId: string;
+    analyzedAt: string;
+    inputFingerprint: string;
+    transcriptLanguageCompatibility: string;
+  };
+  stale?: boolean;
+};
+
+export type SemanticEnvelope = {
+  envelopeVersion: string;
+  schemaVersion: string;
+  projectId: string;
+  analysisRunId: string;
+  status: SemanticEnvelopeStatus;
+  provider: {
+    id: string;
+    kind: SemanticProviderKind;
+    model: string | null;
+    externalDataTransfer?: boolean;
+    isMock?: boolean;
+  };
+  inputFingerprint?: {
+    fingerprint: string;
+    edlIdentityAvailable?: boolean;
+    limitations?: string[];
+  };
+  createdAt: string;
+  updatedAt: string;
+  semanticEvents: SemanticEvent[];
+  validationSummary?: { valid: boolean; eventCount: number; errorCount: number };
+  rejectedEvents?: Array<{ index: number; code: string; reason: string }>;
+  error?: string | null;
+};
+
+export type SemanticAnalysisResponse = {
+  schemaVersion: string;
+  state: SemanticLoadState;
+  currentStatus: SemanticEnvelopeStatus | null;
+  lastValidStatus: SemanticEnvelopeStatus | null;
+  stale: boolean;
+  staleReason: string | null;
+  changedComponents: string[];
+  current: SemanticEnvelope | null;
+  lastValid: SemanticEnvelope | null;
+  errors: Array<{ code?: string; message?: string; path?: string } | string>;
+};
+
+export type SemanticProviderInfo = {
+  id: string;
+  kind: SemanticProviderKind | 'unknown';
+  label: string;
+  configured: boolean;
+  ready: boolean;
+  externalDataTransfer: boolean;
+  externalConsentGranted?: boolean;
+  hasApiKey?: boolean;
+  baseUrlHost?: string | null;
+  model?: string | null;
+  timeoutMs?: number;
+  supportedLanguages?: string[];
+  capabilities?: Record<string, boolean>;
+  missingPrerequisites?: string[];
+};
+
+export type SemanticActiveJob = {
+  analysisRunId: string;
+  projectId: string;
+  providerId: string;
+  status: 'running';
+  startedAt: string;
+};
+
+export type SemanticStatusResponse = {
+  schemaVersion: string;
+  configuredProviderId: string | null;
+  providers: SemanticProviderInfo[];
+  activeJob: SemanticActiveJob | null;
+  semanticState: {
+    state: SemanticLoadState;
+    currentStatus: SemanticEnvelopeStatus | null;
+    lastValidStatus: SemanticEnvelopeStatus | null;
+    stale: boolean;
+    staleReason: string | null;
+    changedComponents: string[];
+  };
+  guarantees: {
+    noAutoApply: boolean;
+    readOnlyOnEdl: boolean;
+    requiresExplicitRun: boolean;
+  };
+};
+
+export type SemanticRunResponse = {
+  envelope: SemanticEnvelope;
+  lastValid: SemanticEnvelope | null;
+  rejectedCount: number;
+};
+
+export type SemanticCancelResponse = {
+  cancelled: boolean;
+  projectId: string;
+};
+
+export type SemanticProvenance = {
+  eventId: string;
+  eventType: SemanticEventType;
+  classification: SemanticClassification;
+  sourceId: string | null;
+  streamId: string | null;
+  sourceStartSeconds: number;
+  sourceEndSeconds: number;
+  timelineStartSeconds: number | null;
+  timelineEndSeconds: number | null;
+  timeMappingStatus: SemanticTimeMappingStatus;
+  transcriptRefs: SemanticTranscriptRef[];
+  relatedEvents: SemanticRelatedEvent[];
+  hypotheses: SemanticHypothesis[];
+  uncertaintyReasons: string[];
+  providerId: string | null;
+  providerKind: SemanticProviderKind | null;
+  isMock: boolean;
+  analysisRunId: string | null;
+  inputFingerprint: string | null;
+};
+
+export type SemanticProtection = {
+  blocked: boolean;
+  code: string;
+  reason: string;
+  blockingEvents?: Array<{
+    eventId?: string;
+    eventType?: string;
+    classification?: string;
+    reason?: string;
+  }>;
+};
+
+export type RecommendationUpstreamSemanticStatus = {
+  state: SemanticLoadState | string;
+  currentStatus: SemanticEnvelopeStatus | null;
+  lastValidStatus: SemanticEnvelopeStatus | null;
+  trusted: boolean;
+  isMock: boolean;
+  stale: boolean;
+  staleReason: string | null;
+  providerId: string | null;
+  providerKind: SemanticProviderKind | null;
+  analysisRunId: string | null;
+  inputFingerprint: string | null;
+};
+
 export type RecommendationUpstreamStatus = {
   source: 'understanding' | 'intelligence_sidecar';
   stale: boolean;
@@ -1376,6 +1602,7 @@ export type RecommendationUpstreamStatus = {
   transcriptionStatus: string | null;
   visualStatus: string | null;
   languageCompatibility?: WhisperLanguageCompatibility | null;
+  semantic?: RecommendationUpstreamSemanticStatus | null;
   warnings: string[];
 };
 
