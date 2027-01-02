@@ -161,6 +161,7 @@ import {
   runManagedProcess
 } from './process-utils.mjs';
 import { scanWorkspaceStorage } from './storage.mjs';
+import { createOperationRegistry } from './operations.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -243,6 +244,7 @@ let activeIntelAbort = null;
 
 let activeUploads = 0;
 let activeProbes = 0;
+const operationRegistry = createOperationRegistry();
 let isShuttingDown = false;
 let shutdownPromise = null;
 
@@ -438,7 +440,8 @@ const server = http.createServer(async (req, res) => {
         totals: report.totals,
         categories: report.categories,
         projects: report.projects,
-        referenceSummary: report.referenceSummary
+        referenceSummary: report.referenceSummary,
+        sidecarCoverage: report.sidecarCoverage
       });
     }
 
@@ -456,7 +459,9 @@ const server = http.createServer(async (req, res) => {
         referenceSummary: report.referenceSummary,
         references: report.references,
         duplicateGroups: report.duplicateGroups,
-        weakDuplicateCandidates: report.weakDuplicateCandidates
+        weakDuplicateCandidates: report.weakDuplicateCandidates,
+        sidecarReferences: report.sidecarReferences,
+        sidecarCoverage: report.sidecarCoverage
       });
     }
 
@@ -519,6 +524,20 @@ const server = http.createServer(async (req, res) => {
     const openProjectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/open$/);
     if (req.method === 'POST' && openProjectMatch) {
       const targetId = sanitizeProjectId(decodeURIComponent(openProjectMatch[1]));
+      const blockingOps = operationRegistry.getBlockingForProject(project.id);
+      if (executionStarting && activeRender?.projectId === project.id && !blockingOps.some(o => o.type === 'render')) {
+        blockingOps.push({
+          id: activeRender.id ?? 'render-starting',
+          type: 'render',
+          projectId: project.id,
+          mediaIds: [],
+          startedAt: activeRender.startedAt ?? new Date().toISOString(),
+          label: 'render'
+        });
+      }
+      if (blockingOps.length > 0 && targetId !== project.id) {
+        return send(res, 409, operationRegistry.buildSwitchBlockedPayload(project.id, blockingOps));
+      }
       const loaded = await loadProjectById(targetId);
       if (!loaded) return send(res, 404, { error: 'Project not found.' });
       await saveProjectSnapshot(project);
@@ -543,6 +562,12 @@ const server = http.createServer(async (req, res) => {
 
       const id = randomUUID();
       const targetProjectId = project.id;
+      const uploadOp = operationRegistry.start({
+        type: 'upload',
+        projectId: targetProjectId,
+        mediaIds: [id],
+        label: name
+      });
       const targetDir = path.join(workspace, targetProjectId);
       const tempPath = path.join(targetDir, `${id}-${name}.part`);
       const storedPath = path.join(targetDir, `${id}-${name}`);
@@ -562,6 +587,7 @@ const server = http.createServer(async (req, res) => {
 
       let savedPath = null;
       let probeSlotAcquired = false;
+      let probeOp = null;
       try {
         const { sizeBytes } = await streamUploadToDisk({
           source: req,
@@ -584,6 +610,12 @@ const server = http.createServer(async (req, res) => {
         }
         activeProbes++;
         probeSlotAcquired = true;
+        probeOp = operationRegistry.start({
+          type: 'probe',
+          projectId: targetProjectId,
+          mediaIds: [id],
+          label: name
+        });
 
         // Only probe and register once the upload has completely finished on disk.
         const file = { id, name, path: storedPath, sizeBytes, importedAt: new Date().toISOString() };
@@ -615,6 +647,8 @@ const server = http.createServer(async (req, res) => {
         }
         throw error;
       } finally {
+        if (probeOp) operationRegistry.finish(probeOp.id);
+        operationRegistry.finish(uploadOp.id);
         if (probeSlotAcquired) activeProbes = Math.max(0, activeProbes - 1);
         activeUploads = Math.max(0, activeUploads - 1);
         req.removeListener('aborted', handleDisconnect);
@@ -679,7 +713,10 @@ const server = http.createServer(async (req, res) => {
       const targetProjectId = project.id;
       const preserveManual = body.preserveManual !== false;
       const working = structuredClone(project);
-      const syncResult = await runProjectSynchronization(working, { preserveManual });
+      const syncResult = await operationRegistry.run(
+        { type: 'sync', projectId: targetProjectId, label: 'sync' },
+        () => runProjectSynchronization(working, { preserveManual })
+      );
       if (project.id === targetProjectId) {
         project.sync = syncResult;
         project.updatedAt = new Date().toISOString();
@@ -1216,6 +1253,11 @@ const server = http.createServer(async (req, res) => {
         const working = structuredClone(project);
         const abortController = new AbortController();
         activeRenderAbort = abortController;
+        const renderOp = operationRegistry.start({
+          type: 'render',
+          projectId: targetProjectId,
+          label: jobId
+        });
 
         activeRender = {
           id: jobId,
@@ -1299,6 +1341,7 @@ const server = http.createServer(async (req, res) => {
             };
           })
           .finally(() => {
+            operationRegistry.finish(renderOp.id);
             if (activeRenderAbort === abortController) {
               activeRenderAbort = null;
             }
@@ -1566,16 +1609,19 @@ const server = http.createServer(async (req, res) => {
       }).catch(() => {});
       let report;
       try {
-        report = await runQualityAssurance({
-          project,
-          execution: {
-            ...execRecord,
-            compositionMetadata: execRecord.compositionMetadata ?? deliv?.compositionMetadata ?? null
-          },
-          outputPath: safeOut,
-          workspaceDir: workspace,
-          samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
-        });
+        report = await operationRegistry.run(
+          { type: 'qa', projectId: project.id, label: execId },
+          () => runQualityAssurance({
+            project,
+            execution: {
+              ...execRecord,
+              compositionMetadata: execRecord.compositionMetadata ?? deliv?.compositionMetadata ?? null
+            },
+            outputPath: safeOut,
+            workspaceDir: workspace,
+            samplingOptions: body?.samplingOptions && typeof body.samplingOptions === 'object' ? body.samplingOptions : {}
+          })
+        );
       } catch (qaErr) {
         await appendAuditEvent(workspace, {
           eventType: 'qa.failed',
@@ -1727,6 +1773,11 @@ const server = http.createServer(async (req, res) => {
       const working = structuredClone(project);
       const abortController = new AbortController();
       activeIntelAbort = abortController;
+      const visualIntelOp = operationRegistry.start({
+        type: 'intelligence',
+        projectId: targetProjectId,
+        label: 'visual'
+      });
 
       activeIntelJob = {
         id: jobId,
@@ -1812,6 +1863,7 @@ const server = http.createServer(async (req, res) => {
           };
         })
         .finally(() => {
+          operationRegistry.finish(visualIntelOp.id);
           if (activeIntelAbort === abortController) {
             activeIntelAbort = null;
           }
@@ -1875,6 +1927,11 @@ const server = http.createServer(async (req, res) => {
       const working = structuredClone(project);
       const abortController = new AbortController();
       activeIntelAbort = abortController;
+      const audioIntelOp = operationRegistry.start({
+        type: 'intelligence',
+        projectId: targetProjectId,
+        label: 'audio'
+      });
 
       const activeComponents = [];
       if (!skipSilence) activeComponents.push(SILENCE_DETECTION_FEATURE_ID);
@@ -1983,6 +2040,7 @@ const server = http.createServer(async (req, res) => {
           };
         })
         .finally(() => {
+          operationRegistry.finish(audioIntelOp.id);
           if (activeIntelAbort === abortController) {
             activeIntelAbort = null;
           }
@@ -2075,23 +2133,26 @@ const server = http.createServer(async (req, res) => {
         typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : null;
       const analysisConfig =
         body.analysisConfig && typeof body.analysisConfig === 'object' ? body.analysisConfig : null;
-      const result = await runSemanticAnalysis({
-        project: targetProject,
-        intelligence,
-        workspaceDir: workspace,
-        providerId,
-        timeoutMs,
-        analysisConfig,
-        getLiveInputFingerprint: async () => {
-          const latestProject = (await loadProjectById(targetProject.id)) ?? targetProject;
-          const latestIntel = await loadProjectIntelligence(workspace, latestProject);
-          return computeSemanticInputFingerprint({
-            project: latestProject,
-            intelligence: latestIntel,
-            analysisConfig
-          });
-        }
-      });
+      const result = await operationRegistry.run(
+        { type: 'intelligence', projectId: targetProject.id, label: 'semantic' },
+        () => runSemanticAnalysis({
+          project: targetProject,
+          intelligence,
+          workspaceDir: workspace,
+          providerId,
+          timeoutMs,
+          analysisConfig,
+          getLiveInputFingerprint: async () => {
+            const latestProject = (await loadProjectById(targetProject.id)) ?? targetProject;
+            const latestIntel = await loadProjectIntelligence(workspace, latestProject);
+            return computeSemanticInputFingerprint({
+              project: latestProject,
+              intelligence: latestIntel,
+              analysisConfig
+            });
+          }
+        })
+      );
       return send(res, 200, result);
     }
 

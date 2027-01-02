@@ -79,10 +79,10 @@ test('1. computes accurate byte totals across all 7 categories for synthetic wor
 
   await writeBytes(mediaPath, Buffer.alloc(100));
   await writeBytes(delivPath, Buffer.alloc(200));
-  await writeBytes(logPath, Buffer.alloc(30));
+  await writeBytes(logPath, Buffer.from(JSON.stringify({ schemaVersion: '1.0.0', projectId: 'p1', jobs: [] })));
   await writeBytes(auditPath, Buffer.alloc(40));
   await writeBytes(qaPath, Buffer.alloc(50));
-  await writeBytes(qaJsonPath, Buffer.alloc(25));
+  await writeBytes(qaJsonPath, Buffer.from(JSON.stringify({ schemaVersion: '1.0.0', projectId: 'p1', reports: [] })));
   await writeBytes(tempPath, Buffer.alloc(15));
   await writeBytes(frameCachePath, Buffer.alloc(35));
   await writeBytes(otherPath, Buffer.alloc(10));
@@ -96,6 +96,8 @@ test('1. computes accurate byte totals across all 7 categories for synthetic wor
     media: [{ id: 'm1', name: 'clip.mp4', path: mediaPath, sizeBytes: 100, streams: [] }]
   });
   const snapSize = (await fs.stat(path.join(ws, 'projects', 'p1.json'))).size;
+  const logSize = (await fs.stat(logPath)).size;
+  const qaJsonSize = (await fs.stat(qaJsonPath)).size;
 
   const report = await scanWorkspaceStorage({ workspaceRoot: ws, activeProjectId: 'p1' });
   assert.equal(report.schemaVersion, STORAGE_SCHEMA_VERSION);
@@ -109,13 +111,13 @@ test('1. computes accurate byte totals across all 7 categories for synthetic wor
   assert.deepEqual(report.categories.map(c => c.key), STORAGE_CATEGORIES);
   assert.equal(byCat.media.bytes, 100);
   assert.equal(byCat.deliverables.bytes, 200);
-  assert.equal(byCat.logs_executions.bytes, 70);
-  assert.equal(byCat.qa_reports.bytes, 75);
+  assert.equal(byCat.logs_executions.bytes, logSize + 40);
+  assert.equal(byCat.qa_reports.bytes, 50 + qaJsonSize);
   assert.equal(byCat.temp_cache.bytes, 50);
   assert.equal(byCat.other.bytes, 10);
   assert.equal(byCat.snapshots_metadata.bytes, 12 + 18 + snapSize);
 
-  const expectedTotal = 100 + 200 + 70 + 75 + 50 + 10 + 0 + 12 + 18 + snapSize;
+  const expectedTotal = 100 + 200 + logSize + 40 + 50 + qaJsonSize + 50 + 10 + 0 + 12 + 18 + snapSize;
   assert.equal(report.totals.physicalBytes, expectedTotal);
   assert.equal(report.totals.physicalFiles, 13);
   assert.equal(report.totals.projectsScanned, 1); // p1.edl-v1.json not counted as extra project

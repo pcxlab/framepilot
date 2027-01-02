@@ -41,6 +41,16 @@ const MEDIA_EXTENSIONS = new Set([
 
 const DEFAULT_MAX_ENTRIES = 50_000;
 const DEFAULT_MAX_DEPTH = 10;
+const DEFAULT_MAX_SIDECAR_BYTES = 10 * 1024 * 1024; // 10 MiB read cap per JSON sidecar
+
+const KNOWN_SIDECAR_FILES = [
+  { fileName: 'intelligence.json', sidecarType: 'intelligence' },
+  { fileName: 'semantic.json', sidecarType: 'semantic' },
+  { fileName: 'recommendations.json', sidecarType: 'recommendations' },
+  { fileName: 'proposals.json', sidecarType: 'proposals' },
+  { fileName: 'executions.json', sidecarType: 'executions' },
+  { fileName: 'qa-reports.json', sidecarType: 'qa_reports' }
+];
 
 const WEAK_DUPLICATE_DISCLAIMER =
   'Weak duplicate candidate based on filename and file size metadata only. No file contents were read or hashed; this is not proof of identical content.';
@@ -277,6 +287,32 @@ function summarizeMediaRoles(media) {
   return { roles, enabledStreamCount: enabledCount, totalStreamCount: streams.length };
 }
 
+function buildStreamToMediaLookup(project) {
+  const map = new Map();
+  const mediaList = Array.isArray(project?.media) ? project.media : [];
+  for (const media of mediaList) {
+    if (!media || typeof media !== 'object' || typeof media.id !== 'string' || !media.id) continue;
+    const streams = Array.isArray(media.streams) ? media.streams : [];
+    for (const stream of streams) {
+      if (stream && typeof stream === 'object' && typeof stream.id === 'string' && stream.id) {
+        map.set(stream.id, media.id);
+      }
+    }
+  }
+  return map;
+}
+
+function resolveMediaIdFromStreamId(streamId, streamToMedia = null) {
+  if (typeof streamId !== 'string' || !streamId.trim()) return null;
+  const trimmed = streamId.trim();
+  if (streamToMedia?.has(trimmed)) {
+    return streamToMedia.get(trimmed);
+  }
+  // Fallback for canonical FramePilot stream ID format: `<mediaId>:stream:<streamIndex>`
+  const match = trimmed.match(/^(.+):stream:\d+$/);
+  return match && match[1] ? match[1] : null;
+}
+
 function collectEdlMediaIds(project) {
   const ids = new Set();
   const segments = project?.edl?.segments;
@@ -300,31 +336,539 @@ function collectEdlMediaIds(project) {
   return ids;
 }
 
-function collectSyncMediaIds(project) {
+/**
+ * Extracts all media IDs referenced by `project.sync`.
+ * Supports the real persisted schema (`sync.referenceStreamId` and `sync.results` Record<streamId, SyncResult>)
+ * as well as legacy array/reference/pairs shapes defensively. Never mutates `project`.
+ */
+export function collectSyncMediaIds(project, streamToMedia = null) {
   const ids = new Set();
   const sync = project?.sync;
-  if (!sync || typeof sync !== 'object') return ids;
-  if (typeof sync.reference?.mediaId === 'string' && sync.reference.mediaId) {
-    ids.add(sync.reference.mediaId);
+  if (!sync || typeof sync !== 'object' || Array.isArray(sync)) return ids;
+
+  const lookup = streamToMedia instanceof Map ? streamToMedia : buildStreamToMediaLookup(project);
+  const addStream = streamId => {
+    const mediaId = resolveMediaIdFromStreamId(streamId, lookup);
+    if (mediaId) ids.add(mediaId);
+  };
+
+  // Current persisted schema: `sync.referenceStreamId`
+  if (typeof sync.referenceStreamId === 'string' && sync.referenceStreamId) {
+    addStream(sync.referenceStreamId);
   }
-  if (Array.isArray(sync.results)) {
-    for (const r of sync.results) {
-      if (r && typeof r.mediaId === 'string' && r.mediaId) ids.add(r.mediaId);
+  // Legacy defensive shape: `sync.reference.mediaId` / `sync.reference.streamId`
+  if (sync.reference && typeof sync.reference === 'object') {
+    if (typeof sync.reference.mediaId === 'string' && sync.reference.mediaId) {
+      ids.add(sync.reference.mediaId);
+    }
+    if (typeof sync.reference.streamId === 'string' && sync.reference.streamId) {
+      addStream(sync.reference.streamId);
     }
   }
+
+  // Current persisted schema: `sync.results` is a plain object keyed by streamId (`Record<streamId, SyncResult>`)
+  if (Array.isArray(sync.results)) {
+    for (const r of sync.results) {
+      if (!r || typeof r !== 'object') continue;
+      if (typeof r.mediaId === 'string' && r.mediaId) ids.add(r.mediaId);
+      if (typeof r.streamId === 'string' && r.streamId) addStream(r.streamId);
+    }
+  } else if (sync.results && typeof sync.results === 'object') {
+    for (const [keyStreamId, result] of Object.entries(sync.results)) {
+      if (!result || typeof result !== 'object') {
+        addStream(keyStreamId);
+        continue;
+      }
+      if (typeof result.mediaId === 'string' && result.mediaId) {
+        ids.add(result.mediaId);
+      }
+      if (typeof result.streamId === 'string' && result.streamId) {
+        addStream(result.streamId);
+      } else {
+        addStream(keyStreamId);
+      }
+    }
+  }
+
+  // Additional legacy/defensive containers
   if (Array.isArray(sync.streams)) {
     for (const s of sync.streams) {
-      if (s && typeof s.mediaId === 'string' && s.mediaId) ids.add(s.mediaId);
+      if (!s || typeof s !== 'object') continue;
+      if (typeof s.mediaId === 'string' && s.mediaId) ids.add(s.mediaId);
+      if (typeof s.streamId === 'string' && s.streamId) addStream(s.streamId);
     }
   }
   if (Array.isArray(sync.pairs)) {
     for (const p of sync.pairs) {
-      if (p?.reference?.mediaId) ids.add(p.reference.mediaId);
-      if (p?.target?.mediaId) ids.add(p.target.mediaId);
+      if (!p || typeof p !== 'object') continue;
+      if (typeof p?.reference?.mediaId === 'string' && p.reference.mediaId) ids.add(p.reference.mediaId);
+      if (typeof p?.reference?.streamId === 'string' && p.reference.streamId) addStream(p.reference.streamId);
+      if (typeof p?.target?.mediaId === 'string' && p.target.mediaId) ids.add(p.target.mediaId);
+      if (typeof p?.target?.streamId === 'string' && p.target.streamId) addStream(p.target.streamId);
       if (typeof p?.mediaId === 'string' && p.mediaId) ids.add(p.mediaId);
     }
   }
+
   return ids;
+}
+
+function classifySidecarPathStatus(rawPath, { workspaceRoot, platform, knownFileStats }) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return { pathStatus: 'not_applicable', normalizedPath: null };
+  }
+  const norm = normalizeCanonicalPath(rawPath, { workspaceRoot, platform });
+  if (!norm.ok) {
+    return { pathStatus: 'unresolved', normalizedPath: norm.displayPath };
+  }
+  if (!norm.inWorkspace) {
+    return { pathStatus: 'outside_workspace', normalizedPath: norm.canonicalPath };
+  }
+  const cached = knownFileStats?.get(norm.identityKey) ?? null;
+  if (!cached) {
+    return { pathStatus: 'missing', normalizedPath: norm.canonicalPath };
+  }
+  if (cached.isSymlink) {
+    return { pathStatus: 'unknown', normalizedPath: norm.canonicalPath };
+  }
+  if (cached.exists === true) {
+    return { pathStatus: 'in_workspace', normalizedPath: norm.canonicalPath };
+  }
+  if (cached.exists === false) {
+    return { pathStatus: 'missing', normalizedPath: norm.canonicalPath };
+  }
+  return { pathStatus: 'unknown', normalizedPath: norm.canonicalPath };
+}
+
+function extractSidecarReferencesFromDoc({
+  sidecarType,
+  sidecarFile,
+  projectId,
+  doc,
+  streamToMedia,
+  workspaceRoot,
+  platform,
+  knownFileStats
+}) {
+  const refs = [];
+  const warnings = [];
+  let schemaRecognized = true;
+
+  const pushRef = ({
+    mediaId = null,
+    streamId = null,
+    rawPath = null,
+    referenceKind = 'source_media',
+    lifecycleState = 'historical',
+    evidenceField
+  }) => {
+    const resolvedMediaId =
+      typeof mediaId === 'string' && mediaId.trim()
+        ? mediaId.trim()
+        : resolveMediaIdFromStreamId(streamId, streamToMedia);
+    const { pathStatus, normalizedPath } = classifySidecarPathStatus(rawPath, {
+      workspaceRoot,
+      platform,
+      knownFileStats
+    });
+    refs.push({
+      sidecarType,
+      sidecarFile,
+      projectId,
+      mediaId: resolvedMediaId,
+      streamId: typeof streamId === 'string' && streamId.trim() ? streamId.trim() : null,
+      path: normalizedPath,
+      pathStatus,
+      referenceKind,
+      lifecycleState,
+      evidenceField
+    });
+  };
+
+  if (sidecarType === 'intelligence') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+      schemaRecognized = false;
+    } else {
+      const hasKnownTop =
+        'audioSource' in doc || 'transcription' in doc || 'silence' in doc || 'visualAnalysis' in doc;
+      if (!hasKnownTop) {
+        schemaRecognized = false;
+      } else {
+        const audioState = doc.stale ? 'stale' : 'completed';
+        if (doc.audioSource && typeof doc.audioSource === 'object') {
+          if (doc.audioSource.mediaId || doc.audioSource.streamId) {
+            pushRef({
+              mediaId: doc.audioSource.mediaId ?? null,
+              streamId: doc.audioSource.streamId ?? null,
+              referenceKind: 'source_media',
+              lifecycleState: audioState,
+              evidenceField: 'audioSource'
+            });
+          }
+        }
+        const seenIntelPairs = new Set();
+        const addIntervalGroup = (items, evidenceField) => {
+          if (!Array.isArray(items)) return;
+          for (const item of items) {
+            if (!item || typeof item !== 'object') continue;
+            const sid = typeof item.streamId === 'string' ? item.streamId : null;
+            const mid = typeof item.sourceId === 'string' ? item.sourceId : null;
+            if (!sid && !mid) continue;
+            const key = `${evidenceField}|${mid ?? ''}|${sid ?? ''}`;
+            if (seenIntelPairs.has(key)) continue;
+            seenIntelPairs.add(key);
+            pushRef({
+              mediaId: mid,
+              streamId: sid,
+              referenceKind: 'source_media',
+              lifecycleState: audioState,
+              evidenceField
+            });
+          }
+        };
+        addIntervalGroup(doc.transcription?.segments, 'transcription.segments[]');
+        addIntervalGroup(doc.silence?.pauses, 'silence.pauses[]');
+        addIntervalGroup(doc.silence?.speechIntervals, 'silence.speechIntervals[]');
+
+        if (doc.visualAnalysis && typeof doc.visualAnalysis === 'object') {
+          const visualState = doc.visualAnalysis.stale ? 'stale' : 'completed';
+          if (Array.isArray(doc.visualAnalysis.sources)) {
+            doc.visualAnalysis.sources.forEach((src, i) => {
+              if (!src || typeof src !== 'object') return;
+              if (!src.mediaId && !src.streamId) return;
+              pushRef({
+                mediaId: src.mediaId ?? null,
+                streamId: src.streamId ?? null,
+                referenceKind: 'source_media',
+                lifecycleState: visualState,
+                evidenceField: `visualAnalysis.sources[${i}]`
+              });
+            });
+          }
+          if (Array.isArray(doc.visualAnalysis.keyframes)) {
+            doc.visualAnalysis.keyframes.forEach((kf, i) => {
+              if (!kf || typeof kf !== 'object') return;
+              if (!kf.sourceId && !kf.streamId && !kf.path) return;
+              pushRef({
+                mediaId: kf.sourceId ?? null,
+                streamId: kf.streamId ?? null,
+                rawPath: kf.path ?? null,
+                referenceKind: 'derived_frame',
+                lifecycleState: 'derived',
+                evidenceField: `visualAnalysis.keyframes[${i}]`
+              });
+            });
+          }
+        }
+      }
+    }
+  } else if (sidecarType === 'semantic') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.events)) {
+      schemaRecognized = false;
+    } else {
+      const state = doc.stale ? 'stale' : 'historical';
+      const seenSem = new Set();
+      doc.events.forEach((ev, i) => {
+        if (!ev || typeof ev !== 'object') return;
+        const mid = typeof ev.sourceId === 'string' ? ev.sourceId : null;
+        const sid = typeof ev.streamId === 'string' ? ev.streamId : null;
+        if (!mid && !sid) return;
+        const key = `${mid ?? ''}|${sid ?? ''}`;
+        if (seenSem.has(key)) return;
+        seenSem.add(key);
+        pushRef({
+          mediaId: mid,
+          streamId: sid,
+          referenceKind: 'source_media',
+          lifecycleState: state,
+          evidenceField: `events[${i}]`
+        });
+      });
+    }
+  } else if (sidecarType === 'recommendations') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.recommendations)) {
+      schemaRecognized = false;
+    } else {
+      doc.recommendations.forEach((rec, i) => {
+        if (!rec || typeof rec !== 'object') return;
+        const status = typeof rec.status === 'string' ? rec.status.toLowerCase() : '';
+        const lifecycleState =
+          status === 'dismissed' || status === 'applied' || status === 'rejected'
+            ? 'historical'
+            : 'pending';
+        if (rec.sourceId || rec.streamId) {
+          pushRef({
+            mediaId: rec.sourceId ?? null,
+            streamId: rec.streamId ?? null,
+            referenceKind: 'source_media',
+            lifecycleState,
+            evidenceField: `recommendations[${i}]`
+          });
+        }
+        if (Array.isArray(rec.sourceReferences)) {
+          rec.sourceReferences.forEach((sr, j) => {
+            if (!sr || typeof sr !== 'object') return;
+            if (!sr.mediaId && !sr.streamId) return;
+            pushRef({
+              mediaId: sr.mediaId ?? null,
+              streamId: sr.streamId ?? null,
+              referenceKind: 'source_media',
+              lifecycleState,
+              evidenceField: `recommendations[${i}].sourceReferences[${j}]`
+            });
+          });
+        }
+      });
+    }
+  } else if (sidecarType === 'proposals') {
+    if (!Array.isArray(doc)) {
+      schemaRecognized = false;
+    } else {
+      doc.forEach((prop, i) => {
+        if (!prop || typeof prop !== 'object') return;
+        const isHistorical = Boolean(prop.applied) || prop.approval?.status === 'rejected';
+        const lifecycleState = isHistorical ? 'historical' : 'pending';
+        const segs = prop.proposedEdl?.segments;
+        if (!Array.isArray(segs)) return;
+        const seenProp = new Set();
+        segs.forEach((seg, j) => {
+          if (!seg || typeof seg !== 'object') return;
+          for (const trackKey of ['audio', 'base', 'presenter', 'screen', 'video']) {
+            const tr = seg[trackKey];
+            if (!tr || typeof tr !== 'object') continue;
+            if (!tr.mediaId && !tr.streamId) continue;
+            const k = `${tr.mediaId ?? ''}|${tr.streamId ?? ''}`;
+            if (seenProp.has(k)) continue;
+            seenProp.add(k);
+            pushRef({
+              mediaId: tr.mediaId ?? null,
+              streamId: tr.streamId ?? null,
+              referenceKind: 'source_media',
+              lifecycleState,
+              evidenceField: `proposals[${i}].proposedEdl.segments[${j}].${trackKey}`
+            });
+          }
+        });
+      });
+    }
+  } else if (sidecarType === 'executions') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.jobs)) {
+      schemaRecognized = false;
+    } else {
+      doc.jobs.forEach((job, i) => {
+        if (!job || typeof job !== 'object') return;
+        const active = job.status === 'queued' || job.status === 'running';
+        const lifecycleState = active ? 'active' : 'historical';
+        if (typeof job.outputPath === 'string' && job.outputPath.trim()) {
+          pushRef({
+            rawPath: job.outputPath,
+            referenceKind: 'deliverable_output',
+            lifecycleState,
+            evidenceField: `jobs[${i}].outputPath`
+          });
+        }
+        if (typeof job.logPath === 'string' && job.logPath.trim()) {
+          pushRef({
+            rawPath: job.logPath,
+            referenceKind: 'execution_log',
+            lifecycleState,
+            evidenceField: `jobs[${i}].logPath`
+          });
+        }
+        if (Array.isArray(job.referencedMediaIds)) {
+          for (const mid of job.referencedMediaIds) {
+            if (typeof mid === 'string' && mid.trim()) {
+              pushRef({
+                mediaId: mid,
+                referenceKind: 'source_media',
+                lifecycleState,
+                evidenceField: `jobs[${i}].referencedMediaIds[]`
+              });
+            }
+          }
+        }
+      });
+    }
+  } else if (sidecarType === 'qa_reports') {
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.reports)) {
+      schemaRecognized = false;
+    } else {
+      doc.reports.forEach((rep, i) => {
+        if (!rep || typeof rep !== 'object') return;
+        if (typeof rep.outputPath === 'string' && rep.outputPath.trim()) {
+          pushRef({
+            rawPath: rep.outputPath,
+            referenceKind: 'deliverable_output',
+            lifecycleState: 'historical',
+            evidenceField: `reports[${i}].outputPath`
+          });
+        }
+        if (Array.isArray(rep.sampledFrames)) {
+          rep.sampledFrames.forEach((frame, j) => {
+            if (!frame || typeof frame !== 'object') return;
+            if (typeof frame.evidencePath === 'string' && frame.evidencePath.trim()) {
+              pushRef({
+                rawPath: frame.evidencePath,
+                referenceKind: 'qa_evidence',
+                lifecycleState: 'historical',
+                evidenceField: `reports[${i}].sampledFrames[${j}].evidencePath`
+              });
+            }
+          });
+        }
+      });
+    }
+  } else {
+    schemaRecognized = false;
+  }
+
+  if (!schemaRecognized) {
+    warnings.push(
+      makeWarning(
+        'sidecar_schema_unknown',
+        `Unrecognized schema in ${sidecarType} sidecar; coverage is incomplete.`,
+        sidecarFile
+      )
+    );
+  }
+
+  return { refs, warnings, schemaRecognized };
+}
+
+/**
+ * Safely scans known per-project JSON sidecars read-only for schema-grounded media/output references.
+ */
+export async function scanProjectSidecars({
+  projects,
+  workspaceRoot,
+  platform = process.platform,
+  fsOps = null,
+  knownFileStats = null,
+  maxSidecarBytes = DEFAULT_MAX_SIDECAR_BYTES
+}) {
+  const ops = resolveSnapshotFsOps(fsOps);
+  const pathApi = getPathApi(platform);
+  const sidecarReferences = [];
+  const scannedSidecars = [];
+  const warnings = [];
+  let partial = false;
+
+  for (const projEntry of projects) {
+    const rawProject = projEntry.raw ?? projEntry;
+    const projectId = projEntry.id ?? rawProject.id;
+    if (!projectId || typeof projectId !== 'string') continue;
+    const streamToMedia = buildStreamToMediaLookup(rawProject);
+
+    for (const def of KNOWN_SIDECAR_FILES) {
+      const relFile = `${projectId}/${def.fileName}`;
+      const fullPath = pathApi.join(workspaceRoot, projectId, def.fileName);
+      if (!isPathWithinRoot(workspaceRoot, fullPath, { platform, allowRoot: false })) {
+        partial = true;
+        warnings.push(makeWarning('path_outside_workspace', 'Skipped sidecar path outside workspace root.', relFile));
+        continue;
+      }
+
+      let st;
+      try {
+        st = await ops.lstat(fullPath);
+      } catch (err) {
+        const code = formatErrorCode(err);
+        if (code === 'ENOENT') continue; // Sidecar simply not generated yet for this project
+        partial = true;
+        warnings.push(makeWarning('sidecar_stat_error', `Unable to inspect sidecar metadata (${code}).`, relFile));
+        continue;
+      }
+
+      if (st.isSymbolicLink()) {
+        partial = true;
+        warnings.push(makeWarning('symlink_skipped', 'Skipped symlinked sidecar file.', relFile));
+        continue;
+      }
+      if (!st.isFile()) continue;
+
+      if (Number(st.size) > maxSidecarBytes) {
+        partial = true;
+        warnings.push(
+          makeWarning(
+            'sidecar_too_large',
+            `Skipped sidecar exceeding ${maxSidecarBytes} byte read limit.`,
+            relFile
+          )
+        );
+        continue;
+      }
+
+      let parsed;
+      try {
+        const raw = await ops.readFile(fullPath, 'utf8');
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        partial = true;
+        const code = formatErrorCode(err);
+        warnings.push(
+          makeWarning(
+            err instanceof SyntaxError ? 'sidecar_invalid_json' : 'sidecar_read_error',
+            `Failed to parse sidecar (${err instanceof SyntaxError ? 'SyntaxError' : code}).`,
+            relFile
+          )
+        );
+        continue;
+      }
+
+      const extracted = extractSidecarReferencesFromDoc({
+        sidecarType: def.sidecarType,
+        sidecarFile: relFile,
+        projectId,
+        doc: parsed,
+        streamToMedia,
+        workspaceRoot,
+        platform,
+        knownFileStats
+      });
+
+      scannedSidecars.push({
+        projectId,
+        sidecarType: def.sidecarType,
+        sidecarFile: relFile,
+        schemaRecognized: extracted.schemaRecognized,
+        referenceCount: extracted.refs.length
+      });
+
+      if (!extracted.schemaRecognized) partial = true;
+      for (const w of extracted.warnings) warnings.push(w);
+      for (const r of extracted.refs) sidecarReferences.push(r);
+    }
+  }
+
+  const counts = {
+    total: sidecarReferences.length,
+    active: 0,
+    pending: 0,
+    completed: 0,
+    stale: 0,
+    derived: 0,
+    historical: 0
+  };
+  for (const r of sidecarReferences) {
+    if (Object.prototype.hasOwnProperty.call(counts, r.lifecycleState)) {
+      counts[r.lifecycleState]++;
+    }
+  }
+
+  return {
+    sidecarReferences,
+    sidecarCoverage: {
+      scannedSidecars,
+      counts,
+      warnings,
+      limitations: [
+        'Current executions.json records do not persist source mediaIds inside jobs; only outputPath and logPath are recorded.',
+        'Current qa-reports.json records store outputPath and sampledFrames[].evidencePath, not source mediaIds.',
+        'audit.log.jsonl is intentionally not parsed as a live media dependency store (append-only audit history).'
+      ]
+    },
+    warnings,
+    partial
+  };
 }
 
 function extractArchiveSnapshotProjectId(fileName, knownProjectIds) {
@@ -468,7 +1012,8 @@ export async function collectMediaReferences({
     const projectName = projEntry.name ?? rawProject.name ?? projectId;
     const mediaList = Array.isArray(rawProject.media) ? rawProject.media : [];
     const edlMediaIds = collectEdlMediaIds(rawProject);
-    const syncMediaIds = collectSyncMediaIds(rawProject);
+    const streamToMedia = buildStreamToMediaLookup(rawProject);
+    const syncMediaIds = collectSyncMediaIds(rawProject, streamToMedia);
     const hasEdl = Boolean(rawProject.edl && Array.isArray(rawProject.edl.segments));
     const hasSync = Boolean(rawProject.sync && typeof rawProject.sync === 'object');
 
@@ -1065,6 +1610,35 @@ export async function scanWorkspaceStorage({
   if (refResult.partial) partial = true;
   for (const w of refResult.warnings) warnings.push(w);
 
+  // Scan known project JSON sidecars read-only for schema-grounded references
+  const sidecarResult = await scanProjectSidecars({
+    projects: Array.from(loaded.projects.values()),
+    workspaceRoot: rootResolved,
+    platform,
+    fsOps: ops,
+    knownFileStats
+  });
+  if (sidecarResult.partial) partial = true;
+  for (const w of sidecarResult.warnings) warnings.push(w);
+
+  // Attach additive sidecar source_media reference counts to inventory rows
+  for (const ref of refResult.references) {
+    let sidecarActiveCount = 0;
+    let sidecarPendingCount = 0;
+    let sidecarHistoricalCount = 0;
+    for (const sref of sidecarResult.sidecarReferences) {
+      if (sref.projectId !== ref.projectId) continue;
+      if (sref.referenceKind !== 'source_media') continue;
+      if (!ref.mediaId || sref.mediaId !== ref.mediaId) continue;
+      if (sref.lifecycleState === 'active') sidecarActiveCount++;
+      else if (sref.lifecycleState === 'pending') sidecarPendingCount++;
+      else sidecarHistoricalCount++;
+    }
+    ref.sidecarActiveCount = sidecarActiveCount;
+    ref.sidecarPendingCount = sidecarPendingCount;
+    ref.sidecarHistoricalCount = sidecarHistoricalCount;
+  }
+
   // Compute shared media bytes (unique physical bytes referenced by >= 2 distinct projects)
   const sharedKeys = new Set();
   const seenSharedBytes = new Set();
@@ -1195,6 +1769,8 @@ export async function scanWorkspaceStorage({
     },
     references: refResult.references,
     duplicateGroups: refResult.duplicateGroups,
-    weakDuplicateCandidates: refResult.weakDuplicateCandidates
+    weakDuplicateCandidates: refResult.weakDuplicateCandidates,
+    sidecarReferences: sidecarResult.sidecarReferences,
+    sidecarCoverage: sidecarResult.sidecarCoverage
   };
 }

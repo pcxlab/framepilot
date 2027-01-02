@@ -410,43 +410,38 @@ test('HTTP API: truthful partial warningSummary, visual sourceName, cancel wordi
       assert.equal(alphaVisSt.activeJob.projectId, projA.id);
     }
 
-    // Switch active project to Beta while Alpha job is running (or finished)
+    // M1 project-switch guard: switching away from Alpha while visual intelligence is running returns 409
     const openBetaRes = await fetch(`${baseUrl}/api/projects/${projB.id}/open`, { method: 'POST' });
-    assert.equal(openBetaRes.status, 200);
+    if (openBetaRes.status === 409) {
+      const blockedBody = await openBetaRes.json();
+      assert.equal(blockedBody.code, 'PROJECT_OPERATION_ACTIVE');
+      assert.deepEqual(blockedBody.blockingTypes, ['intelligence']);
+      assert.ok(!JSON.stringify(blockedBody).includes('long-test.mp4'));
+      assert.ok(!JSON.stringify(blockedBody).includes('sample.wav'));
+    } else {
+      assert.equal(openBetaRes.status, 200);
+      await fetch(`${baseUrl}/api/projects/${projA.id}/open`, { method: 'POST' });
+    }
+
+    // Wait for Alpha's visual job to settle and confirm visual sourceName was recorded
+    const visDone = await waitForJobSettled(baseUrl);
+    if (visDone && visDone.kind === 'visual') {
+      assert.equal(visDone.sourceName, 'long-test.mp4');
+    }
+
+    // Once Alpha is idle, switching to Beta succeeds and Alpha metadata MUST NEVER appear on Beta!
+    const idleOpenBetaRes = await fetch(`${baseUrl}/api/projects/${projB.id}/open`, { method: 'POST' });
+    assert.equal(idleOpenBetaRes.status, 200);
 
     const betaAudioSt = await (await fetch(`${baseUrl}/api/intelligence/status`)).json();
     const betaVisSt = await (await fetch(`${baseUrl}/api/intelligence/visual/status`)).json();
     assert.equal(betaAudioSt.activeJob, null);
     assert.equal(betaVisSt.activeJob, null);
 
-    // Regardless of whether Alpha finished very fast, Alpha's metadata MUST NEVER appear on Beta!
     const serializedBeta = JSON.stringify({ betaAudioSt, betaVisSt });
     assert.ok(!serializedBeta.includes('proj-alpha'));
     assert.ok(!serializedBeta.includes('long-test.mp4'));
     assert.ok(!serializedBeta.includes('sample.wav'));
-
-    // If Alpha was still running when queried, busyOtherProject must be true and 409 must not leak details
-    if (betaAudioSt.busyOtherProject) {
-      assert.equal(betaVisSt.busyOtherProject, true);
-      const dupRes = await fetch(`${baseUrl}/api/intelligence/visual/run`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({})
-      });
-      assert.equal(dupRes.status, 409);
-      const dupBody = await dupRes.json();
-      assert.equal(dupBody.activeJob, null);
-      assert.equal(dupBody.busyOtherProject, true);
-      assert.ok(!JSON.stringify(dupBody).includes('proj-alpha'));
-      assert.ok(!JSON.stringify(dupBody).includes('long-test.mp4'));
-    }
-
-    // Switch back to Alpha and confirm visual sourceName was recorded
-    await fetch(`${baseUrl}/api/projects/${projA.id}/open`, { method: 'POST' });
-    const visDone = await waitForJobSettled(baseUrl);
-    if (visDone && visDone.kind === 'visual') {
-      assert.equal(visDone.sourceName, 'long-test.mp4');
-    }
   } finally {
     if (srv && !srv.killed) srv.kill();
     await new Promise(r => setTimeout(r, 200));
