@@ -253,3 +253,97 @@ test('runAudioIntelligence handles video-only, missing model partial failure, re
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('parseWhisperNdjson rejects null/empty/zero-length/beyond-duration entries and reports overlaps', () => {
+  const raw = [
+    '{"start":0,"end":2000,"text":"First"}',
+    '{"start":1972,"end":3000,"text":"Overlap"}',
+    '{"start":null,"end":1000,"text":"NullStart"}',
+    '{"start":"","end":1000,"text":"EmptyStart"}',
+    '{"start":3000,"end":3000,"text":"ZeroLen"}',
+    '{"start":12000,"end":14000,"text":"PastEnd"}',
+    '{"start":5000,"end":4000,"text":"Reversed"}'
+  ].join('\n');
+
+  const parsed = parseWhisperNdjson(raw, {
+    sourceId: 'm1',
+    streamId: 'a1',
+    syncMapping: { aligned: true, offsetSeconds: 2.0 },
+    maxDurationSeconds: 10.0
+  });
+  assert.deepEqual(parsed.segments.map(s => s.text), ['First', 'Overlap']);
+  assert.equal(parsed.timestampIssues.length, 1);
+  assert.equal(parsed.timestampIssues[0].type, 'overlap');
+  assert.equal(parsed.timestampIssues[0].segmentId, 'tr-0002');
+  assert.equal(parsed.timestampIssues[0].overlapSeconds, 0.028);
+});
+
+test('projectIntelligenceToTimeline does not apply audioSource offset to foreign source/stream segments', () => {
+  const project = {
+    id: 'p-cross',
+    media: [{ id: 'm1', name: 'a.mp4', sizeBytes: 100, durationSeconds: 20, streams: [{ id: 'a1', streamIndex: 0, type: 'audio', enabled: true, category: 'audio', priority: 'primary', syncReference: false, durationSeconds: 20 }] }],
+    sync: { version: 2, status: 'complete', referenceStreamId: 'ref', results: { a1: { streamId: 'a1', offsetSeconds: 25.0, status: 'synchronized', manual: false, confidence: 0.99 } } }
+  };
+  const intel = {
+    schemaVersion: INTELLIGENCE_SCHEMA_VERSION,
+    projectId: 'p-cross',
+    status: 'complete',
+    audioSource: { mediaId: 'm1', mediaName: 'a.mp4', streamId: 'a1', streamIndex: 0, fingerprint: 'fp' },
+    transcription: {
+      status: 'ok',
+      segments: [
+        { id: 'tr-1', sourceId: 'm1', streamId: 'a1', text: 'Own', sourceStartSeconds: 1, sourceEndSeconds: 2, durationSeconds: 1, timelineStartSeconds: 1, timelineEndSeconds: 2 },
+        { id: 'tr-2', sourceId: 'm2', streamId: 'a2', text: 'Foreign', sourceStartSeconds: 1, sourceEndSeconds: 2, durationSeconds: 1, timelineStartSeconds: 1, timelineEndSeconds: 2 }
+      ]
+    },
+    silence: { status: 'ok', pauses: [], speechIntervals: [] }
+  };
+  const projected = projectIntelligenceToTimeline(intel, project);
+  assert.equal(projected.transcription.segments[0].timelineStartSeconds, 26);
+  assert.equal(projected.transcription.segments[1].timelineStartSeconds, null);
+  assert.equal(projected.transcription.segments[1].timelineEndSeconds, null);
+});
+
+test('runAudioIntelligence preserves prior valid transcription in lastValidTranscription when a re-run fails', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fp-intel-hist-'));
+  try {
+    const wavPath = path.join(tmpDir, 'sample.wav');
+    await runFfmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono:d=2.0', wavPath]);
+    const proj = {
+      id: 'proj-hist',
+      media: [{ id: 'ma', name: 'sample.wav', path: wavPath, sizeBytes: 1000, durationSeconds: 2.0, streams: [{ id: 'sa', streamIndex: 0, type: 'audio', enabled: true, category: 'audio', priority: 'primary', syncReference: true, durationSeconds: 2.0, sampleRate: 16000, channels: 1 }] }],
+      sync: { version: 2, status: 'complete', referenceStreamId: 'sa', results: { sa: { streamId: 'sa', offsetSeconds: 0, status: 'reference', confidence: 1, method: 'reference', manual: false } } }
+    };
+    const dir = path.join(tmpDir, proj.id);
+    await fs.mkdir(dir, { recursive: true });
+    const seed = {
+      schemaVersion: INTELLIGENCE_SCHEMA_VERSION,
+      projectId: proj.id,
+      status: 'complete',
+      analyzedAt: '2027-01-01T00:00:00.000Z',
+      audioSource: { mediaId: 'ma', mediaName: 'sample.wav', streamId: 'sa', streamIndex: 0, fingerprint: 'seed' },
+      model: { engine: 'ffmpeg-whisper.cpp', file: 'ggml-base.en.bin', language: 'en' },
+      transcription: {
+        status: 'ok',
+        segments: [{ id: 'tr-0001', sourceId: 'ma', streamId: 'sa', text: 'Prior valid line.', sourceStartSeconds: 0, sourceEndSeconds: 1.5, durationSeconds: 1.5, timelineStartSeconds: 0, timelineEndSeconds: 1.5 }]
+      },
+      silence: { status: 'ok', pauses: [], speechIntervals: [] }
+    };
+    await fs.writeFile(intelligenceFilePath(tmpDir, proj.id), JSON.stringify(seed));
+
+    const res = await runAudioIntelligence({
+      project: proj,
+      workspaceDir: tmpDir,
+      modelPath: path.join(tmpDir, 'ggml-base.en.bin'), // mismatch triggers failure before FFmpeg whisper
+      language: 'hi'
+    });
+    assert.equal(res.transcription.status, 'failed');
+    assert.deepEqual(res.transcription.segments, []);
+    assert.equal(res.lastValidTranscription?.transcription?.segments?.[0]?.text, 'Prior valid line.');
+
+    const reloaded = await loadProjectIntelligence(tmpDir, proj);
+    assert.equal(reloaded.lastValidTranscription?.transcription?.segments?.length, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -123,6 +123,21 @@ test('partial custom provider keeps optional capabilities separate and merges re
   // Direct mapper helper test
   const direct = mapExistingIntelligenceToUnified(realIntelligence);
   assert.equal(direct.shotBoundaries[0].score, 22.1);
+
+  // Failed or stale transcriptions must NOT be mapped as active captions
+  const failedMapped = mapExistingIntelligenceToUnified({
+    ...realIntelligence,
+    status: 'failed',
+    transcription: { status: 'failed', segments: realIntelligence.transcription.segments }
+  });
+  assert.equal(failedMapped.captions.length, 0);
+
+  const staleMapped = mapExistingIntelligenceToUnified({
+    ...realIntelligence,
+    stale: true,
+    transcription: { status: 'ok', segments: realIntelligence.transcription.segments }
+  });
+  assert.equal(staleMapped.captions.length, 0);
 });
 
 test('understandProjectContent rejects unknown providers and invalid provider output', async () => {

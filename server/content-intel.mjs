@@ -124,7 +124,13 @@ export function mapExistingIntelligenceToUnified(intelligence) {
   }
 
   const tr = intelligence.transcription;
-  if (tr && Array.isArray(tr.segments)) {
+  const trUsable =
+    tr &&
+    Array.isArray(tr.segments) &&
+    !intelligence.stale &&
+    intelligence.status !== 'failed' &&
+    (typeof tr.status !== 'string' || tr.status === 'ok');
+  if (trUsable) {
     for (const seg of tr.segments) {
       mapped.captions.push({
         id: seg.id,

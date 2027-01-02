@@ -220,16 +220,25 @@ export function parseWhisperNdjson(rawText, { sourceId, streamId, syncMapping = 
   for (const entry of rawEntries) {
     const text = typeof entry.text === 'string' ? entry.text.trim() : '';
     if (!text) continue;
+    if (
+      entry.start == null || entry.end == null ||
+      typeof entry.start === 'boolean' || typeof entry.end === 'boolean' ||
+      String(entry.start).trim() === '' || String(entry.end).trim() === ''
+    ) {
+      continue;
+    }
     const startMs = Number(entry.start);
     const endMs = Number(entry.end);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
 
     let srcStart = roundSec(Math.max(0, startMs / 1000));
     let srcEnd = roundSec(Math.max(srcStart, endMs / 1000));
     if (typeof maxDurationSeconds === 'number' && maxDurationSeconds > 0) {
-      srcStart = Math.min(srcStart, roundSec(maxDurationSeconds));
-      srcEnd = Math.min(srcEnd, roundSec(maxDurationSeconds));
+      const clampedMax = roundSec(maxDurationSeconds);
+      if (srcStart >= clampedMax) continue;
+      srcEnd = Math.min(srcEnd, clampedMax);
     }
+    if (srcEnd <= srcStart) continue;
 
     const seg = {
       id: `tr-${String(segments.length + 1).padStart(4, '0')}`,
@@ -245,9 +254,16 @@ export function parseWhisperNdjson(rawText, { sourceId, streamId, syncMapping = 
     if (Array.isArray(entry.words) && entry.words.length > 0) {
       seg.words = entry.words
         .map(w => {
+          if (
+            w?.start == null || w?.end == null ||
+            typeof w.start === 'boolean' || typeof w.end === 'boolean' ||
+            String(w.start).trim() === '' || String(w.end).trim() === ''
+          ) {
+            return null;
+          }
           const wStart = Number(w.start);
           const wEnd = Number(w.end);
-          if (!Number.isFinite(wStart) || !Number.isFinite(wEnd)) return null;
+          if (!Number.isFinite(wStart) || !Number.isFinite(wEnd) || wEnd < wStart) return null;
           const ws = roundSec(Math.max(0, wStart / 1000));
           const we = roundSec(Math.max(ws, wEnd / 1000));
           return {
@@ -263,7 +279,23 @@ export function parseWhisperNdjson(rawText, { sourceId, streamId, syncMapping = 
     segments.push(seg);
   }
 
-  return { segments, wordTimestampsSupported: hasWordArray };
+  const timestampIssues = [];
+  let prevEnd = -1;
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    if (i > 0 && s.sourceStartSeconds < prevEnd - 0.001) {
+      timestampIssues.push({
+        segmentId: s.id,
+        type: 'overlap',
+        startSeconds: s.sourceStartSeconds,
+        previousEndSeconds: prevEnd,
+        overlapSeconds: roundSec(prevEnd - s.sourceStartSeconds)
+      });
+    }
+    prevEnd = Math.max(prevEnd, s.sourceEndSeconds);
+  }
+
+  return { segments, wordTimestampsSupported: hasWordArray, timestampIssues };
 }
 
 /**
@@ -370,23 +402,29 @@ export function projectIntelligenceToTimeline(intelligence, project) {
   const streamId = intelligence.audioSource?.streamId ?? null;
   if (!streamId) return intelligence;
 
+  const mediaId = intelligence.audioSource?.mediaId ?? null;
   const mapping = extractStreamSyncMapping(project, streamId);
   const offset = mapping.aligned ? mapping.offsetSeconds : null;
 
-  const projectInterval = item => ({
-    ...item,
-    timelineStartSeconds: offset !== null ? roundSec(item.sourceStartSeconds + offset) : null,
-    timelineEndSeconds: offset !== null ? roundSec(item.sourceEndSeconds + offset) : null,
-    ...(Array.isArray(item.words)
-      ? {
-          words: item.words.map(w => ({
-            ...w,
-            timelineStartSeconds: offset !== null ? roundSec(w.sourceStartSeconds + offset) : null,
-            timelineEndSeconds: offset !== null ? roundSec(w.sourceEndSeconds + offset) : null
-          }))
-        }
-      : {})
-  });
+  const projectInterval = item => {
+    const streamMismatch = Boolean(item?.streamId && item.streamId !== streamId);
+    const sourceMismatch = Boolean(mediaId && item?.sourceId && item.sourceId !== mediaId);
+    const effectiveOffset = streamMismatch || sourceMismatch ? null : offset;
+    return {
+      ...item,
+      timelineStartSeconds: effectiveOffset !== null ? roundSec(item.sourceStartSeconds + effectiveOffset) : null,
+      timelineEndSeconds: effectiveOffset !== null ? roundSec(item.sourceEndSeconds + effectiveOffset) : null,
+      ...(Array.isArray(item.words)
+        ? {
+            words: item.words.map(w => ({
+              ...w,
+              timelineStartSeconds: effectiveOffset !== null ? roundSec(w.sourceStartSeconds + effectiveOffset) : null,
+              timelineEndSeconds: effectiveOffset !== null ? roundSec(w.sourceEndSeconds + effectiveOffset) : null
+            }))
+          }
+        : {})
+    };
+  };
 
   const staleness = evaluateIntelligenceStaleness(intelligence, project);
 
@@ -748,6 +786,7 @@ export async function runAudioIntelligence({
           transcriptionResult.status = 'ok';
           transcriptionResult.segments = parsed.segments;
           transcriptionResult.wordTimestampsSupported = parsed.wordTimestampsSupported;
+          transcriptionResult.timestampIssues = parsed.timestampIssues;
           transcriptionResult.languageCompatibility = languageCompatibility;
         }
       } catch (err) {
@@ -810,6 +849,33 @@ export async function runAudioIntelligence({
           },
       transcription: transcriptionResult,
       silence: silenceResult,
+      ...(transcriptionResult.status === 'failed'
+        ? existingIntel?.transcription?.status === 'ok'
+          ? {
+              lastValidTranscription: {
+                analyzedAt: existingIntel.analyzedAt ?? null,
+                audioSource: existingIntel.audioSource ?? null,
+                model: existingIntel.model ?? null,
+                transcription: structuredClone(existingIntel.transcription)
+              }
+            }
+          : existingIntel?.lastValidTranscription
+            ? { lastValidTranscription: structuredClone(existingIntel.lastValidTranscription) }
+            : {}
+        : {}),
+      ...(silenceResult.status === 'failed'
+        ? existingIntel?.silence?.status === 'ok'
+          ? {
+              lastValidSilence: {
+                analyzedAt: existingIntel.analyzedAt ?? null,
+                audioSource: existingIntel.audioSource ?? null,
+                silence: structuredClone(existingIntel.silence)
+              }
+            }
+          : existingIntel?.lastValidSilence
+            ? { lastValidSilence: structuredClone(existingIntel.lastValidSilence) }
+            : {}
+        : {}),
       stale: false,
       staleReason: null
     };
