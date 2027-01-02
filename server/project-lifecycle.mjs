@@ -12,6 +12,9 @@ import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROJECT_DELETE_JOURNAL_DIRNAME = '.project-delete-journal';
 export const DEFAULT_PROJECT_DELETE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const QUARANTINE_RENAME_MAX_ATTEMPTS = 3;
+export const QUARANTINE_RENAME_BACKOFF_MS = Object.freeze([100, 250]);
+const RETRYABLE_RENAME_ERROR_CODES = new Set(['EPERM', 'EBUSY']);
 
 const AUTHORITATIVE_SIDECAR_TYPES = new Set([
   'executions',
@@ -676,6 +679,113 @@ async function cleanupEmptyDir(dir, fsOps) {
   }
 }
 
+function toSafeDiagnosticPath(rawPath, workspaceRoot) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+  const normalizedRoot = path.resolve(workspaceRoot);
+  const normalizedTarget = path.resolve(rawPath);
+  const rel = path.relative(normalizedRoot, normalizedTarget);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return `workspace/${rel.split(path.sep).join('/')}`;
+  }
+  if (rel === '') return 'workspace';
+  return `[outside-workspace]/${path.basename(normalizedTarget)}`;
+}
+
+function safeEmitDiagnostic(logger, entry) {
+  if (typeof logger !== 'function') return;
+  try {
+    logger(entry);
+  } catch {
+    // Diagnostics must never mask filesystem errors or interrupt rollback.
+  }
+}
+
+function defaultDeleteDiagnosticLogger(entry) {
+  console.error(JSON.stringify(entry));
+}
+
+function defaultSleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function renameForQuarantineWithRetry({
+  item,
+  phase,
+  opId,
+  projectId,
+  workspaceRoot,
+  renameFn,
+  sleepFn,
+  logger,
+  maxAttempts = QUARANTINE_RENAME_MAX_ATTEMPTS,
+  backoffMs = QUARANTINE_RENAME_BACKOFF_MS
+}) {
+  const sourcePath = toSafeDiagnosticPath(item.originalPath, workspaceRoot);
+  const destPath = toSafeDiagnosticPath(item.quarantinePath, workspaceRoot);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await renameFn(item.originalPath, item.quarantinePath);
+      if (attempt > 1) {
+        safeEmitDiagnostic(logger, {
+          level: 'info',
+          event: 'project_delete.quarantine_rename_recovered',
+          phase,
+          opId,
+          projectId,
+          itemKind: item.kind,
+          sourcePath,
+          destPath,
+          attempt,
+          maxAttempts,
+          timestamp: new Date().toISOString()
+        });
+      }
+      return;
+    } catch (err) {
+      const code = typeof err?.code === 'string' ? err.code : null;
+      const retryable = code !== null && RETRYABLE_RENAME_ERROR_CODES.has(code);
+      const willRetry = retryable && attempt < maxAttempts;
+      const delayMs = willRetry ? (backoffMs[attempt - 1] ?? backoffMs[backoffMs.length - 1] ?? 0) : 0;
+
+      safeEmitDiagnostic(logger, {
+        level: willRetry ? 'warn' : 'error',
+        event: 'project_delete.quarantine_rename_failed',
+        phase,
+        opId,
+        projectId,
+        itemKind: item.kind,
+        sourcePath,
+        destPath,
+        attempt,
+        maxAttempts,
+        retryable,
+        willRetry,
+        delayMs,
+        error: {
+          code,
+          errno: typeof err?.errno === 'number' || typeof err?.errno === 'string' ? err.errno : null,
+          syscall: typeof err?.syscall === 'string' ? err.syscall : null,
+          path: toSafeDiagnosticPath(err?.path, workspaceRoot),
+          dest: toSafeDiagnosticPath(err?.dest, workspaceRoot)
+        },
+        timestamp: new Date().toISOString()
+      });
+
+      if (!willRetry) {
+        throw err;
+      }
+      if (delayMs > 0) {
+        try {
+          await sleepFn(delayMs);
+        } catch {
+          throw err;
+        }
+      }
+    }
+  }
+}
+
 async function rollbackQuarantinedMoves(movedItems, renameFn) {
   const errors = [];
   for (let i = movedItems.length - 1; i >= 0; i--) {
@@ -709,7 +819,9 @@ export async function deleteProject({
   loadProject,
   operationRegistry = null,
   platform = process.platform,
-  fsOps = null
+  fsOps = null,
+  sleepFn = defaultSleep,
+  logger = defaultDeleteDiagnosticLogger
 }) {
   const mkdirFn = fsOps?.mkdir ?? ((d, o) => fs.mkdir(d, o));
   const renameFn = fsOps?.rename ?? ((a, b) => fs.rename(a, b));
@@ -829,7 +941,16 @@ export async function deleteProject({
     // Phase A: move project dir + EDL archives to quarantine
     for (const item of preCommitItems) {
       try {
-        await renameFn(item.originalPath, item.quarantinePath);
+        await renameForQuarantineWithRetry({
+          item,
+          phase: 'phase_a_quarantine',
+          opId,
+          projectId,
+          workspaceRoot,
+          renameFn,
+          sleepFn,
+          logger
+        });
         movedItems.push(item);
       } catch (err) {
         const rbErrs = await rollbackQuarantinedMoves(movedItems, renameFn);
@@ -857,7 +978,16 @@ export async function deleteProject({
 
     // Phase B: Commit boundary — remove primary snapshot `<projectId>.json`
     try {
-      await renameFn(primarySnapItem.originalPath, primarySnapItem.quarantinePath);
+      await renameForQuarantineWithRetry({
+        item: primarySnapItem,
+        phase: 'phase_b_commit',
+        opId,
+        projectId,
+        workspaceRoot,
+        renameFn,
+        sleepFn,
+        logger
+      });
       movedItems.push(primarySnapItem);
     } catch (err) {
       const rbErrs = await rollbackQuarantinedMoves(movedItems, renameFn);

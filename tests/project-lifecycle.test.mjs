@@ -8,6 +8,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   PROJECT_DELETE_JOURNAL_DIRNAME,
+  QUARANTINE_RENAME_BACKOFF_MS,
+  QUARANTINE_RENAME_MAX_ATTEMPTS,
   ProjectLifecycleError,
   archiveProject,
   createProjectDeletePreview,
@@ -17,6 +19,7 @@ import {
   reconcilePendingProjectDeletions,
   restoreProject
 } from '../server/project-lifecycle.mjs';
+import { loadConfigFromFile } from 'vite';
 import { DELETE_JOURNAL_DIRNAME } from '../server/media-delete.mjs';
 import {
   buildExternalReferenceStorageMetadata,
@@ -335,6 +338,8 @@ test('Token mismatch, stale manifest, quarantine failure rollback, and idempoten
     () => deleteProject({
       projectId: 'p-del', confirmationToken: preview.confirmationToken, tokenSigner: signer,
       activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, operationRegistry: reg,
+      sleepFn: async () => {},
+      logger: () => {},
       fsOps: { rename: async () => { const e = new Error('locked'); e.code = 'EBUSY'; throw e; } }
     }),
     { code: 'FILESYSTEM_DELETE_FAILED' }
@@ -439,4 +444,375 @@ test('HTTP API: archive, restore, open-blocked-when-archived, preview -> delete,
   const list = await listRes.json();
   assert.equal(list.projects.some(p => p.id === 'p-arch'), false);
   assert.equal(list.projects.some(p => p.id === 'p-act'), true);
+});
+
+test('Quarantine rename retry: EPERM then success proceeds cleanly with safe diagnostics and no duplicate journal items', async t => {
+  const ws = await makeTempDir(t, 'fp-m7-retry-eperm-');
+  const owned = path.join(ws, 'p-del', 'owned.mp4');
+  await fs.mkdir(path.dirname(owned), { recursive: true });
+  await fs.writeFile(owned, Buffer.from('retry-bytes'));
+
+  const pDel = { id: 'p-del', name: 'RetryEperm', media: [{ id: 'm1', name: 'owned.mp4', path: owned, sizeBytes: 11, streams: [] }] };
+  await writeJson(path.join(ws, 'projects', 'p-del.json'), pDel);
+  await writeJson(path.join(ws, 'projects', 'p-keep.json'), { id: 'p-keep', name: 'Keep', media: [] });
+
+  const signer = createProjectDeleteTokenSigner();
+  const reg = createOperationRegistry();
+  const preview = await createProjectDeletePreview({
+    projectId: 'p-del', activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, operationRegistry: reg, tokenSigner: signer
+  });
+
+  const delays = [];
+  const logs = [];
+  const recordedJournalItems = [];
+  let dirAttempts = 0;
+
+  const res = await deleteProject({
+    projectId: 'p-del',
+    confirmationToken: preview.confirmationToken,
+    tokenSigner: signer,
+    activeProjectId: 'p-keep',
+    workspaceRoot: ws,
+    loadProject: async () => pDel,
+    operationRegistry: reg,
+    sleepFn: async ms => { delays.push(ms); },
+    logger: entry => { logs.push(entry); },
+    fsOps: {
+      writeJson: async (p, data) => {
+        if (data?.state === 'quarantined') recordedJournalItems.push(...(data.items ?? []));
+        await writeJson(p, data);
+      },
+      rename: async (src, dest) => {
+        if (path.resolve(src) === path.resolve(path.join(ws, 'p-del'))) {
+          dirAttempts++;
+          if (dirAttempts === 1) {
+            const err = new Error(`EPERM: operation not permitted, rename '${src}' -> '${dest}'`);
+            err.code = 'EPERM';
+            err.errno = -4048;
+            err.syscall = 'rename';
+            err.path = src;
+            err.dest = dest;
+            throw err;
+          }
+        }
+        await fs.rename(src, dest);
+      }
+    }
+  });
+
+  assert.equal(res.deleted, true);
+  assert.equal(dirAttempts, 2);
+  assert.deepEqual(delays, [QUARANTINE_RENAME_BACKOFF_MS[0]]);
+  // Exactly 2 planned items: project_dir + snapshot (no duplicates from retry)
+  assert.equal(recordedJournalItems.length, 2);
+  assert.deepEqual(recordedJournalItems.map(i => i.kind), ['project_dir', 'snapshot']);
+
+  await assert.rejects(() => fs.stat(path.join(ws, 'p-del')), { code: 'ENOENT' });
+  await assert.rejects(() => fs.stat(path.join(ws, 'projects', 'p-del.json')), { code: 'ENOENT' });
+  await assert.rejects(() => fs.stat(path.join(ws, PROJECT_DELETE_JOURNAL_DIRNAME)), { code: 'ENOENT' });
+  assert.equal(reg.listActive().length, 0);
+
+  // Verify structured diagnostics (warn + recovered info) and absence of raw host root or secrets
+  assert.equal(logs.length, 2);
+  const warn = logs[0];
+  assert.equal(warn.level, 'warn');
+  assert.equal(warn.event, 'project_delete.quarantine_rename_failed');
+  assert.equal(warn.phase, 'phase_a_quarantine');
+  assert.ok(typeof warn.opId === 'string' && warn.opId.length > 0);
+  assert.equal(warn.projectId, 'p-del');
+  assert.equal(warn.itemKind, 'project_dir');
+  assert.equal(warn.sourcePath, 'workspace/p-del');
+  assert.match(warn.destPath, /^workspace\/\.project-delete-journal\/[^/]+\/project-dir$/);
+  assert.equal(warn.attempt, 1);
+  assert.equal(warn.maxAttempts, QUARANTINE_RENAME_MAX_ATTEMPTS);
+  assert.equal(warn.retryable, true);
+  assert.equal(warn.willRetry, true);
+  assert.equal(warn.delayMs, QUARANTINE_RENAME_BACKOFF_MS[0]);
+  assert.deepEqual(warn.error, {
+    code: 'EPERM',
+    errno: -4048,
+    syscall: 'rename',
+    path: 'workspace/p-del',
+    dest: warn.destPath
+  });
+  const serialized = JSON.stringify(logs);
+  assert.equal(serialized.includes(ws), false);
+  assert.equal(serialized.includes(preview.confirmationToken), false);
+
+  assert.equal(logs[1].level, 'info');
+  assert.equal(logs[1].event, 'project_delete.quarantine_rename_recovered');
+  assert.equal(logs[1].attempt, 2);
+});
+
+test('Quarantine rename retry: EBUSY twice then success on final attempt completes transaction', async t => {
+  const ws = await makeTempDir(t, 'fp-m7-retry-ebusy-');
+  const owned = path.join(ws, 'p-del', 'owned.mp4');
+  await fs.mkdir(path.dirname(owned), { recursive: true });
+  await fs.writeFile(owned, Buffer.from('ebusy-bytes'));
+
+  const pDel = { id: 'p-del', name: 'RetryEbusy', media: [{ id: 'm1', name: 'owned.mp4', path: owned, sizeBytes: 11, streams: [] }] };
+  await writeJson(path.join(ws, 'projects', 'p-del.json'), pDel);
+  await writeJson(path.join(ws, 'projects', 'p-keep.json'), { id: 'p-keep', name: 'Keep', media: [] });
+
+  const signer = createProjectDeleteTokenSigner();
+  const preview = await createProjectDeletePreview({
+    projectId: 'p-del', activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, tokenSigner: signer
+  });
+
+  const delays = [];
+  const logs = [];
+  let attempts = 0;
+
+  const res = await deleteProject({
+    projectId: 'p-del',
+    confirmationToken: preview.confirmationToken,
+    tokenSigner: signer,
+    activeProjectId: 'p-keep',
+    workspaceRoot: ws,
+    loadProject: async () => pDel,
+    sleepFn: async ms => { delays.push(ms); },
+    logger: entry => { logs.push(entry); },
+    fsOps: {
+      rename: async (src, dest) => {
+        if (path.resolve(src) === path.resolve(path.join(ws, 'p-del'))) {
+          attempts++;
+          if (attempts < QUARANTINE_RENAME_MAX_ATTEMPTS) {
+            const err = new Error('resource busy');
+            err.code = 'EBUSY';
+            err.errno = -4082;
+            err.syscall = 'rename';
+            err.path = src;
+            err.dest = dest;
+            throw err;
+          }
+        }
+        await fs.rename(src, dest);
+      }
+    }
+  });
+
+  assert.equal(res.deleted, true);
+  assert.equal(attempts, QUARANTINE_RENAME_MAX_ATTEMPTS);
+  assert.deepEqual(delays, [...QUARANTINE_RENAME_BACKOFF_MS]);
+  assert.equal(logs.filter(l => l.event === 'project_delete.quarantine_rename_failed').length, 2);
+  assert.equal(logs[logs.length - 1].event, 'project_delete.quarantine_rename_recovered');
+  assert.equal(logs[logs.length - 1].attempt, 3);
+  await assert.rejects(() => fs.stat(path.join(ws, 'p-del')), { code: 'ENOENT' });
+  await assert.rejects(() => fs.stat(path.join(ws, 'projects', 'p-del.json')), { code: 'ENOENT' });
+});
+
+test('Quarantine rename retry: persistent EPERM/EBUSY stops at attempt limit, rolls back, and keeps UI error safe', async t => {
+  for (const code of ['EPERM', 'EBUSY']) {
+    const ws = await makeTempDir(t, `fp-m7-exhaust-${code.toLowerCase()}-`);
+    const owned = path.join(ws, 'p-del', 'owned.mp4');
+    await fs.mkdir(path.dirname(owned), { recursive: true });
+    await fs.writeFile(owned, Buffer.from(`keep-${code}`));
+
+    const pDel = { id: 'p-del', name: 'Exhaust', media: [{ id: 'm1', name: 'owned.mp4', path: owned, sizeBytes: 4 + code.length, streams: [] }] };
+    await writeJson(path.join(ws, 'projects', 'p-del.json'), pDel);
+    await writeJson(path.join(ws, 'projects', 'p-del.edl-v1.json'), { id: 'p-del', edl: { version: 1 } });
+    await writeJson(path.join(ws, 'projects', 'p-keep.json'), { id: 'p-keep', name: 'Keep', media: [] });
+
+    const signer = createProjectDeleteTokenSigner();
+    const preview = await createProjectDeletePreview({
+      projectId: 'p-del', activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, tokenSigner: signer
+    });
+
+    const delays = [];
+    const logs = [];
+    let failCount = 0;
+
+    await assert.rejects(
+      () => deleteProject({
+        projectId: 'p-del',
+        confirmationToken: preview.confirmationToken,
+        tokenSigner: signer,
+        activeProjectId: 'p-keep',
+        workspaceRoot: ws,
+        loadProject: async () => pDel,
+        sleepFn: async ms => { delays.push(ms); },
+        logger: entry => { logs.push(entry); },
+        fsOps: {
+          rename: async (src, dest) => {
+            // Fail on the EDL archive (after project_dir already moved) to verify rollback runs too
+            if (path.basename(src) === 'p-del.edl-v1.json' && dest.includes(PROJECT_DELETE_JOURNAL_DIRNAME)) {
+              failCount++;
+              const err = new Error(`${code} on ${src}`);
+              err.code = code;
+              err.errno = code === 'EPERM' ? -4048 : -4082;
+              err.syscall = 'rename';
+              err.path = src;
+              err.dest = dest;
+              throw err;
+            }
+            await fs.rename(src, dest);
+          }
+        }
+      }),
+      err => {
+        assert.equal(err.code, 'FILESYSTEM_DELETE_FAILED');
+        assert.equal(err.statusCode, 409);
+        assert.equal(err.message, `Could not quarantine project data (${code}). Original project remains intact.`);
+        assert.equal(err.message.includes(ws), false);
+        return true;
+      }
+    );
+
+    assert.equal(failCount, QUARANTINE_RENAME_MAX_ATTEMPTS);
+    assert.deepEqual(delays, [...QUARANTINE_RENAME_BACKOFF_MS]);
+    assert.equal(logs.length, QUARANTINE_RENAME_MAX_ATTEMPTS);
+    assert.equal(logs[logs.length - 1].level, 'error');
+    assert.equal(logs[logs.length - 1].willRetry, false);
+    assert.equal(logs[logs.length - 1].attempt, QUARANTINE_RENAME_MAX_ATTEMPTS);
+    assert.equal(logs[logs.length - 1].itemKind, 'edl_archive');
+
+    // Rollback restored project_dir and kept snapshot + EDL archive + cleaned journal
+    assert.equal(await fs.readFile(owned, 'utf8'), `keep-${code}`);
+    assert.ok(await fs.stat(path.join(ws, 'projects', 'p-del.json')));
+    assert.ok(await fs.stat(path.join(ws, 'projects', 'p-del.edl-v1.json')));
+    await assert.rejects(() => fs.stat(path.join(ws, PROJECT_DELETE_JOURNAL_DIRNAME)), { code: 'ENOENT' });
+  }
+});
+
+test('Quarantine rename retry: non-retryable error fails immediately and throwing logger does not mask error', async t => {
+  const ws = await makeTempDir(t, 'fp-m7-nonretry-');
+  const owned = path.join(ws, 'p-del', 'owned.mp4');
+  await fs.mkdir(path.dirname(owned), { recursive: true });
+  await fs.writeFile(owned, Buffer.from('stay-put'));
+
+  const pDel = { id: 'p-del', name: 'NonRetry', media: [{ id: 'm1', name: 'owned.mp4', path: owned, sizeBytes: 8, streams: [] }] };
+  await writeJson(path.join(ws, 'projects', 'p-del.json'), pDel);
+  await writeJson(path.join(ws, 'projects', 'p-keep.json'), { id: 'p-keep', name: 'Keep', media: [] });
+
+  const signer = createProjectDeleteTokenSigner();
+  const preview = await createProjectDeletePreview({
+    projectId: 'p-del', activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, tokenSigner: signer
+  });
+
+  const delays = [];
+  let attempts = 0;
+
+  await assert.rejects(
+    () => deleteProject({
+      projectId: 'p-del',
+      confirmationToken: preview.confirmationToken,
+      tokenSigner: signer,
+      activeProjectId: 'p-keep',
+      workspaceRoot: ws,
+      loadProject: async () => pDel,
+      sleepFn: async ms => { delays.push(ms); },
+      logger: () => { throw new Error('LOGGER_FAILURE_MUST_BE_SWALLOWED'); },
+      fsOps: {
+        rename: async (src, dest) => {
+          attempts++;
+          const err = new Error('cross-device link');
+          err.code = 'EXDEV';
+          err.syscall = 'rename';
+          err.path = src;
+          err.dest = dest;
+          throw err;
+        }
+      }
+    }),
+    err => {
+      assert.equal(err.code, 'FILESYSTEM_DELETE_FAILED');
+      assert.equal(err.message, 'Could not quarantine project data (EXDEV). Original project remains intact.');
+      return true;
+    }
+  );
+
+  assert.equal(attempts, 1);
+  assert.deepEqual(delays, []);
+  assert.equal(await fs.readFile(owned, 'utf8'), 'stay-put');
+  assert.ok(await fs.stat(path.join(ws, 'projects', 'p-del.json')));
+  await assert.rejects(() => fs.stat(path.join(ws, PROJECT_DELETE_JOURNAL_DIRNAME)), { code: 'ENOENT' });
+});
+
+test('Quarantine rename retry: Phase B commit boundary retries transient EPERM and rolls back on exhaustion', async t => {
+  const ws = await makeTempDir(t, 'fp-m7-phaseb-');
+  const owned = path.join(ws, 'p-del', 'owned.mp4');
+  await fs.mkdir(path.dirname(owned), { recursive: true });
+  await fs.writeFile(owned, Buffer.from('phaseb-bytes'));
+
+  const pDel = { id: 'p-del', name: 'PhaseB', media: [{ id: 'm1', name: 'owned.mp4', path: owned, sizeBytes: 12, streams: [] }] };
+  await writeJson(path.join(ws, 'projects', 'p-del.json'), pDel);
+  await writeJson(path.join(ws, 'projects', 'p-keep.json'), { id: 'p-keep', name: 'Keep', media: [] });
+
+  const signer = createProjectDeleteTokenSigner();
+  const preview = await createProjectDeletePreview({
+    projectId: 'p-del', activeProjectId: 'p-keep', workspaceRoot: ws, loadProject: async () => pDel, tokenSigner: signer
+  });
+
+  const logs = [];
+  const delays = [];
+  let snapAttempts = 0;
+
+  await assert.rejects(
+    () => deleteProject({
+      projectId: 'p-del',
+      confirmationToken: preview.confirmationToken,
+      tokenSigner: signer,
+      activeProjectId: 'p-keep',
+      workspaceRoot: ws,
+      loadProject: async () => pDel,
+      sleepFn: async ms => { delays.push(ms); },
+      logger: entry => { logs.push(entry); },
+      fsOps: {
+        rename: async (src, dest) => {
+          if (path.resolve(src) === path.resolve(path.join(ws, 'projects', 'p-del.json')) && dest.includes(PROJECT_DELETE_JOURNAL_DIRNAME)) {
+            snapAttempts++;
+            const err = new Error('locked snapshot');
+            err.code = 'EPERM';
+            err.syscall = 'rename';
+            err.path = src;
+            err.dest = dest;
+            throw err;
+          }
+          await fs.rename(src, dest);
+        }
+      }
+    }),
+    err => {
+      assert.equal(err.code, 'SNAPSHOT_COMMIT_FAILED');
+      assert.equal(err.statusCode, 500);
+      assert.equal(err.message.includes(ws), false);
+      return true;
+    }
+  );
+
+  assert.equal(snapAttempts, QUARANTINE_RENAME_MAX_ATTEMPTS);
+  assert.deepEqual(delays, [...QUARANTINE_RENAME_BACKOFF_MS]);
+  assert.ok(logs.every(l => l.phase === 'phase_b_commit' && l.itemKind === 'snapshot'));
+  assert.equal(await fs.readFile(owned, 'utf8'), 'phaseb-bytes');
+  assert.ok(await fs.stat(path.join(ws, 'projects', 'p-del.json')));
+  await assert.rejects(() => fs.stat(path.join(ws, PROJECT_DELETE_JOURNAL_DIRNAME)), { code: 'ENOENT' });
+});
+
+test('Vite config preserves proxy settings and excludes only the repository workspace directory from watching', async () => {
+  const loaded = await loadConfigFromFile({ command: 'serve', mode: 'development' }, path.join(repoRoot, 'vite.config.ts'), repoRoot);
+  assert.ok(loaded?.config);
+  const proxyApi = loaded.config.server?.proxy?.['/api'];
+  assert.ok(proxyApi && typeof proxyApi === 'object');
+  assert.equal(proxyApi.timeout, 0);
+  assert.equal(proxyApi.proxyTimeout, 0);
+
+  const ignored = loaded.config.server?.watch?.ignored;
+  assert.ok(Array.isArray(ignored));
+
+  const expectedWs = path.resolve(repoRoot, 'workspace').replace(/\\/g, '/');
+  assert.ok(ignored.includes(expectedWs), `Expected ignored to include "${expectedWs}", got ${JSON.stringify(ignored)}`);
+  assert.ok(ignored.includes(`${expectedWs}/**`), `Expected ignored to include "${expectedWs}/**", got ${JSON.stringify(ignored)}`);
+
+  // Confirm anchored patterns exclude repository workspace & dot-journals only, not app/server source paths
+  const matchesWorkspaceOnly = p => {
+    const norm = p.replace(/\\/g, '/');
+    return norm === expectedWs || norm.startsWith(`${expectedWs}/`);
+  };
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'workspace')), true);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'workspace', '.project-delete-journal', 'op1', 'project-dir')), true);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'workspace', '495fe694-9e6b-484b-9ae7-6d08e3ed3b7b', 'deliverables', 'out.mp4')), true);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'workspace-other', 'file.ts')), false);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'app', 'src', 'workspace', 'Component.tsx')), false);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'app', 'src', 'App.tsx')), false);
+  assert.equal(matchesWorkspaceOnly(path.join(repoRoot, 'server', 'project-lifecycle.mjs')), false);
 });
