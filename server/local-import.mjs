@@ -83,6 +83,25 @@ const STATIC_WINDOWS_PICKER_SCRIPT = [
   '}'
 ].join('; ');
 
+const STATIC_WINDOWS_SINGLE_PICKER_SCRIPT = [
+  'Add-Type -AssemblyName System.Windows.Forms | Out-Null',
+  '[System.Windows.Forms.Application]::EnableVisualStyles()',
+  '$dlg = New-Object System.Windows.Forms.OpenFileDialog',
+  '$dlg.Title = "Select replacement media file for FramePilot"',
+  '$dlg.Filter = "Media files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi;*.wav;*.mp3;*.m4a;*.flac;*.aac;*.ogg;*.opus|Video files|*.mp4;*.mov;*.mkv;*.webm;*.m4v;*.avi|Audio files|*.wav;*.mp3;*.m4a;*.flac;*.aac;*.ogg;*.opus"',
+  '$dlg.Multiselect = $false',
+  '$dlg.CheckFileExists = $true',
+  '$dlg.CheckPathExists = $true',
+  '$dlg.DereferenceLinks = $true',
+  '$res = $dlg.ShowDialog()',
+  'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileNames.Count -gt 0) {',
+  '  $arr = @($dlg.FileNames[0])',
+  '  Write-Output (ConvertTo-Json -InputObject $arr -Compress)',
+  '} else {',
+  '  Write-Output "[]"',
+  '}'
+].join('; ');
+
 /**
  * Opens a non-blocking native file dialog via an injectable runner.
  * Never interpolates user input into any shell or command string.
@@ -90,16 +109,18 @@ const STATIC_WINDOWS_PICKER_SCRIPT = [
 export async function pickLocalMediaFiles({
   platform = process.platform,
   pickerFn = null,
+  multiselect = true,
   signal = null
 } = {}) {
   if (typeof pickerFn === 'function') {
-    const selected = await pickerFn({ platform, signal });
+    const selected = await pickerFn({ platform, multiselect, signal });
     if (!Array.isArray(selected)) {
       throw new LocalImportError('File picker returned an invalid selection.', 500, 'PICKER_ERROR');
     }
+    const clean = selected.filter(p => typeof p === 'string' && p.trim().length > 0);
     return {
-      cancelled: selected.length === 0,
-      filePaths: selected.filter(p => typeof p === 'string' && p.trim().length > 0)
+      cancelled: clean.length === 0,
+      filePaths: multiselect ? clean : clean.slice(0, 1)
     };
   }
 
@@ -117,9 +138,10 @@ export async function pickLocalMediaFiles({
       return;
     }
 
+    const script = multiselect ? STATIC_WINDOWS_PICKER_SCRIPT : STATIC_WINDOWS_SINGLE_PICKER_SCRIPT;
     const child = spawn(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-STA', '-Command', STATIC_WINDOWS_PICKER_SCRIPT],
+      ['-NoProfile', '-NonInteractive', '-STA', '-Command', script],
       { windowsHide: false, stdio: ['ignore', 'pipe', 'pipe'] }
     );
 

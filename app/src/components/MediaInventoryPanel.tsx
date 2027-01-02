@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type {
   Media,
+  MediaAvailabilityItem,
   MediaImportMode,
   ProductionCategory,
   Stream,
@@ -32,24 +33,33 @@ type FilterKey = 'all' | 'enabled' | 'excluded' | 'unclassified';
 
 type MediaInventoryPanelProps = {
   media: Media[];
+  availabilityByMediaId?: Record<string, MediaAvailabilityItem>;
   busy: boolean;
   uploadState: UploadProgressState | null;
   maxUploadBytes?: number;
   onImportFiles: (files: FileList | null) => Promise<void>;
   onImportLocalMode: (mode: MediaImportMode) => Promise<void>;
   onNotifyReferenceDropBlocked: () => void;
+  onPickRelinkFile: (mediaId: string) => Promise<{ filePath: string; name: string; targetProjectId: string } | null>;
+  onConfirmRelink: (
+    mediaId: string,
+    payload: { filePath: string; confirmExternalTransition?: boolean; targetProjectId?: string }
+  ) => Promise<{ ok: boolean; needsExternalConfirm?: boolean; message?: string }>;
   onCancelUpload: () => void;
   onUpdateStream: (mediaId: string, streamId: string, patch: StreamPatch) => Promise<void>;
 };
 
 export function MediaInventoryPanel({
   media,
+  availabilityByMediaId = {},
   busy,
   uploadState,
   maxUploadBytes,
   onImportFiles,
   onImportLocalMode,
   onNotifyReferenceDropBlocked,
+  onPickRelinkFile,
+  onConfirmRelink,
   onCancelUpload,
   onUpdateStream
 }: MediaInventoryPanelProps) {
@@ -57,6 +67,14 @@ export function MediaInventoryPanel({
   const [filter, setFilter] = useState<FilterKey>('all');
   const [importMode, setImportMode] = useState<MediaImportMode>('reference');
   const [isDragging, setIsDragging] = useState(false);
+  const [pendingRelink, setPendingRelink] = useState<{
+    mediaId: string;
+    filePath: string;
+    fileName: string;
+    targetProjectId: string;
+    needsExternalConfirm: boolean;
+    message?: string;
+  } | null>(null);
 
   const summary = useMemo(() => {
     const all = media.flatMap(m => m.streams);
@@ -460,12 +478,107 @@ export function MediaInventoryPanel({
                           Project copy
                         </span>
                       ) : null}
+                      {(() => {
+                        const avail = availabilityByMediaId[item.id];
+                        if (!avail) return null;
+                        if (avail.status === 'available') {
+                          return <span className="mini-pill pill-avail-ok">Available</span>;
+                        }
+                        if (avail.status === 'missing') {
+                          return (
+                            <span className="mini-pill pill-avail-missing" title={avail.reason ?? undefined}>
+                              Missing
+                            </span>
+                          );
+                        }
+                        return (
+                          <span className="mini-pill pill-avail-unresolved" title={avail.reason ?? undefined}>
+                            Unresolved
+                          </span>
+                        );
+                      })()}
                     </span>
                   </span>
                   <span className={`source-chevron ${isOpen ? 'is-open' : ''}`}>
                     <ChevronDownIcon size={15} />
                   </span>
                 </button>
+
+                {(() => {
+                  const avail = availabilityByMediaId[item.id];
+                  if (!avail || avail.status === 'available') return null;
+                  const isPendingHere = pendingRelink?.mediaId === item.id;
+                  return (
+                    <div className={`media-avail-banner is-${avail.status}`}>
+                      <div className="media-avail-copy">
+                        <strong>{avail.status === 'missing' ? 'File missing' : 'Status unresolved'}</strong>
+                        <span>{avail.reason || 'Unable to verify file availability.'}</span>
+                      </div>
+                      {!isPendingHere ? (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={busy}
+                          onClick={async () => {
+                            const picked = await onPickRelinkFile(item.id);
+                            if (!picked) return;
+                            setPendingRelink({
+                              mediaId: item.id,
+                              filePath: picked.filePath,
+                              fileName: picked.name,
+                              targetProjectId: picked.targetProjectId,
+                              needsExternalConfirm: false
+                            });
+                          }}
+                        >
+                          Relink
+                        </button>
+                      ) : (
+                        <div className="media-relink-confirm">
+                          <span className="media-relink-name" title={pendingRelink.fileName}>
+                            Relink to <strong>{pendingRelink.fileName}</strong>
+                            {pendingRelink.needsExternalConfirm ? (
+                              <> — {pendingRelink.message ?? 'Will switch from managed copy to external reference (no copy).'}</>
+                            ) : null}
+                          </span>
+                          <div className="media-relink-actions">
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-xs"
+                              disabled={busy}
+                              onClick={async () => {
+                                const res = await onConfirmRelink(item.id, {
+                                  filePath: pendingRelink.filePath,
+                                  targetProjectId: pendingRelink.targetProjectId,
+                                  confirmExternalTransition: pendingRelink.needsExternalConfirm
+                                });
+                                if (res.needsExternalConfirm) {
+                                  setPendingRelink(cur =>
+                                    cur ? { ...cur, needsExternalConfirm: true, message: res.message } : null
+                                  );
+                                  return;
+                                }
+                                if (res.ok) {
+                                  setPendingRelink(null);
+                                }
+                              }}
+                            >
+                              {pendingRelink.needsExternalConfirm ? 'Confirm external ref' : 'Confirm relink'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              disabled={busy}
+                              onClick={() => setPendingRelink(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {isOpen && (
                   <div className="stream-list">

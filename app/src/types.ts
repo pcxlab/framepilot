@@ -131,6 +131,40 @@ export type LocalImportResponse = {
   failures: Array<{ name: string; code: string; error: string }>;
 };
 
+export type MediaAvailabilityStatus = 'available' | 'missing' | 'unresolved';
+
+export type MediaAvailabilityItem = {
+  mediaId: string | null;
+  name: string | null;
+  status: MediaAvailabilityStatus;
+  reason: string | null;
+  errorCode: string | null;
+  checkedAt: string;
+  ownership: MediaOwnership;
+  kind: MediaStorageKind;
+  metadataStatus: MediaStorageStatus;
+  ownerProjectId: string | null;
+  isUncPath: boolean;
+};
+
+export type MediaAvailabilityResponse = {
+  projectId: string | null;
+  checkedAt: string;
+  counts: {
+    total: number;
+    available: number;
+    missing: number;
+    unresolved: number;
+  };
+  items: MediaAvailabilityItem[];
+};
+
+export type MediaRelinkResponse = {
+  media: Media;
+  availability: MediaAvailabilityItem;
+  ownershipChanged: boolean;
+};
+
 export type Media = {
   id: string;
   name: string;

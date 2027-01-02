@@ -171,6 +171,10 @@ import {
   pickLocalMediaFiles,
   validateLocalMediaCandidatePath
 } from './local-import.mjs';
+import {
+  checkProjectMediaAvailability,
+  relinkProjectMedia
+} from './media-relink.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -673,19 +677,33 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/media/availability') {
+      const report = await checkProjectMediaAvailability(project, {
+        workspaceRoot: workspace
+      });
+      return send(res, 200, report);
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/media/pick-local') {
       const localCheck = isLoopbackLocalRequest(req);
       if (!localCheck.ok) {
         return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
       }
+      let multiselect = true;
+      try {
+        const body = await readJson(req);
+        if (typeof body?.multiselect === 'boolean') multiselect = body.multiselect;
+      } catch {
+        // Optional empty body defaults to multiselect: true
+      }
       const targetProjectId = project.id;
       const pickOp = operationRegistry.start({
         type: 'upload',
         projectId: targetProjectId,
-        label: 'file-picker'
+        label: multiselect ? 'file-picker' : 'relink-picker'
       });
       try {
-        const picked = await pickLocalMediaFiles();
+        const picked = await pickLocalMediaFiles({ multiselect });
         if (picked.cancelled || picked.filePaths.length === 0) {
           return send(res, 200, { targetProjectId, cancelled: true, files: [] });
         }
@@ -802,6 +820,54 @@ const server = http.createServer(async (req, res) => {
         });
       } finally {
         activeUploads = Math.max(0, activeUploads - 1);
+      }
+    }
+
+    const relinkMatch = url.pathname.match(/^\/api\/media\/([^/]+)\/relink$/);
+    if (req.method === 'POST' && relinkMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const mediaId = decodeURIComponent(relinkMatch[1]);
+      const body = await readJson(req);
+      const targetProjectId =
+        typeof body?.targetProjectId === 'string' && body.targetProjectId.trim()
+          ? sanitizeProjectId(body.targetProjectId.trim())
+          : project.id;
+      const targetPath = typeof body?.filePath === 'string' ? body.filePath : '';
+      const confirmExternalTransition = body?.confirmExternalTransition === true;
+
+      try {
+        const result = await relinkProjectMedia({
+          mediaId,
+          targetPath,
+          targetProjectId,
+          workspaceRoot: workspace,
+          loadTargetProject: id => (project.id === id ? project : loadProjectById(id)),
+          saveTargetProject: async (id, latestTarget, updatedMedia) => {
+            const nextProject = {
+              ...latestTarget,
+              media: (latestTarget.media ?? []).map(m => (m.id === updatedMedia.id ? updatedMedia : m)),
+              updatedAt: new Date().toISOString()
+            };
+            if (project.id === id) {
+              project = nextProject;
+              await persistProject();
+            } else {
+              await saveProjectSnapshot(nextProject);
+            }
+          },
+          operationRegistry,
+          confirmExternalTransition
+        });
+        return send(res, 200, result);
+      } catch (err) {
+        const status = err instanceof LocalImportError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to relink media file.',
+          code: err?.code ?? 'RELINK_FAILED'
+        });
       }
     }
 

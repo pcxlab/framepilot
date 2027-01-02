@@ -10,7 +10,8 @@ export const OPERATION_TYPES = [
   'sync',
   'intelligence',
   'render',
-  'qa'
+  'qa',
+  'relink'
 ];
 
 /**

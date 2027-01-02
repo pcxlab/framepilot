@@ -23,7 +23,9 @@ import type {
   LocalImportResponse,
   LocalPickResponse,
   Media,
+  MediaAvailabilityResponse,
   MediaImportMode,
+  MediaRelinkResponse,
   Project,
   ProjectSummary,
   ProposedEdlDocument,
@@ -502,9 +504,11 @@ export const api = {
 
   getStorageMediaReferences: () => request<StorageMediaReferencesResponse>('/api/storage/media-references'),
 
-  pickLocalMediaFiles: () =>
+  pickLocalMediaFiles: (options?: { multiselect?: boolean }) =>
     request<LocalPickResponse>('/api/media/pick-local', {
-      method: 'POST'
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ multiselect: options?.multiselect ?? true })
     }),
 
   importLocalMedia: (payload: {
@@ -513,6 +517,23 @@ export const api = {
     targetProjectId?: string;
   }) =>
     request<LocalImportResponse>('/api/media/import-local', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    }),
+
+  getMediaAvailability: () =>
+    request<MediaAvailabilityResponse>('/api/media/availability'),
+
+  relinkMedia: (
+    mediaId: string,
+    payload: {
+      filePath: string;
+      confirmExternalTransition?: boolean;
+      targetProjectId?: string;
+    }
+  ) =>
+    request<MediaRelinkResponse>(`/api/media/${encodeURIComponent(mediaId)}/relink`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload)

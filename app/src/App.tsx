@@ -6,6 +6,7 @@ import type {
   EdlOverrides,
   EffectiveSyncReference,
   HealthStatus,
+  MediaAvailabilityItem,
   Project,
   ProjectSummary,
   RenderJobStatus,
@@ -61,6 +62,7 @@ export default function App() {
   const renderPollFailuresRef = useRef(0);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const [availabilityByMediaId, setAvailabilityByMediaId] = useState<Record<string, MediaAvailabilityItem>>({});
   const [uploadState, setUploadState] = useState<UploadProgressState | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const [toast, setToast] = useState<{ kind: 'info' | 'ok' | 'error'; text: string } | null>(null);
@@ -91,6 +93,19 @@ export default function App() {
     }
   }, []);
 
+  const refreshAvailability = useCallback(async () => {
+    try {
+      const data = await api.getMediaAvailability();
+      const map: Record<string, MediaAvailabilityItem> = {};
+      for (const item of data.items) {
+        if (item.mediaId) map[item.mediaId] = item;
+      }
+      setAvailabilityByMediaId(map);
+    } catch {
+      // Non-fatal; older servers may not expose /api/media/availability
+    }
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     async function boot() {
@@ -114,6 +129,7 @@ export default function App() {
         setProjects(projList.projects);
         setHealth(healthData);
         setDraftName(proj.name);
+        void refreshAvailability();
         if (!healthData.ffprobe) {
           showToast('ffprobe was not detected on PATH. Media inspection requires FFmpeg/FFprobe.', 'error');
         }
@@ -148,7 +164,7 @@ export default function App() {
       setIntelFocus(null);
       setEdlFocus(null);
       setDraftName(created.name);
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       setView('workspace');
       showToast(`Created project “${created.name}”.`, 'ok');
     } catch (err) {
@@ -170,7 +186,7 @@ export default function App() {
       setIntelFocus(null);
       setEdlFocus(null);
       setDraftName(loaded.name);
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       setView('workspace');
       showToast(`Opened “${loaded.name}”.`, 'ok');
     } catch (err) {
@@ -192,7 +208,7 @@ export default function App() {
       const updated = await api.updateProject({ name: trimmed });
       setProject(updated);
       setDraftName(updated.name);
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       showToast(`Renamed project to “${updated.name}”.`, 'ok');
     } catch (err) {
       setDraftName(project.name);
@@ -209,6 +225,60 @@ export default function App() {
       'Browser drag-and-drop does not provide original file paths. Click Import media to reference originals without copying, or switch to Copy into project.',
       'info'
     );
+  }
+
+  async function handlePickRelinkFile() {
+    try {
+      const picked = await api.pickLocalMediaFiles({ multiselect: false });
+      if (picked.cancelled || picked.files.length === 0) {
+        showToast('Relink cancelled. Media record unchanged.', 'info');
+        return null;
+      }
+      return {
+        filePath: picked.files[0].path,
+        name: picked.files[0].name,
+        targetProjectId: picked.targetProjectId
+      };
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+      return null;
+    }
+  }
+
+  async function handleConfirmRelink(
+    mediaId: string,
+    payload: { filePath: string; confirmExternalTransition?: boolean; targetProjectId?: string }
+  ): Promise<{ ok: boolean; needsExternalConfirm?: boolean; message?: string }> {
+    setBusy(true);
+    try {
+      const res = await api.relinkMedia(mediaId, payload);
+      setProject(current =>
+        current
+          ? {
+              ...current,
+              media: current.media.map(m => (m.id === mediaId ? res.media : m))
+            }
+          : current
+      );
+      setAvailabilityByMediaId(cur => ({ ...cur, [mediaId]: res.availability }));
+      showToast(
+        res.ownershipChanged
+          ? `Relinked “${res.media.name}” as an external reference (no copy made).`
+          : `Relinked “${res.media.name}”.`,
+        'ok'
+      );
+      return { ok: true };
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      const msg = (err as Error).message;
+      if (code === 'OWNERSHIP_TRANSITION_REQUIRED') {
+        return { ok: false, needsExternalConfirm: true, message: msg };
+      }
+      showToast(msg, 'error');
+      return { ok: false, message: msg };
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleImportLocalMode(mode: 'reference' | 'copy') {
@@ -259,7 +329,7 @@ export default function App() {
         }
       }
 
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       const allFailures = [...(picked.skipped ?? []), ...res.failures];
       if (allFailures.length > 0) {
         showToast(
@@ -360,7 +430,7 @@ export default function App() {
         setProject(refreshed);
       }
 
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       if (cancelled) {
         showToast(
           succeeded > 0
@@ -401,7 +471,7 @@ export default function App() {
         setProject(refreshedProject);
         setPlan(refreshedProject.agentState?.lastPlan ?? plan);
       }
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       const demotedCount = (updated.changedStreams?.length ?? 1) - 1;
       const summary =
         patch.enabled !== undefined
@@ -622,7 +692,7 @@ export default function App() {
       setPlan(nextPlan);
       const refreshed = await api.getProject();
       setProject(refreshed);
-      await Promise.all([refreshProjectsList(), refreshSync()]);
+      await Promise.all([refreshProjectsList(), refreshSync(), refreshAvailability()]);
       showToast('Local editing plan updated from current media inventory.', 'ok');
     } catch (err) {
       showToast((err as Error).message, 'error');
@@ -830,12 +900,15 @@ export default function App() {
                 />
                 <MediaInventoryPanel
                   media={project.media}
+                  availabilityByMediaId={availabilityByMediaId}
                   busy={busy}
                   uploadState={uploadState}
                   maxUploadBytes={health?.maxUploadBytes}
                   onImportFiles={handleImportFiles}
                   onImportLocalMode={handleImportLocalMode}
                   onNotifyReferenceDropBlocked={handleNotifyReferenceDropBlocked}
+                  onPickRelinkFile={handlePickRelinkFile}
+                  onConfirmRelink={handleConfirmRelink}
                   onCancelUpload={handleCancelUpload}
                   onUpdateStream={handleUpdateStream}
                 />
