@@ -4,10 +4,489 @@ import path from 'node:path';
 import { computeEdlHash, validateEdl } from './edl.mjs';
 import { validateGraphics } from './graphics.mjs';
 import { SUPPORTED_PROPOSED_ACTIONS, resolveEventTimeMapping } from './editing-quality.mjs';
-import { DEFAULT_VISUAL_PARAMS } from './visual-intel.mjs';
+import { DEFAULT_VISUAL_PARAMS, isVisualAnalysisEnabled } from './visual-intel.mjs';
+import { isSilenceDetectionEnabled } from './audio-intel.mjs';
+import { isLocalizedActivityEnabled } from './localized-activity.mjs';
 import { atomicWriteJson } from './process-utils.mjs';
 
 export const PROPOSED_EDL_SCHEMA_VERSION = '1.0.0';
+export const DEFAULT_MIN_SEGMENT_DURATION_SECONDS = 0.25;
+const TRIM_EPS = 0.001;
+const VERIFIED_SYNC_STATES = new Set(['reference', 'verified_auto', 'inherited_same_source']);
+
+export function resolveMinSegmentDurationSeconds(fps = 30) {
+  const safeFps = typeof fps === 'number' && Number.isFinite(fps) && fps > 0 ? fps : 30;
+  return Number(Math.max(DEFAULT_MIN_SEGMENT_DURATION_SECONDS, 2 / safeFps).toFixed(3));
+}
+
+function roundTrimSec(v) {
+  return Number(Number(v).toFixed(3));
+}
+
+function checkStreamSyncVerified(streamRef, project, label) {
+  if (!streamRef) return null;
+  const vState = streamRef.verificationState ?? null;
+  if (vState === 'manual_unverified' || vState === 'needs_review' || vState === 'unaligned' || vState === 'not_synchronized') {
+    return `${label} synchronization is "${vState}" (not independently verified).`;
+  }
+  if (vState === 'inherited_same_source' && streamRef.inheritedFrom && streamRef.inheritedFrom.anchorVerified === false) {
+    return `${label} inherited synchronization anchor is not verified.`;
+  }
+  if (vState !== null && !VERIFIED_SYNC_STATES.has(vState)) {
+    return `${label} synchronization state "${vState}" is not verified.`;
+  }
+  if (streamRef.offsetSeconds != null && !Number.isFinite(Number(streamRef.offsetSeconds))) {
+    return `${label} synchronization offset is non-finite.`;
+  }
+  if (project?.sync?.results && streamRef.streamId) {
+    const res = project.sync.results[streamRef.streamId];
+    if (!res) {
+      return `${label} stream "${streamRef.streamId}" is missing from project synchronization results.`;
+    }
+    if (typeof res.offsetSeconds !== 'number' || !Number.isFinite(res.offsetSeconds)) {
+      return `${label} synchronization offset in project.sync is missing or invalid.`;
+    }
+    if (res.manual === true && res.verificationState !== 'verified_auto' && res.verificationState !== 'reference' && res.verificationState !== 'inherited_same_source') {
+      return `${label} synchronization offset is manually entered and unverified.`;
+    }
+    if (res.status === 'needs_review' || res.status === 'not_synchronized') {
+      return `${label} synchronization status is "${res.status}".`;
+    }
+  } else if (vState === null) {
+    return `${label} synchronization verification state is missing.`;
+  }
+  return null;
+}
+
+/**
+ * Strict, fail-closed eligibility gate deciding whether a `trim_pause` / `trim_freeze`
+ * recommendation may actually mutate `proposedEdl.segments`.
+ * Never turns uncertain, missing, stale, disabled, preserved, unmapped, or unverified evidence into a cut.
+ */
+export function evaluateTrimExecutionGate({
+  rec,
+  start,
+  end,
+  visualActivityAssessment = null,
+  intelligence = null,
+  project = null,
+  baseEdl = null
+}) {
+  const actionType = rec?.actionType ?? '';
+  if (actionType !== 'trim_pause' && actionType !== 'trim_freeze') {
+    return {
+      status: 'review_only',
+      executable: false,
+      code: 'NON_TRIM_ACTION',
+      reason: `Action "${actionType}" is review-only and does not modify timeline segments.`
+    };
+  }
+
+  // Feature toggles must remain enabled
+  if (project) {
+    if (actionType === 'trim_pause' && !isSilenceDetectionEnabled(project)) {
+      return { status: 'blocked', executable: false, code: 'FEATURE_DISABLED', reason: 'Silence detection is disabled for this project.' };
+    }
+    if (!isVisualAnalysisEnabled(project)) {
+      return { status: 'blocked', executable: false, code: 'FEATURE_DISABLED', reason: 'Visual analysis is disabled for this project.' };
+    }
+    if (!isLocalizedActivityEnabled(project)) {
+      return { status: 'blocked', executable: false, code: 'FEATURE_DISABLED', reason: 'Localized screen-activity detection is disabled for this project.' };
+    }
+  }
+
+  // Deliberate pauses must never be auto-cut
+  if (rec?.deliberatePause?.likelyDeliberate === true) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'DELIBERATE_PAUSE',
+      reason: 'Pause is classified as natural/deliberate and protected from cutting.'
+    };
+  }
+
+  // Intelligence presence, freshness, and completeness
+  if (!intelligence || typeof intelligence !== 'object') {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'INTELLIGENCE_MISSING',
+      reason: 'Current audio/visual intelligence evidence is missing; cannot execute automatic trim.'
+    };
+  }
+  if (intelligence.stale === true) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'STALE_AUDIO_INTELLIGENCE',
+      reason: intelligence.staleReason || 'Audio intelligence is stale; re-run analysis before trimming.'
+    };
+  }
+  if (actionType === 'trim_pause' && intelligence.silence?.status !== 'ok') {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'SILENCE_EVIDENCE_UNAVAILABLE',
+      reason: `Silence evidence status is "${intelligence.silence?.status ?? 'missing'}"; cannot execute trim.`
+    };
+  }
+  const va = intelligence.visualAnalysis ?? null;
+  if (!va || va.stale === true || va.status !== 'complete') {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'VISUAL_EVIDENCE_UNUSABLE',
+      reason: va?.stale
+        ? `Visual analysis is stale (${va.staleReason || 'source changed'}).`
+        : `Visual analysis status is "${va?.status ?? 'missing'}"; requires complete current scan.`
+    };
+  }
+  const la = va.localizedActivity ?? null;
+  if (!la || la.stale === true || la.preservedFromPriorRun === true || la.status !== 'complete' || !Array.isArray(la.intervals)) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'LOCALIZED_EVIDENCE_UNUSABLE',
+      reason: la?.preservedFromPriorRun
+        ? 'Localized screen-activity evidence was preserved from a prior run (detector currently disabled).'
+        : la?.stale
+          ? `Localized screen-activity evidence is stale${la.staleReason ? ` (${la.staleReason})` : ''}.`
+          : `Localized screen-activity evidence is "${la?.status ?? 'missing'}"; cannot execute trim.`
+    };
+  }
+
+  // Safe trim window and Closure 1.1.2 visual activity assessment
+  if (!rec?.safeTrimWindow || rec.safeTrimWindow.safe !== true) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'UNSAFE_TRIM_WINDOW',
+      reason: rec?.safeTrimWindow?.reason || 'Speech-boundary safe trim window is missing or unsafe.'
+    };
+  }
+  if (!visualActivityAssessment || visualActivityAssessment.trimEligible !== true) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'VISUAL_ACTIVITY_BLOCKED',
+      reason: visualActivityAssessment?.reason || 'Visual activity safety gate did not authorize trim eligibility.'
+    };
+  }
+
+  // Timeline bounds validity
+  const totalDur = Number(baseEdl?.totalDurationSeconds ?? 0);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || (totalDur > 0 && end > totalDur + TRIM_EPS)) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'INVALID_TRIM_RANGE',
+      reason: `Trim range (${start}s → ${end}s) is outside valid EDL timeline bounds (0–${totalDur}s).`
+    };
+  }
+
+  // Verify synchronization provenance on every active stream of every segment overlapping [start, end]
+  const segs = Array.isArray(baseEdl?.segments) ? baseEdl.segments : [];
+  const touched = segs.filter(s => s.timelineIn < end - TRIM_EPS && s.timelineOut > start + TRIM_EPS);
+  if (touched.length === 0) {
+    return {
+      status: 'blocked',
+      executable: false,
+      code: 'UNMAPPED_TRIM_RANGE',
+      reason: `Trim range (${start}s → ${end}s) does not map to any active EDL segment.`
+    };
+  }
+  for (const seg of touched) {
+    if (seg.video?.mediaId) {
+      const err = checkStreamSyncVerified(seg.video, project, `Segment "${seg.id}" video`);
+      if (err) return { status: 'blocked', executable: false, code: 'SYNC_NOT_VERIFIED', reason: err };
+    }
+    if (seg.audio && !seg.audio.muted && seg.audio.mediaId) {
+      const err = checkStreamSyncVerified(seg.audio, project, `Segment "${seg.id}" audio`);
+      if (err) return { status: 'blocked', executable: false, code: 'SYNC_NOT_VERIFIED', reason: err };
+    }
+    if (seg.presenter?.visible && seg.presenter.mediaId) {
+      const err = checkStreamSyncVerified(seg.presenter, project, `Segment "${seg.id}" presenter`);
+      if (err) return { status: 'blocked', executable: false, code: 'SYNC_NOT_VERIFIED', reason: err };
+    }
+  }
+
+  return {
+    status: 'executable',
+    executable: true,
+    code: null,
+    reason: 'All safety, localized-activity, speech-boundary, and synchronization gates passed.'
+  };
+}
+
+/**
+ * Pure, deterministic, non-mutating timeline-cut planner.
+ * Applies normalized disjoint cut ranges to a deep clone of `baseEdl`:
+ * - Splits affected segments while preserving exact stream/sourceIn/sourceOut/sync provenance.
+ * - Uses hard cut (`transitionIn: none`) right after a removed interval to avoid blending speech.
+ * - BLOCKS (zero mutation) if any graphic or caption spans/overlaps a cut range.
+ * - Ripples graphics/captions entirely after a cut left by the total removed duration preceding them.
+ * - BLOCKS (zero mutation) if any remaining segment fragment would be shorter than `minSegmentDuration`.
+ */
+export function applySafeTrimRangesToEdl(
+  baseEdl,
+  rawCutRanges = [],
+  { minSegmentDuration = null } = {}
+) {
+  if (!baseEdl || typeof baseEdl !== 'object' || !Array.isArray(baseEdl.segments) || baseEdl.segments.length === 0) {
+    return { ok: false, blocked: true, code: 'INVALID_BASE_EDL', reason: 'Base EDL has no segments to trim.' };
+  }
+
+  const fps = baseEdl.output?.frameRate || 30;
+  const minDur = typeof minSegmentDuration === 'number' && Number.isFinite(minSegmentDuration) && minSegmentDuration > 0
+    ? minSegmentDuration
+    : resolveMinSegmentDurationSeconds(fps);
+  const totalDur = Number(baseEdl.totalDurationSeconds ?? 0);
+
+  if (!Array.isArray(rawCutRanges) || rawCutRanges.length === 0) {
+    return {
+      ok: true,
+      blocked: false,
+      edl: structuredClone(baseEdl),
+      removedRanges: [],
+      graphicsShiftedCount: 0,
+      captionsShiftedCount: 0,
+      totalDurationDeltaSeconds: 0,
+      segmentsBeforeCount: baseEdl.segments.length,
+      segmentsAfterCount: baseEdl.segments.length
+    };
+  }
+
+  // Validate raw ranges
+  const validated = [];
+  for (const r of rawCutRanges) {
+    const start = Number(r?.startSeconds ?? r?.start);
+    const end = Number(r?.endSeconds ?? r?.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || (totalDur > 0 && end > totalDur + TRIM_EPS)) {
+      return {
+        ok: false,
+        blocked: true,
+        code: 'INVALID_TRIM_RANGE',
+        reason: `Invalid trim range (${r?.startSeconds ?? r?.start} → ${r?.endSeconds ?? r?.end}) for EDL duration ${totalDur}s.`
+      };
+    }
+    validated.push({
+      start: roundTrimSec(start),
+      end: roundTrimSec(Math.min(end, totalDur > 0 ? totalDur : end)),
+      recommendationIds: Array.isArray(r?.recommendationIds)
+        ? [...r.recommendationIds]
+        : r?.recommendationId
+          ? [r.recommendationId]
+          : []
+    });
+  }
+
+  // Sort deterministically and merge overlapping/adjacent intervals
+  validated.sort((a, b) => (a.start - b.start) || (a.end - b.end));
+  const removedRanges = [];
+  for (const item of validated) {
+    const prev = removedRanges[removedRanges.length - 1];
+    if (prev && item.start <= prev.endSeconds + TRIM_EPS) {
+      prev.endSeconds = roundTrimSec(Math.max(prev.endSeconds, item.end));
+      prev.durationSeconds = roundTrimSec(prev.endSeconds - prev.startSeconds);
+      for (const rid of item.recommendationIds) {
+        if (!prev.recommendationIds.includes(rid)) prev.recommendationIds.push(rid);
+      }
+    } else {
+      removedRanges.push({
+        startSeconds: item.start,
+        endSeconds: item.end,
+        durationSeconds: roundTrimSec(item.end - item.start),
+        recommendationIds: [...item.recommendationIds]
+      });
+    }
+  }
+
+  // Conservative policy: BLOCK any cut overlapped or spanned by a graphic or caption
+  for (const rr of removedRanges) {
+    for (const g of baseEdl.graphics ?? []) {
+      const gIn = Number(g.timelineIn);
+      const gOut = Number(g.timelineOut);
+      if (!Number.isFinite(gIn) || !Number.isFinite(gOut)) {
+        return { ok: false, blocked: true, code: 'AMBIGUOUS_GRAPHIC_BOUNDS', reason: `Graphic "${g.id}" has invalid timeline bounds.` };
+      }
+      if (gIn < rr.endSeconds - TRIM_EPS && gOut > rr.startSeconds + TRIM_EPS) {
+        return {
+          ok: false,
+          blocked: true,
+          code: 'GRAPHIC_OVERLAPS_CUT',
+          conflictingId: g.id,
+          range: rr,
+          reason: `Graphic "${g.id}" (${gIn}–${gOut}s) overlaps cut interval (${rr.startSeconds}–${rr.endSeconds}s); trim blocked for manual review.`
+        };
+      }
+    }
+    for (const c of baseEdl.captions ?? []) {
+      const cIn = Number(c.startSeconds);
+      const cOut = Number(c.endSeconds);
+      if (!Number.isFinite(cIn) || !Number.isFinite(cOut)) {
+        return { ok: false, blocked: true, code: 'AMBIGUOUS_CAPTION_BOUNDS', reason: `Caption "${c.id}" has invalid timeline bounds.` };
+      }
+      if (cIn < rr.endSeconds - TRIM_EPS && cOut > rr.startSeconds + TRIM_EPS) {
+        return {
+          ok: false,
+          blocked: true,
+          code: 'CAPTION_OVERLAPS_CUT',
+          conflictingId: c.id,
+          range: rr,
+          reason: `Caption "${c.id}" (${cIn}–${cOut}s) overlaps cut interval (${rr.startSeconds}–${rr.endSeconds}s); trim blocked for manual review.`
+        };
+      }
+    }
+  }
+
+  const nextEdl = structuredClone(baseEdl);
+  const newSegments = [];
+  let cursor = 0;
+
+  for (const seg of baseEdl.segments) {
+    const segIn = Number(seg.timelineIn);
+    const segOut = Number(seg.timelineOut);
+    if (!Number.isFinite(segIn) || !Number.isFinite(segOut) || segOut <= segIn) {
+      return { ok: false, blocked: true, code: 'INVALID_SEGMENT_BOUNDS', reason: `Segment "${seg.id}" has invalid bounds.` };
+    }
+
+    // Subtract overlapping removedRanges from [segIn, segOut]
+    let kept = [];
+    let pos = segIn;
+    for (const rr of removedRanges) {
+      if (rr.endSeconds <= pos + TRIM_EPS) continue;
+      if (rr.startSeconds >= segOut - TRIM_EPS) break;
+      const cutStart = Math.max(pos, rr.startSeconds);
+      const cutEnd = Math.min(segOut, rr.endSeconds);
+      if (cutStart > pos + TRIM_EPS) {
+        kept.push({ in: roundTrimSec(pos), out: roundTrimSec(cutStart), afterCut: pos > segIn + TRIM_EPS });
+      }
+      pos = Math.max(pos, cutEnd);
+    }
+    if (pos < segOut - TRIM_EPS) {
+      kept.push({ in: roundTrimSec(pos), out: roundTrimSec(segOut), afterCut: pos > segIn + TRIM_EPS });
+    }
+
+    // Validate minimum fragment duration — never silently discard slivers
+    for (const piece of kept) {
+      const pieceDur = roundTrimSec(piece.out - piece.in);
+      if (pieceDur < minDur - TRIM_EPS) {
+        return {
+          ok: false,
+          blocked: true,
+          code: 'TINY_FRAGMENT',
+          reason: `Trim would leave a too-short segment fragment (${pieceDur}s < minimum ${minDur}s) from "${seg.id}".`
+        };
+      }
+    }
+
+    // Emit updated segment(s) with exact sourceIn/sourceOut mapping
+    kept.forEach((piece, pieceIdx) => {
+      const pieceDur = roundTrimSec(piece.out - piece.in);
+      const deltaStart = piece.in - segIn;
+      const deltaEnd = piece.out - segIn;
+      const clonedSeg = structuredClone(seg);
+      clonedSeg.id = kept.length === 1 ? seg.id : `${seg.id}-p${pieceIdx + 1}`;
+      clonedSeg.index = newSegments.length + 1;
+      clonedSeg.timelineIn = roundTrimSec(cursor);
+      clonedSeg.timelineOut = roundTrimSec(cursor + pieceDur);
+      clonedSeg.durationSeconds = pieceDur;
+
+      if (clonedSeg.video && clonedSeg.video.sourceIn != null) {
+        const origVIn = Number(seg.video.sourceIn);
+        clonedSeg.video.sourceIn = roundTrimSec(origVIn + deltaStart);
+        clonedSeg.video.sourceOut = roundTrimSec(origVIn + deltaEnd);
+      }
+      if (clonedSeg.audio && !clonedSeg.audio.muted && clonedSeg.audio.sourceIn != null) {
+        const origAIn = Number(seg.audio.sourceIn);
+        clonedSeg.audio.sourceIn = roundTrimSec(origAIn + deltaStart);
+        clonedSeg.audio.sourceOut = roundTrimSec(origAIn + deltaEnd);
+      }
+      if (clonedSeg.presenter?.visible && clonedSeg.presenter.sourceIn != null) {
+        const origPIn = Number(seg.presenter.sourceIn);
+        clonedSeg.presenter.sourceIn = roundTrimSec(origPIn + deltaStart);
+        clonedSeg.presenter.sourceOut = roundTrimSec(origPIn + deltaEnd);
+      }
+      if (piece.afterCut) {
+        // Hard cut at silence/pause boundary — avoids blending speech or altering timeline duration
+        clonedSeg.transitionIn = { type: 'none', durationSeconds: 0 };
+      }
+
+      newSegments.push(clonedSeg);
+      cursor = clonedSeg.timelineOut;
+    });
+  }
+
+  const newTotalDur = roundTrimSec(cursor);
+  if (newSegments.length === 0 || newTotalDur < minDur - TRIM_EPS) {
+    return {
+      ok: false,
+      blocked: true,
+      code: 'EMPTY_TIMELINE',
+      reason: `Trim would remove too much content (remaining duration ${newTotalDur}s < minimum ${minDur}s).`
+    };
+  }
+
+  // Shift helper for items strictly after removed intervals
+  const shiftTime = t => {
+    let removedBefore = 0;
+    for (const rr of removedRanges) {
+      if (rr.endSeconds <= t + TRIM_EPS) {
+        removedBefore += rr.durationSeconds;
+      }
+    }
+    return roundTrimSec(Math.max(0, t - removedBefore));
+  };
+
+  let graphicsShiftedCount = 0;
+  if (Array.isArray(nextEdl.graphics)) {
+    nextEdl.graphics = nextEdl.graphics.map(g => {
+      const nIn = shiftTime(Number(g.timelineIn));
+      const nOut = shiftTime(Number(g.timelineOut));
+      if (nIn !== Number(g.timelineIn) || nOut !== Number(g.timelineOut)) {
+        graphicsShiftedCount++;
+      }
+      return { ...g, timelineIn: nIn, timelineOut: nOut };
+    });
+    if (nextEdl.overrides && Array.isArray(nextEdl.overrides.graphics)) {
+      nextEdl.overrides.graphics = structuredClone(nextEdl.graphics);
+    }
+  }
+
+  let captionsShiftedCount = 0;
+  if (Array.isArray(nextEdl.captions)) {
+    nextEdl.captions = nextEdl.captions.map(c => {
+      const nIn = shiftTime(Number(c.startSeconds));
+      const nOut = shiftTime(Number(c.endSeconds));
+      if (nIn !== Number(c.startSeconds) || nOut !== Number(c.endSeconds)) {
+        captionsShiftedCount++;
+      }
+      return { ...c, startSeconds: nIn, endSeconds: nOut };
+    });
+  }
+
+  nextEdl.segments = newSegments;
+  nextEdl.totalDurationSeconds = newTotalDur;
+
+  const cleanRemoved = removedRanges.map(({ startSeconds, endSeconds, durationSeconds, recommendationIds }) => ({
+    startSeconds,
+    endSeconds,
+    durationSeconds,
+    recommendationIds
+  }));
+
+  return {
+    ok: true,
+    blocked: false,
+    edl: nextEdl,
+    removedRanges: cleanRemoved,
+    graphicsShiftedCount,
+    captionsShiftedCount,
+    totalDurationDeltaSeconds: roundTrimSec(newTotalDur - totalDur),
+    segmentsBeforeCount: baseEdl.segments.length,
+    segmentsAfterCount: newSegments.length
+  };
+}
 
 /**
  * Deterministic deduplication key for a proposal against a specific base EDL snapshot
@@ -314,7 +793,7 @@ export class ProposedEdlError extends Error {
 /**
  * Computes a deterministic structural diff between an approved base EDL and a proposed EDL.
  */
-export function computeEdlDiff(baseEdl, proposedEdl, operations = []) {
+export function computeEdlDiff(baseEdl, proposedEdl, operations = [], trimSummary = null) {
   const baseGfx = new Map((baseEdl?.graphics ?? []).map(g => [g.id, g]));
   const propGfx = new Map((proposedEdl?.graphics ?? []).map(g => [g.id, g]));
 
@@ -358,6 +837,21 @@ export function computeEdlDiff(baseEdl, proposedEdl, operations = []) {
     segmentsChanged ||
     operations.length > 0;
 
+  const removedRanges = Array.isArray(trimSummary?.removedRanges) ? trimSummary.removedRanges : [];
+  const executableTrimCount = operations.filter(op => op.executionStatus === 'executable').length;
+  const blockedTrimCount = operations.filter(op => op.executionStatus === 'blocked').length;
+  const reviewOnlyCount = operations.filter(op => op.executionStatus === 'review_only').length;
+  const blockedReasons = operations
+    .filter(op => op.executionStatus === 'blocked' && op.blockedReason)
+    .map(op => ({
+      operationId: op.id,
+      recommendationId: op.recommendationId,
+      code: op.blockedCode ?? 'BLOCKED',
+      reason: op.blockedReason
+    }));
+  const graphicsShiftedCount = trimSummary?.graphicsShiftedCount ?? 0;
+  const captionsShiftedCount = trimSummary?.captionsShiftedCount ?? 0;
+
   return {
     baseEdlHash: baseEdl?.edlHash ?? null,
     proposedEdlHash: proposedEdl?.edlHash ?? null,
@@ -366,16 +860,29 @@ export function computeEdlDiff(baseEdl, proposedEdl, operations = []) {
     graphicsRemoved,
     graphicsModified,
     segmentsChanged,
+    segmentsBeforeCount: baseEdl?.segments?.length ?? 0,
+    segmentsAfterCount: proposedEdl?.segments?.length ?? 0,
     totalDurationDeltaSeconds,
+    removedRanges,
+    executableTrimCount,
+    blockedTrimCount,
+    reviewOnlyCount,
+    graphicsShiftedCount,
+    captionsShiftedCount,
+    blockedReasons,
     cutCandidates,
     chaptersAdded,
     operationsCount: operations.length,
     summary: hasChanges
       ? [
+          executableTrimCount ? `-${Math.abs(totalDurationDeltaSeconds).toFixed(2)}s (${executableTrimCount} executable trim${executableTrimCount === 1 ? '' : 's'})` : null,
+          blockedTrimCount ? `${blockedTrimCount} blocked trim${blockedTrimCount === 1 ? '' : 's'}` : null,
           graphicsAdded.length ? `+${graphicsAdded.length} graphic(s)` : null,
           graphicsModified.length ? `~${graphicsModified.length} graphic(s)` : null,
           graphicsRemoved.length ? `-${graphicsRemoved.length} graphic(s)` : null,
-          cutCandidates.length ? `${cutCandidates.length} cut/review candidate(s)` : null,
+          graphicsShiftedCount ? `${graphicsShiftedCount} graphic(s) rippled` : null,
+          captionsShiftedCount ? `${captionsShiftedCount} caption(s) rippled` : null,
+          cutCandidates.length && !executableTrimCount && !blockedTrimCount ? `${cutCandidates.length} cut/review candidate(s)` : null,
           chaptersAdded.length ? `${chaptersAdded.length} chapter suggestion(s)` : null
         ]
           .filter(Boolean)
@@ -506,6 +1013,7 @@ export function buildProposedEdl({
   };
 
   const operations = [];
+  const queuedTrimCandidates = [];
   let graphicsChanged = false;
 
   for (let i = 0; i < approvedRecs.length; i++) {
@@ -591,6 +1099,7 @@ export function buildProposedEdl({
         id: opId,
         recommendationId: rec.id,
         actionType: rec.actionType,
+        executionStatus: 'executable',
         description: `Add proposed ${type} overlay "${id}" (${start}s → ${end}s).`,
         rationale: rec.rationale ?? '',
         target: { section: 'graphics', id, timelineStartSeconds: start, timelineEndSeconds: end },
@@ -606,16 +1115,67 @@ export function buildProposedEdl({
         after: graphic,
         appliedToBase: false
       });
+    } else if (rec.actionType === 'trim_pause' || rec.actionType === 'trim_freeze') {
+      const safeWinStart =
+        rec.safeTrimWindow?.safe === true && Number.isFinite(Number(rec.safeTrimWindow.trimStartSeconds))
+          ? roundTrimSec(Number(rec.safeTrimWindow.trimStartSeconds))
+          : start;
+      const safeWinEnd =
+        rec.safeTrimWindow?.safe === true && Number.isFinite(Number(rec.safeTrimWindow.trimEndSeconds))
+          ? roundTrimSec(Number(rec.safeTrimWindow.trimEndSeconds))
+          : end;
+      const visualActivityAssessment = assessVisualActivityDuringSilence({
+        startTime: safeWinStart,
+        endTime: safeWinEnd,
+        rec,
+        intelligence,
+        project
+      });
+      const gate = evaluateTrimExecutionGate({
+        rec,
+        start: safeWinStart,
+        end: safeWinEnd,
+        visualActivityAssessment,
+        intelligence,
+        project,
+        baseEdl: proposedEdl
+      });
+      const op = {
+        id: opId,
+        recommendationId: rec.id,
+        actionType: rec.actionType,
+        executionStatus: gate.status,
+        ...(gate.executable ? {} : { blockedCode: gate.code, blockedReason: gate.reason }),
+        description: gate.executable
+          ? `Executable trim: remove ${safeWinStart}s → ${safeWinEnd}s (-${roundTrimSec(safeWinEnd - safeWinStart)}s) for "${rec.title}".`
+          : `Blocked/review-only trim: "${rec.title}" (${safeWinStart}s → ${safeWinEnd}s) — ${gate.reason}`,
+        rationale: rec.rationale ?? '',
+        target: { section: 'timeline', id: null, timelineStartSeconds: safeWinStart, timelineEndSeconds: safeWinEnd },
+        ...(sourceRange ? { sourceRange } : {}),
+        ...(Array.isArray(rec.evidence) ? { evidence: rec.evidence } : {}),
+        ...(rec.confidence ? { confidence: rec.confidence } : {}),
+        ...(rec.findingKind ? { findingKind: rec.findingKind } : {}),
+        ...(rec.safeTrimWindow ? { safeTrimWindow: rec.safeTrimWindow } : {}),
+        visualActivityAssessment,
+        ...(Array.isArray(rec.risks) && rec.risks.length > 0 ? { risks: rec.risks } : {}),
+        ...(rec.expectedEffect ? { expectedEffect: rec.expectedEffect } : {}),
+        ...(rec.reviewGuidance ? { reviewGuidance: rec.reviewGuidance } : {}),
+        requiresManualReview: true,
+        before: null,
+        after: { actionType: rec.actionType, title: rec.title, timelineStartSeconds: safeWinStart, timelineEndSeconds: safeWinEnd },
+        appliedToBase: false
+      };
+      operations.push(op);
+      if (gate.executable) {
+        queuedTrimCandidates.push({ op, startSeconds: safeWinStart, endSeconds: safeWinEnd, recommendationId: rec.id });
+      }
     } else {
-      // Non-destructive editorial review operations (cuts, blacks, chapters) do not silently rewrite synced segment offsets.
-      const visualActivityAssessment =
-        rec.actionType === 'trim_pause' || rec.actionType === 'trim_freeze'
-          ? assessVisualActivityDuringSilence({ startTime: start, endTime: end, rec, intelligence, project })
-          : null;
+      // Non-destructive editorial review operations (blacks, chapters, transitions, audio/sync reviews)
       operations.push({
         id: opId,
         recommendationId: rec.id,
         actionType: rec.actionType,
+        executionStatus: 'review_only',
         description: `Review/apply "${rec.title}" (${start}s → ${end}s) during manual timeline refinement.`,
         rationale: rec.rationale ?? '',
         target: { section: 'timeline', id: null, timelineStartSeconds: start, timelineEndSeconds: end },
@@ -624,7 +1184,6 @@ export function buildProposedEdl({
         ...(rec.confidence ? { confidence: rec.confidence } : {}),
         ...(rec.findingKind ? { findingKind: rec.findingKind } : {}),
         ...(rec.safeTrimWindow ? { safeTrimWindow: rec.safeTrimWindow } : {}),
-        ...(visualActivityAssessment ? { visualActivityAssessment } : {}),
         ...(Array.isArray(rec.risks) && rec.risks.length > 0 ? { risks: rec.risks } : {}),
         ...(rec.expectedEffect ? { expectedEffect: rec.expectedEffect } : {}),
         ...(rec.reviewGuidance ? { reviewGuidance: rec.reviewGuidance } : {}),
@@ -643,6 +1202,37 @@ export function buildProposedEdl({
     }
     proposedEdl.graphics = gfxCheck.normalized;
     proposedEdl.overrides = { ...(proposedEdl.overrides ?? {}), graphics: gfxCheck.normalized };
+  }
+
+  // Evaluate and apply executable safe trims against `proposedEdl` (including any newly added graphics)
+  let trimSummary = null;
+  if (queuedTrimCandidates.length > 0) {
+    const accepted = [];
+    for (const cand of queuedTrimCandidates) {
+      const trial = applySafeTrimRangesToEdl(proposedEdl, [cand]);
+      if (!trial.ok) {
+        cand.op.executionStatus = 'blocked';
+        cand.op.blockedCode = trial.code;
+        cand.op.blockedReason = trial.reason;
+        cand.op.description = `Blocked trim: "${cand.op.after?.title ?? cand.recommendationId}" (${cand.startSeconds}s → ${cand.endSeconds}s) — ${trial.reason}`;
+      } else {
+        accepted.push(cand);
+      }
+    }
+    if (accepted.length > 0) {
+      const combined = applySafeTrimRangesToEdl(proposedEdl, accepted);
+      if (!combined.ok) {
+        for (const cand of accepted) {
+          cand.op.executionStatus = 'blocked';
+          cand.op.blockedCode = combined.code;
+          cand.op.blockedReason = combined.reason;
+          cand.op.description = `Blocked trim: "${cand.op.after?.title ?? cand.recommendationId}" (${cand.startSeconds}s → ${cand.endSeconds}s) — ${combined.reason}`;
+        }
+      } else {
+        trimSummary = combined;
+        Object.assign(proposedEdl, combined.edl);
+      }
+    }
   }
 
   proposedEdl.version = (baseEdl.version ?? 0) + 1;
@@ -667,7 +1257,7 @@ export function buildProposedEdl({
       : null
   };
 
-  const diff = computeEdlDiff(baseEdl, proposedEdl, operations);
+  const diff = computeEdlDiff(baseEdl, proposedEdl, operations, trimSummary);
 
   const projectId = project?.id ?? baseEdl.projectId ?? 'unknown';
   const proposalKey = computeProposalKey({

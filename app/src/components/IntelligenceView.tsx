@@ -1648,6 +1648,17 @@ export function IntelligenceView({
                     </div>
 
                     <p className="intel-rec-desc">Diff: {prop.diff.summary}</p>
+                    {prop.diff.removedRanges && prop.diff.removedRanges.length > 0 && (
+                      <p className="mono-meta">
+                        Removed: {prop.diff.removedRanges.map(r => `${fmtTimecode(r.startSeconds)}→${fmtTimecode(r.endSeconds)} (-${r.durationSeconds.toFixed(2)}s)`).join(', ')}
+                        {typeof prop.diff.totalDurationDeltaSeconds === 'number' && prop.diff.totalDurationDeltaSeconds < 0 && (
+                          <> · Duration: {fmtTimecode((prop.proposedEdl.totalDurationSeconds ?? 0) - prop.diff.totalDurationDeltaSeconds)} → <strong>{fmtTimecode(prop.proposedEdl.totalDurationSeconds ?? 0)}</strong></>
+                        )}
+                        {(prop.diff.graphicsShiftedCount || prop.diff.captionsShiftedCount) ? (
+                          <> · Rippled: {prop.diff.graphicsShiftedCount ?? 0} graphic(s), {prop.diff.captionsShiftedCount ?? 0} caption(s)</>
+                        ) : null}
+                      </p>
+                    )}
                     {safety.reason && (
                       <p className="mono-meta">{safety.reason}</p>
                     )}
@@ -1668,6 +1679,15 @@ export function IntelligenceView({
                           <div className="intel-proposal-op-head">
                             <strong>{op.actionType}</strong>
                             <span className="mono-meta">rec: <code>{op.recommendationId}</code></span>
+                            {op.executionStatus && (
+                              <span className={`mini-pill ${op.executionStatus === 'executable' ? 'pill-selected' : op.executionStatus === 'blocked' ? 'pill-warn' : ''}`}>
+                                {op.executionStatus === 'executable'
+                                  ? (op.actionType === 'trim_pause' || op.actionType === 'trim_freeze' ? 'Executable trim' : 'Executable edit')
+                                  : op.executionStatus === 'blocked'
+                                    ? 'Blocked'
+                                    : 'Review only'}
+                              </span>
+                            )}
                             {op.visualActivityAssessment && (
                               <span className={`mini-pill ${op.visualActivityAssessment.trimEligible ? 'pill-selected' : 'pill-warn'}`}>
                                 {op.visualActivityAssessment.classification.replace(/_/g, ' ')}
@@ -1692,6 +1712,9 @@ export function IntelligenceView({
                             )}
                           </div>
                           <div className="intel-proposal-op-line">{op.description}</div>
+                          {op.executionStatus === 'blocked' && op.blockedReason && (
+                            <div className="intel-proposal-op-line intel-risk-line">Blocked: {op.blockedReason}</div>
+                          )}
                           {op.visualActivityAssessment?.reason && (
                             <div className="intel-proposal-op-line">
                               Visual activity: {op.visualActivityAssessment.reason}

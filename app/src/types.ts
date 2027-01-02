@@ -1420,6 +1420,9 @@ export type ProposedEdlOperation = {
   id: string;
   recommendationId: string;
   actionType: string;
+  executionStatus?: 'executable' | 'blocked' | 'review_only';
+  blockedCode?: string | null;
+  blockedReason?: string | null;
   description: string;
   rationale: string;
   target: { section: string; id: string | null; timelineStartSeconds: number; timelineEndSeconds: number };
@@ -1479,6 +1482,22 @@ export type ProposedEdlDocument = {
     graphicsAdded: string[];
     graphicsModified: string[];
     graphicsRemoved: string[];
+    segmentsChanged?: boolean;
+    segmentsBeforeCount?: number;
+    segmentsAfterCount?: number;
+    totalDurationDeltaSeconds?: number;
+    removedRanges?: Array<{
+      startSeconds: number;
+      endSeconds: number;
+      durationSeconds: number;
+      recommendationIds?: string[];
+    }>;
+    executableTrimCount?: number;
+    blockedTrimCount?: number;
+    reviewOnlyCount?: number;
+    graphicsShiftedCount?: number;
+    captionsShiftedCount?: number;
+    blockedReasons?: Array<{ operationId: string; recommendationId: string; code: string; reason: string }>;
     cutCandidates: string[];
     chaptersAdded: string[];
     operationsCount: number;
