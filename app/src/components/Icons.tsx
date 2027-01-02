@@ -196,3 +196,48 @@ export function SyncIcon({ size = 16, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function PanelCollapseIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M9 4v16" />
+      <path d="M16 9.5L13.5 12l2.5 2.5" />
+    </svg>
+  );
+}
+
+export function PanelExpandIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M9 4v16" />
+      <path d="M13.5 9.5L16 12l-2.5 2.5" />
+    </svg>
+  );
+}
+
+export function MenuIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <path d="M4 7h16M4 12h16M4 17h16" />
+    </svg>
+  );
+}
+
+export function CloseIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <path d="M6 6l12 12M18 6L6 18" />
+    </svg>
+  );
+}
+
+export function ChevronsUpDownIcon({ size = 16, ...props }: IconProps) {
+  return (
+    <svg {...base(size)} {...props}>
+      <path d="M8 9.5L12 5.5l4 4" />
+      <path d="M8 14.5l4 4 4-4" />
+    </svg>
+  );
+}
