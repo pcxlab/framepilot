@@ -13,7 +13,10 @@ export const OPERATION_TYPES = [
   'qa',
   'relink',
   'unlink',
-  'delete_media'
+  'delete_media',
+  'archive_project',
+  'restore_project',
+  'delete_project'
 ];
 
 /**

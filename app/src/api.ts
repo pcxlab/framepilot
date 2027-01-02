@@ -30,6 +30,9 @@ import type {
   MediaRelinkResponse,
   MediaUnlinkResponse,
   Project,
+  ProjectArchiveResponse,
+  ProjectDeletePreviewResponse,
+  ProjectDeleteResponse,
   ProjectSummary,
   ProposedEdlDocument,
   RecommendationListResponse,
@@ -107,6 +110,30 @@ export const api = {
   openProject: (projectId: string) =>
     request<Project>(`/api/projects/${encodeURIComponent(projectId)}/open`, {
       method: 'POST'
+    }),
+
+  archiveProject: (projectId: string, reason?: string) =>
+    request<ProjectArchiveResponse>(`/api/projects/${encodeURIComponent(projectId)}/archive`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(reason ? { reason } : {})
+    }),
+
+  restoreProject: (projectId: string) =>
+    request<ProjectArchiveResponse>(`/api/projects/${encodeURIComponent(projectId)}/restore`, {
+      method: 'POST'
+    }),
+
+  previewDeleteProject: (projectId: string) =>
+    request<ProjectDeletePreviewResponse>(`/api/projects/${encodeURIComponent(projectId)}/delete-preview`, {
+      method: 'POST'
+    }),
+
+  deleteProject: (projectId: string, confirmationToken: string) =>
+    request<ProjectDeleteResponse>(`/api/projects/${encodeURIComponent(projectId)}/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmationToken })
     }),
 
   uploadMedia: (

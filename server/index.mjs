@@ -187,6 +187,16 @@ import {
   deletePhysicalMedia,
   reconcilePendingMediaDeletions
 } from './media-delete.mjs';
+import {
+  PROJECT_DELETE_JOURNAL_DIRNAME,
+  ProjectLifecycleError,
+  archiveProject,
+  createProjectDeletePreview,
+  createProjectDeleteTokenSigner,
+  deleteProject,
+  reconcilePendingProjectDeletions,
+  restoreProject
+} from './project-lifecycle.mjs';
 
 const LIMITS = resolveResourceLimits();
 
@@ -216,6 +226,18 @@ const maxUploadBytes = (() => {
 
 await fs.mkdir(projectsDir, { recursive: true });
 await cleanupStaleTempFiles(workspace);
+// Reconcile pending project-deletion journals BEFORE loading active project or listing projects (never creates dir if absent)
+if (existsSync(path.join(workspace, PROJECT_DELETE_JOURNAL_DIRNAME))) {
+  await reconcilePendingProjectDeletions(workspace).catch(err => {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'startup.project_delete_recovery_failed',
+        error: err?.message ?? String(err)
+      })
+    );
+  });
+}
 const loadedActive = await loadActiveProject();
 const existingSnapshotRaw = await fs
   .readFile(path.join(projectsDir, `${loadedActive.id}.json`), 'utf8')
@@ -275,6 +297,7 @@ let activeUploads = 0;
 let activeProbes = 0;
 const operationRegistry = createOperationRegistry();
 const deleteTokenSigner = createDeleteTokenSigner();
+const projectDeleteTokenSigner = createProjectDeleteTokenSigner();
 let isShuttingDown = false;
 let shutdownPromise = null;
 
@@ -570,10 +593,134 @@ const server = http.createServer(async (req, res) => {
       }
       const loaded = await loadProjectById(targetId);
       if (!loaded) return send(res, 404, { error: 'Project not found.' });
+      if (loaded.archivedAt) {
+        return send(res, 409, {
+          error: 'This project is archived. Restore it before opening.',
+          code: 'PROJECT_ARCHIVED',
+          projectId: targetId
+        });
+      }
       await saveProjectSnapshot(project);
       project = normalizeProject(loaded);
       await persistActivePointer();
       return send(res, 200, decorateProjectResponse(project));
+    }
+
+    const archiveProjectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/archive$/);
+    if (req.method === 'POST' && archiveProjectMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetId = sanitizeProjectId(decodeURIComponent(archiveProjectMatch[1]));
+      let reason = null;
+      try {
+        const body = await readJson(req);
+        if (typeof body?.reason === 'string') reason = body.reason;
+      } catch {
+        // Optional body
+      }
+      try {
+        const result = await archiveProject({
+          projectId: targetId,
+          activeProjectId: project.id,
+          reason,
+          loadProject: loadProjectById,
+          saveProject: saveProjectSnapshot,
+          operationRegistry
+        });
+        return send(res, 200, {
+          projectId: targetId,
+          archived: result.archived,
+          alreadyArchived: result.alreadyArchived,
+          archivedAt: result.project.archivedAt ?? null
+        });
+      } catch (err) {
+        const status = err instanceof ProjectLifecycleError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to archive project.',
+          code: err?.code ?? 'ARCHIVE_FAILED',
+          ...(err?.details ?? {})
+        });
+      }
+    }
+
+    const restoreProjectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/restore$/);
+    if (req.method === 'POST' && restoreProjectMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetId = sanitizeProjectId(decodeURIComponent(restoreProjectMatch[1]));
+      try {
+        const result = await restoreProject({
+          projectId: targetId,
+          loadProject: loadProjectById,
+          saveProject: saveProjectSnapshot,
+          operationRegistry
+        });
+        return send(res, 200, {
+          projectId: targetId,
+          archived: result.archived,
+          alreadyActive: result.alreadyActive
+        });
+      } catch (err) {
+        const status = err instanceof ProjectLifecycleError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to restore project.',
+          code: err?.code ?? 'RESTORE_FAILED',
+          ...(err?.details ?? {})
+        });
+      }
+    }
+
+    const deleteProjectPreviewMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/delete-preview$/);
+    if (req.method === 'POST' && deleteProjectPreviewMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetId = sanitizeProjectId(decodeURIComponent(deleteProjectPreviewMatch[1]));
+      const preview = await createProjectDeletePreview({
+        projectId: targetId,
+        activeProjectId: project.id,
+        workspaceRoot: workspace,
+        loadProject: loadProjectById,
+        operationRegistry,
+        tokenSigner: projectDeleteTokenSigner
+      });
+      return send(res, 200, preview);
+    }
+
+    const deleteProjectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/delete$/);
+    if (req.method === 'POST' && deleteProjectMatch) {
+      const localCheck = isLoopbackLocalRequest(req);
+      if (!localCheck.ok) {
+        return send(res, 403, { error: localCheck.reason, code: 'LOCAL_ACCESS_REQUIRED' });
+      }
+      const targetId = sanitizeProjectId(decodeURIComponent(deleteProjectMatch[1]));
+      const body = await readJson(req);
+      // Never accept client-supplied filesystem paths or generic confirmed: true
+      const confirmationToken = typeof body?.confirmationToken === 'string' ? body.confirmationToken : '';
+      try {
+        const result = await deleteProject({
+          projectId: targetId,
+          confirmationToken,
+          tokenSigner: projectDeleteTokenSigner,
+          activeProjectId: project.id,
+          workspaceRoot: workspace,
+          loadProject: loadProjectById,
+          operationRegistry
+        });
+        return send(res, 200, result);
+      } catch (err) {
+        const status = err instanceof ProjectLifecycleError ? err.statusCode : 500;
+        return send(res, status, {
+          error: err?.message ?? 'Failed to delete project.',
+          code: err?.code ?? 'PROJECT_DELETE_FAILED',
+          ...(err?.details ?? {})
+        });
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/api/media/upload') {
@@ -2788,6 +2935,8 @@ function normalizeProject(raw) {
     description: typeof raw.description === 'string' ? raw.description : '',
     createdAt: raw.createdAt || now,
     updatedAt: raw.updatedAt || raw.createdAt || now,
+    ...(typeof raw.archivedAt === 'string' && raw.archivedAt.trim() ? { archivedAt: raw.archivedAt.trim() } : raw.archivedAt === null ? { archivedAt: null } : {}),
+    ...(typeof raw.archivedReason === 'string' && raw.archivedReason.trim() ? { archivedReason: raw.archivedReason.trim() } : {}),
     media: Array.isArray(raw.media) ? raw.media : [],
     deliverables: Array.isArray(raw.deliverables) ? raw.deliverables : [],
     ...(raw.features && typeof raw.features === 'object' && !Array.isArray(raw.features) ? { features: raw.features } : {}),
@@ -2843,6 +2992,8 @@ function summarizeProject(p, activeId) {
     createdAt: p.createdAt,
     updatedAt: p.updatedAt ?? p.createdAt,
     active: p.id === activeId,
+    archived: Boolean(p.archivedAt),
+    archivedAt: typeof p.archivedAt === 'string' ? p.archivedAt : null,
     mediaCount: (p.media ?? []).length,
     streamCount: streams.length,
     enabledStreamCount: enabled.length,
@@ -2865,7 +3016,7 @@ async function listProjects(activeId) {
   try {
     const entries = await fs.readdir(projectsDir);
     for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue;
+      if (!entry.endsWith('.json') || entry.includes('.edl-')) continue;
       try {
         const parsed = normalizeProject(JSON.parse(await fs.readFile(path.join(projectsDir, entry), 'utf8')));
         if (!map.has(parsed.id)) map.set(parsed.id, summarizeProject(parsed, activeId));

@@ -1190,6 +1190,54 @@ export type Project = {
   agentState?: AgentState;
 };
 
+export type ProjectArchiveResponse = {
+  projectId: string;
+  archived: boolean;
+  alreadyArchived?: boolean;
+  alreadyActive?: boolean;
+  archivedAt?: string | null;
+};
+
+export type ProjectDeleteBlocker = {
+  code: string;
+  message: string;
+};
+
+export type ProjectDeleteRetainedFile = {
+  mediaId: string | null;
+  name: string;
+  ownership: MediaOwnership;
+  ownerProjectId: string | null;
+  reason: string;
+};
+
+export type ProjectDeletePreviewResponse = {
+  eligible: boolean;
+  projectId: string | null;
+  projectName: string | null;
+  isArchived: boolean;
+  candidateCount: number;
+  candidateDirectoryCount: number;
+  totalCandidateBytes: number;
+  candidates: Array<{ relPath: string; category: string; sizeBytes: number }>;
+  retainedFiles: ProjectDeleteRetainedFile[];
+  blockers: ProjectDeleteBlocker[];
+  manifestFingerprint: string | null;
+  confirmationToken: string | null;
+  expiresAt: string | null;
+};
+
+export type ProjectDeleteResponse = {
+  projectId: string;
+  projectName: string;
+  deleted: true;
+  quarantinedForCleanup: boolean;
+  deletedFileCount: number;
+  totalBytesDeleted: number;
+  retainedFiles: ProjectDeleteRetainedFile[];
+  cleanupWarning?: string;
+};
+
 export type ProjectSummary = {
   id: string;
   name: string;
@@ -1197,6 +1245,8 @@ export type ProjectSummary = {
   createdAt: string;
   updatedAt: string;
   active: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
   mediaCount: number;
   streamCount: number;
   enabledStreamCount: number;

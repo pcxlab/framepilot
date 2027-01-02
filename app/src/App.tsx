@@ -196,6 +196,69 @@ export default function App() {
     }
   }
 
+  async function handleArchiveProject(projectId: string): Promise<{ ok: boolean; error?: string }> {
+    setBusy(true);
+    try {
+      const res = await api.archiveProject(projectId);
+      await refreshProjectsList();
+      showToast(res.alreadyArchived ? 'Project is already archived.' : 'Project archived. All files and history retained.', 'ok');
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRestoreProject(projectId: string): Promise<{ ok: boolean; error?: string }> {
+    setBusy(true);
+    try {
+      const res = await api.restoreProject(projectId);
+      await refreshProjectsList();
+      showToast(res.alreadyActive ? 'Project is already active.' : 'Project restored to active list.', 'ok');
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePreviewDeleteProject(projectId: string) {
+    try {
+      return await api.previewDeleteProject(projectId);
+    } catch (err) {
+      showToast((err as Error).message, 'error');
+      return null;
+    }
+  }
+
+  async function handleConfirmDeleteProject(
+    projectId: string,
+    confirmationToken: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    setBusy(true);
+    try {
+      const res = await api.deleteProject(projectId, confirmationToken);
+      await refreshProjectsList();
+      showToast(
+        `Deleted project “${res.projectName}” (${res.deletedFileCount} file${res.deletedFileCount === 1 ? '' : 's'} removed).`,
+        res.quarantinedForCleanup ? 'info' : 'ok'
+      );
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message;
+      showToast(msg, 'error');
+      return { ok: false, error: msg };
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleRenameProject() {
     if (!project) return;
     const trimmed = draftName.trim();
@@ -843,6 +906,10 @@ export default function App() {
             busy={busy}
             onCreateProject={handleCreateProject}
             onOpenProject={handleOpenProject}
+            onArchiveProject={handleArchiveProject}
+            onRestoreProject={handleRestoreProject}
+            onPreviewDeleteProject={handlePreviewDeleteProject}
+            onConfirmDeleteProject={handleConfirmDeleteProject}
             onEnterWorkspace={() => setView('workspace')}
           />
         ) : view === 'sync' && project ? (
