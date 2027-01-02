@@ -83,6 +83,12 @@ import {
   understandProjectContent
 } from './content-intel.mjs';
 import {
+  SEMANTIC_SCHEMA_VERSION,
+  SEMANTIC_SIDECAR_FILENAME,
+  computeSemanticInputFingerprint,
+  loadProjectSemanticAnalysis
+} from './semantic-events.mjs';
+import {
   RECOMMENDATIONS_FLAG_ENV,
   RECOMMENDATIONS_SCHEMA_VERSION,
   RecommendationError,
@@ -1902,8 +1908,28 @@ const server = http.createServer(async (req, res) => {
         enabled: isContentUnderstandingEnabled(),
         flagEnv: CONTENT_UNDERSTANDING_FLAG_ENV,
         schemaVersion: UNDERSTAND_SCHEMA_VERSION,
+        semanticSchemaVersion: SEMANTIC_SCHEMA_VERSION,
+        semanticPersistence: `workspace/<projectId>/${SEMANTIC_SIDECAR_FILENAME}`,
         defaultProvider: 'mock',
         providers: listContentProviders()
+      });
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/intelligence/semantic') {
+      const intelligence = await loadProjectIntelligence(workspace, project);
+      const currentFingerprint = computeSemanticInputFingerprint({ project, intelligence });
+      const semantic = await loadProjectSemanticAnalysis(workspace, project.id, { currentFingerprint });
+      return send(res, 200, {
+        schemaVersion: SEMANTIC_SCHEMA_VERSION,
+        state: semantic.state,
+        currentStatus: semantic.currentStatus ?? null,
+        lastValidStatus: semantic.lastValidStatus ?? null,
+        stale: semantic.stale,
+        staleReason: semantic.staleReason,
+        changedComponents: semantic.changedComponents ?? [],
+        current: semantic.current,
+        lastValid: semantic.lastValid,
+        errors: semantic.errors
       });
     }
 
